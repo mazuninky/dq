@@ -34,7 +34,7 @@ serde_norway = "0.9.42"
 # properties, and `yaml_spans.rs` maps them back to the 0.0.6 shape. The
 # high-level `saphyr` crate is explicitly NOT used here (it does not surface
 # byte spans).
-saphyr-parser = "0.3.4"
+saphyr-parser = "0.4.0"
 toml = { version = "1.2", features = ["preserve_order"] }
 # `toml_edit` is the textual-edit DOM used by the M2 §4 TOML round-trip path
 # (see `dq-core/src/parsers/toml.rs`). It exposes `Item::span()` byte ranges
