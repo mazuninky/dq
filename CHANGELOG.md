@@ -15,6 +15,12 @@ breaking changes are listed first under Changed.
   follows from the path's name when the case gives no `format`.
 - A rule file may hold a list of rules in one YAML document. A `---` stream
   works as before, and the two can be mixed.
+- Findings in HCL files carry the real line and column: `loc.pointer`, a schema
+  check and a composite rule's anchor resolve to the attribute's value or to the
+  block. All eight `@std/terraform` rules point at the argument that is wrong, or
+  at the block when one is missing; they reported 1:1. A composite rule places a
+  parse error inside a heredoc on its own line. `line:` works in the fixture of
+  an HCL rule.
 
 ### Changed
 
@@ -28,6 +34,9 @@ breaking changes are listed first under Changed.
   `./a.yaml`) no longer does, and `./**` now means `**`.
 - A rule that does not parse and has no `id` is named by its place in the file
   (`#2`) in every error, not `<unknown>` in some.
+- `lint` and `check` on a file with many findings take time in proportion to the
+  file, not to file × findings: a YAML file with 20,000 findings is linted about
+  15 times faster.
 
 ### Fixed
 

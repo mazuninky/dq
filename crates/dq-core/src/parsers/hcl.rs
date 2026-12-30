@@ -13,7 +13,13 @@
 //! ([`HclLayout`]), and the writer writes an expression whose value is
 //! still what it read as back as that source.
 //!
-//! This parser produces a document with no spans, so no textual edits:
+//! Every node of the tree but the root and the node under an empty key
+//! has a position in the file, for diagnostics: an attribute's value, and
+//! each item inside it, the first byte of its expression, or of a
+//! heredoc's content; a block body the block's type identifier — a
+//! repeated block its own; a label level and the list of repeated blocks
+//! the first block that makes it. The document carries them as provenance,
+//! with no span map, so there are no textual edits:
 //! `Document::set_at` / `del_at` against an HCL document change its value
 //! tree and write it whole anew through [`Format::write`], blocks kept
 //! blocks, comments and layout dropped (see
@@ -32,9 +38,11 @@ use hcl::{Expression, Number, Value as HclValue};
 use indexmap::IndexMap;
 
 use crate::Result;
-use crate::document::{Document, FormatTag, Layout, Value};
+use crate::document::{Document, FormatTag, Layout, SpanContext, Value, ValueSpan};
 use crate::error::Error;
 use crate::format::Format;
+use crate::ir::{InlineBaseline, Provenance, ProvenanceMap, cut_from_line};
+use crate::pointer::{Pointer, Segment};
 
 /// HCL format implementation.
 #[derive(Debug, Clone, Copy)]
@@ -60,8 +68,10 @@ impl Format for Hcl {
             layout: HclLayout::default(),
         };
         let (value, notes) = reader.body_to_value(&body)?;
+        let mut provenance = ProvenanceMap::new();
         for (at, note) in notes {
             match note {
+                Note::At(place) => record_position(&mut provenance, at, place),
                 Note::Expr(expr) => {
                     reader.layout.exprs.insert(at, expr);
                 }
@@ -72,6 +82,7 @@ impl Format for Hcl {
         }
         Ok(Document::value_only(value, FormatTag::Hcl)
             .with_layout(Layout::Hcl(reader.layout))
+            .with_provenance(provenance)
             .with_source_bytes(bytes))
     }
 
@@ -250,12 +261,7 @@ impl HclLayout {
 
 /// `path` as a JSON Pointer, for a message.
 fn pointer_text(path: &[String]) -> String {
-    let pointer = crate::pointer::Pointer::new(
-        path.iter()
-            .map(|key| crate::pointer::Segment::Key(key.clone()))
-            .collect(),
-    )
-    .as_canonical();
+    let pointer = Pointer::new(path.iter().cloned().map(Segment::Key).collect()).as_canonical();
     format!("'{pointer}'")
 }
 
@@ -283,17 +289,105 @@ struct Reader<'a> {
     layout: HclLayout,
 }
 
-/// What the reader notes of an expression: what it read as and its source
-/// ([`HclLayout::exprs`]), or the source of an object key
-/// ([`HclLayout::keys`]).
+/// What the reader notes of a value: what an expression read as and its
+/// source ([`HclLayout::exprs`]), the source of an object key
+/// ([`HclLayout::keys`]), or where in the file the value is.
 #[derive(Debug, Clone)]
 enum Note {
     Expr(Expr),
     Key(String),
+    At(Place),
 }
 
-/// The expressions of a body, each by its path from that body.
-type BodyExprs = Vec<(Vec<String>, Note)>;
+/// Where in the file a value is.
+#[derive(Debug, Clone)]
+struct Place {
+    /// Its first byte.
+    start: usize,
+    /// The lines it is the text of, when it is a heredoc's content.
+    heredoc: Option<HeredocLines>,
+}
+
+/// The lines of a heredoc's content.
+#[derive(Debug, Clone)]
+struct HeredocLines {
+    /// From the start of the first line to the end of the last.
+    range: std::ops::Range<usize>,
+    /// How many characters `<<-` takes off each line; 0 for `<<`.
+    indent: u32,
+}
+
+impl Place {
+    /// A value that starts at the byte `start`.
+    fn at(start: usize) -> Self {
+        Self {
+            start,
+            heredoc: None,
+        }
+    }
+
+    /// Where the value `expr`, read as `value`, is: its first byte, but a
+    /// heredoc with content is at that content, less the indent `<<-` takes
+    /// off its first line.
+    fn of(text: &str, expr: &EditExpression, value: &Value) -> Option<Self> {
+        if let (EditExpression::HeredocTemplate(heredoc), Value::String(content)) = (expr, value)
+            && !heredoc.template.is_empty()
+            && let Some(range) = heredoc.template.span()
+            && let Some(lines) = text.get(range.clone())
+        {
+            let first = |text: &str| text.split('\n').next().unwrap_or_default().len();
+            let cut = cut_from_line(
+                &lines.as_bytes()[..first(lines)],
+                &content.as_bytes()[..first(content)],
+            );
+            return Some(Self {
+                start: range.start + cut.unwrap_or(0),
+                heredoc: Some(HeredocLines {
+                    range,
+                    indent: heredoc
+                        .indent()
+                        .map_or(0, |indent| u32::try_from(indent).unwrap_or(u32::MAX - 1)),
+                }),
+            });
+        }
+        expr.span().map(|span| Self::at(span.start))
+    }
+}
+
+/// The notes of a body, each by its path from that body.
+type BodyNotes = Vec<(Vec<String>, Note)>;
+
+/// Place the value at `path` at `place`, unless an earlier note did: a
+/// label level many blocks share is at the first of them.
+///
+/// The span is a position and nothing more — empty, with no line range:
+/// only a textual edit reads the rest, and HCL has none. That of a
+/// heredoc covers its content, with the baseline that places what a rule
+/// finds inside it.
+fn record_position(provenance: &mut ProvenanceMap, path: Vec<String>, place: Place) {
+    let pointer = Pointer::new(path.into_iter().map(Segment::Key).collect());
+    provenance.entry(pointer.as_canonical()).or_insert_with(|| {
+        let Place { start, heredoc } = place;
+        let (lines, indent) = match &heredoc {
+            Some(heredoc) => (heredoc.range.clone(), heredoc.indent),
+            None => (start..start, 0),
+        };
+        Provenance::Original {
+            pointer,
+            span: Some(ValueSpan {
+                value_range: start..lines.end,
+                line_range: lines,
+                indent,
+                context: SpanContext::BlockMapValue,
+            }),
+            inline_offset: heredoc.map(|_| InlineBaseline {
+                byte_start: 0,
+                line: 1,
+                col: indent + 1,
+            }),
+        }
+    });
+}
 
 impl Reader<'_> {
     /// Convert a body (top-level or nested block body), as `hcl-edit` reads
@@ -315,16 +409,16 @@ impl Reader<'_> {
     /// whose keys one map cannot hold apart: an attribute and a block of
     /// one name, or blocks of one type with different label counts.
     ///
-    /// Returns the body's value, and its expressions ([`HclLayout::exprs`])
-    /// by their paths from the body.
-    fn body_to_value(&mut self, body: &EditBody) -> Result<(Value, BodyExprs)> {
+    /// Returns the body's value, and the notes of what is in it by their
+    /// paths from the body.
+    fn body_to_value(&mut self, body: &EditBody) -> Result<(Value, BodyNotes)> {
         let mut out: IndexMap<String, Value> = IndexMap::new();
         let mut slots: HashMap<String, Slot> = HashMap::new();
-        let mut exprs = BodyExprs::new();
-        // The expressions of each block body, by the block's type and
-        // labels, one entry per repeat: a repeated block's bodies become
-        // a list, and the path of each expression takes its index.
-        let mut block_exprs: IndexMap<Vec<String>, Vec<BodyExprs>> = IndexMap::new();
+        let mut notes = BodyNotes::new();
+        // Where each block starts and the notes of its body, by the block's
+        // type and labels, one entry per repeat: a repeated block's bodies
+        // become a list, and the path of each note takes its index.
+        let mut blocks: IndexMap<Vec<String>, Vec<(Option<usize>, BodyNotes)>> = IndexMap::new();
         for structure in body.iter() {
             match structure {
                 EditStructure::Attribute(attr) => {
@@ -343,36 +437,43 @@ impl Reader<'_> {
                     self.check_expression_keys(&expr, &attr.value)?;
                     let mut val = hcl_value_to_value(HclValue::from(expr));
                     restore_in_expression(&attr.value, &mut val);
-                    collect_exprs(
-                        self.text,
-                        &attr.value,
-                        &val,
-                        &mut vec![key.clone()],
-                        &mut exprs,
-                    );
+                    let mut path = vec![key.clone()];
+                    collect_exprs(self.text, &attr.value, &val, &mut path, &mut notes);
+                    collect_positions(self.text, &attr.value, &val, &mut path, &mut notes);
                     slots.insert(key.clone(), Slot::Attribute);
                     out.insert(key, val);
                 }
                 EditStructure::Block(block) => {
-                    let (at, body_exprs) = self.insert_block(&mut out, &mut slots, block)?;
-                    block_exprs.entry(at).or_default().push(body_exprs);
+                    let (at, body_notes) = self.insert_block(&mut out, &mut slots, block)?;
+                    let start = block.ident.span().map(|span| span.start);
+                    blocks.entry(at).or_default().push((start, body_notes));
                 }
             }
         }
-        for (at, bodies) in block_exprs {
+        for (at, bodies) in blocks {
+            // The type, each label under it and, with repeats, their list.
+            if let Some(&(Some(start), _)) = bodies.first() {
+                notes.extend(
+                    (1..=at.len()).map(|len| (at[..len].to_vec(), Note::At(Place::at(start)))),
+                );
+            }
             let repeated = bodies.len() > 1;
-            for (index, body) in bodies.into_iter().enumerate() {
-                for (rest, expr) in body {
-                    let mut path = at.clone();
-                    if repeated {
-                        path.push(index.to_string());
+            for (index, (start, body)) in bodies.into_iter().enumerate() {
+                let mut to_body = at.clone();
+                if repeated {
+                    to_body.push(index.to_string());
+                    if let Some(start) = start {
+                        notes.push((to_body.clone(), Note::At(Place::at(start))));
                     }
+                }
+                for (rest, note) in body {
+                    let mut path = to_body.clone();
                     path.extend(rest);
-                    exprs.push((path, expr));
+                    notes.push((path, note));
                 }
             }
         }
-        Ok((Value::Map(out), exprs))
+        Ok((Value::Map(out), notes))
     }
 
     /// Insert a block into `parent` honouring the labels-as-keys nesting
@@ -390,14 +491,14 @@ impl Reader<'_> {
     /// or a type earlier blocks of this body carried a different number of
     /// labels for: a map level cannot hold both labels and a body.
     ///
-    /// Returns the block's type and labels, and the expressions of its
-    /// body by their paths from the body.
+    /// Returns the block's type and labels, and the notes of its body by
+    /// their paths from the body.
     fn insert_block(
         &mut self,
         parent: &mut IndexMap<String, Value>,
         slots: &mut HashMap<String, Slot>,
         block: &EditBlock,
-    ) -> Result<(Vec<String>, BodyExprs)> {
+    ) -> Result<(Vec<String>, BodyNotes)> {
         let identifier = block.ident.as_str().to_owned();
         let labels: Vec<String> = block
             .labels
@@ -439,7 +540,7 @@ impl Reader<'_> {
         self.path.extend(labels.iter().cloned());
         let body = self.body_to_value(&block.body);
         self.path.truncate(depth);
-        let (body, exprs) = body?;
+        let (body, notes) = body?;
         let mut at = Vec::with_capacity(labels.len() + 1);
         at.push(identifier.clone());
         at.extend(labels.iter().cloned());
@@ -449,14 +550,14 @@ impl Reader<'_> {
         // keeps every block of this type at one label count.
         let Some((last, inner)) = labels.split_last() else {
             add_repeat(parent, identifier, body);
-            return Ok((at, exprs));
+            return Ok((at, notes));
         };
         let mut map = label_map(parent, identifier);
         for label in inner {
             map = label_map(map, label.clone());
         }
         add_repeat(map, last.clone(), body);
-        Ok((at, exprs))
+        Ok((at, notes))
     }
 
     /// Fail on an object whose keys repeat once they are the strings a
@@ -575,7 +676,7 @@ fn collect_exprs(
     expr: &EditExpression,
     value: &Value,
     path: &mut Vec<String>,
-    out: &mut BodyExprs,
+    out: &mut BodyNotes,
 ) {
     use hcl::edit::expr::ObjectKey;
     match (expr, value) {
@@ -625,13 +726,56 @@ fn collect_exprs(
     }
 }
 
+/// Note in `out` where `expr`, read as `value` at `path` from its body,
+/// starts, and every item and member inside it. A value in parentheses is
+/// at the parenthesis, unless it is a heredoc; what is inside it, at its
+/// own place.
+fn collect_positions(
+    text: &str,
+    expr: &EditExpression,
+    value: &Value,
+    path: &mut Vec<String>,
+    out: &mut BodyNotes,
+) {
+    let mut inner = expr;
+    while let EditExpression::Parenthesis(outer) = inner {
+        inner = outer.inner();
+    }
+    let placed = match inner {
+        EditExpression::HeredocTemplate(_) => inner,
+        _ => expr,
+    };
+    if let Some(place) = Place::of(text, placed, value) {
+        out.push((path.clone(), Note::At(place)));
+    }
+    match (inner, value) {
+        (EditExpression::Array(items), Value::Array(values)) => {
+            for (index, (item, value)) in items.iter().zip(values).enumerate() {
+                path.push(index.to_string());
+                collect_positions(text, item, value, path, out);
+                path.pop();
+            }
+        }
+        // The members of the map are those of the object, in its order: an
+        // object whose keys repeat was refused.
+        (EditExpression::Object(object), Value::Map(map)) => {
+            for ((_, member), (key, value)) in object.iter().zip(map) {
+                path.push(key.clone());
+                collect_positions(text, member.expr(), value, path, out);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Note in `out` the expression `expr`, read as `value` at `path`, whole.
 fn note_whole(
     text: &str,
     expr: &EditExpression,
     value: &Value,
     path: &[String],
-    out: &mut BodyExprs,
+    out: &mut BodyNotes,
 ) {
     if let Some(source) = expr.span().and_then(|span| text.get(span)) {
         out.push((
@@ -1840,6 +1984,92 @@ mod tests {
         let set = layout.after_edit("set", &path(&["t"]), false).unwrap();
         assert!(set.keys.is_empty() && layout.notes_differ(&set));
         assert!(!layout.notes_differ(&layout.moved()));
+    }
+
+    /// The line and column `pointer` resolves to in `doc`.
+    fn place(doc: &Document, pointer: &str) -> Option<(u32, u32)> {
+        doc.as_ir().line_col_for(&Pointer::parse(pointer).unwrap())
+    }
+
+    #[test]
+    fn each_node_is_placed_at_its_expression_or_its_block() {
+        let src = "a = 1\n\
+                   r \"t\" \"x/y\" {\n  o = {\n    k = [1, f(2)]\n  }\n\
+                   \x20 in { p = 1 }\n  in { p = 2 }\n}\n\
+                   r \"t\" \"z\" {\n  h = <<EOT\ntext\nEOT\n  g = ({ m = -2 })\n}\n";
+        let doc = Hcl.parse(src.as_bytes()).expect("parse");
+        for (pointer, want) in [
+            ("", None),
+            ("/a", Some((1, 5))),
+            ("/r", Some((2, 1))),
+            ("/r/t", Some((2, 1))),
+            ("/r/t/x~1y", Some((2, 1))),
+            ("/r/t/x~1y/o", Some((3, 7))),
+            ("/r/t/x~1y/o/k", Some((4, 9))),
+            ("/r/t/x~1y/o/k/0", Some((4, 10))),
+            ("/r/t/x~1y/o/k/1", Some((4, 13))),
+            ("/r/t/x~1y/in", Some((6, 3))),
+            ("/r/t/x~1y/in/0", Some((6, 3))),
+            ("/r/t/x~1y/in/1", Some((7, 3))),
+            ("/r/t/x~1y/in/1/p", Some((7, 12))),
+            ("/r/t/z", Some((9, 1))),
+            ("/r/t/z/h", Some((11, 1))),
+            ("/r/t/z/g", Some((13, 7))),
+            ("/r/t/z/g/m", Some((13, 14))),
+            ("/nope", None),
+        ] {
+            assert_eq!(place(&doc, pointer), want, "{pointer}");
+        }
+        assert!(doc.spans().is_empty() && !doc.is_write_aware() && doc.edits_by_rewrite());
+    }
+
+    #[test]
+    fn a_heredoc_is_placed_at_its_content() {
+        let src = "a = <<-E\n\t\tx\n\n\t\t\ty\n\tE\nb = [<<E\n  x\nE\n]\nc = <<N\nN\n\
+                   d = <<-E\n\n    x\n  E\ne = (<<-E\n  x\n  E\n)\n";
+        for src in [src.to_owned(), src.replace('\n', "\r\n")] {
+            let doc = Hcl.parse(src.as_bytes()).expect("parse");
+            for (pointer, want, baseline, cols) in [
+                ("/a", (2, 3), Some(3), Some(vec![3, 1, 3, 1])),
+                ("/b/0", (7, 1), Some(1), Some(vec![])),
+                // Nothing in it: at its marker.
+                ("/c", (10, 5), None, None),
+                // Its first line is blank, and has no indent to take off.
+                ("/d", (13, 1), Some(5), Some(vec![1, 5, 1])),
+                ("/e", (17, 3), Some(3), Some(vec![3, 1])),
+            ] {
+                assert_eq!(place(&doc, pointer), Some(want), "{pointer}");
+                let ir = doc.as_ir();
+                let at = Pointer::parse(pointer).unwrap();
+                let col = ir.inline_offset_for(&at).map(|baseline| baseline.col);
+                assert_eq!(col, baseline, "{pointer}");
+                assert_eq!(ir.inline_line_cols_for(&at), cols, "{pointer}");
+            }
+        }
+    }
+
+    #[test]
+    fn after_an_edit_the_places_are_those_of_the_new_text() {
+        let src = "# note\n\na = 1\nb { c = 2 }\nb { c = 3 }\n";
+        let pointer = |p: &str| Pointer::parse(p).unwrap();
+        let mut doc = Hcl.parse(src.as_bytes()).expect("parse");
+        // Nothing to change, and a refused batch: the bytes stay, and so do
+        // the places in them.
+        doc.set_at(&pointer("/a"), Value::Int(1)).expect("no-op");
+        doc.edit_batch(|doc| {
+            doc.del_at(&pointer("/a"))?;
+            doc.del_at(&pointer("/nope"))
+        })
+        .expect_err("refused");
+        assert_eq!(place(&doc, "/b/1/c"), Some((5, 9)));
+
+        doc.del_at(&pointer("/b/0")).expect("del");
+        assert_eq!(place(&doc, "/b/1/c"), None);
+        let fresh = Hcl.parse(doc.original_bytes()).expect("parse");
+        for at in ["/a", "/b", "/b/c"] {
+            assert!(place(&doc, at).is_some(), "{at}");
+            assert_eq!(place(&doc, at), place(&fresh, at), "{at}");
+        }
     }
 
     #[test]

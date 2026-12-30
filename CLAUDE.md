@@ -34,7 +34,7 @@ These are *decisions*, not omissions — don't add them without an issue that re
 - `--quote-style` / `--flow-style` / `--strip-comments` flags. Require a comment-preserving emitter; currently only the textual-edit path preserves, native writers don't.
 - XSD / RelaxNG / Schematron schema validators. Only JSON Schema 2020-12 is supported.
 - OpenAPI runtime request/response validation. Only OpenAPI shape rules.
-- HCL spans — Terraform diagnostics report at line 1 today.
+- Textual edits for HCL — positions serve diagnostics only; point edits rewrite the file through its writer.
 - Outbound network calls from rules — `$ref` and `schema_file` are local-only; `extract`+`nested` reparses inline. The CLI itself only hits the network for `dq self check` / `update`.
 
 ## Build & test

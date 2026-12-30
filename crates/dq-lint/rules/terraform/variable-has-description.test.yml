@@ -9,6 +9,7 @@ tests:
       violations:
         - rule: terraform.variable-has-description
           message_contains: "region"
+          line: 1
   - name: variable with description passes
     input: |
       variable "region" {
@@ -28,6 +29,7 @@ tests:
       violations:
         - rule: terraform.variable-has-description
           message_contains: "x"
+          line: 2
   - name: multiple variables, only undocumented one fires
     input: |
       variable "a" {
@@ -40,6 +42,7 @@ tests:
       violations:
         - rule: terraform.variable-has-description
           message_contains: "b"
+          line: 4
   - name: top-level attributes in place of blocks are skipped
     input: |
       resource = "x"
@@ -68,3 +71,4 @@ tests:
       violations:
         - rule: terraform.variable-has-description
           message_contains: "region"
+          line: 1

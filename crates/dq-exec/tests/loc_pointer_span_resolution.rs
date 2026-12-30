@@ -117,10 +117,10 @@ loc:
 
 /// Map a byte offset to a 1-indexed `(line, col)` against `bytes`.
 ///
-/// Mirrors the helper in `crates/dq-core/src/ir/mod.rs::derive_line_col`
-/// byte-for-byte — the test re-implements it here rather than importing a
-/// crate-private function so a future regression that diverged the two
-/// surfaces here.
+/// Counts byte by byte what `dq-core` looks up in its index of line starts
+/// (`crates/dq-core/src/document/source.rs`); the test counts on its own
+/// rather than import the crate-private lookup, so that the two disagreeing
+/// shows here.
 fn byte_to_line_col(bytes: &[u8], idx: usize) -> (u32, u32) {
     let cap = idx.min(bytes.len());
     let mut line: u32 = 1;

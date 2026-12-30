@@ -31,7 +31,7 @@ validation error becomes one diagnostic:
 
 - the error's `instancePath` is the diagnostic's pointer, and its position
   comes from the IR's spans (`line:col` on YAML / JSON / TOML /
-  Dockerfile, line 1 elsewhere);
+  HCL / Dockerfile, line 1 elsewhere);
 - the message is the optional `message` prefix, the `keywordLocation`, and the
   validator's text, joined with `: `: `/properties/age/type: "twelve" is
   not of type "integer"`, or with `message: shape`, `shape:
@@ -102,8 +102,11 @@ response validation. OpenAPI documents are checked for shape only
 ## Composite (`extract` + `nested`)
 
 A composite rule lints one format embedded in another — YAML in a Markdown
-code block, JSON in a YAML block scalar — and reports findings at their
-position in the outer file.
+code block, JSON in a YAML block scalar or an HCL heredoc — and reports findings
+at their position in the outer file. An inner document that does not parse is
+reported at the line of the error. A finding of the nested rule is as exact as
+the reader of the inner format: the YAML reader used here records no positions,
+so such a finding lands where the embedded document starts.
 
 ```yaml
 id: markdown.code-blocks-yaml-valid

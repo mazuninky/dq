@@ -154,7 +154,7 @@ The host's embedded jq engine (jaq; see [reference/jq.md](reference/jq.md)).
 **`lint() -> list<diagnostic>`** — the findings for the current document,
 in the order they should be reported. The host turns each into a dq
 diagnostic: the file is the file under lint; if `pointer` parses and the
-format has spans (YAML, JSON, TOML), `line` / `col` come from the source
+format has positions (YAML, JSON, TOML, HCL, Dockerfile), `line` / `col` come from the source
 position of that node; otherwise the diagnostic lands at the document's
 origin — `1:1` for a file, the first line of the document for a stream
 document. Plugin diagnostics carry no references and no fix payload.

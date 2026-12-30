@@ -8,6 +8,7 @@ tests:
       violations:
         - rule: terraform.state-backend-required
           message_contains: "no backend"
+          line: 1
   - name: terraform block with s3 backend passes
     input: |
       terraform {
@@ -65,6 +66,7 @@ tests:
       violations:
         - rule: terraform.state-backend-required
           message_contains: "no backend"
+          line: 1
   - name: a backend in the first of two terraform blocks passes
     input: |
       terraform {

@@ -21,8 +21,8 @@
 //!
 //! # Design notes
 //!
-//! - `Ir<'a>` is `Copy` — three borrowed fields, all of which are themselves
-//!   `Copy` (`&Value`, `&ProvenanceMap`, [`FormatTag`]). Callers can pass it
+//! - `Ir<'a>` is `Copy` — borrows and plain values, all of which are
+//!   themselves `Copy`. Callers can pass it
 //!   into nested helpers without explicit `&` re-borrows.
 //! - [`OwnedIr`] mirrors `Ir<'a>` for cases where ownership of the triple is
 //!   required (e.g. the result of a transformation that allocated a new
@@ -60,6 +60,7 @@
 
 use indexmap::IndexMap;
 
+use crate::document::source::{LineIndex, SourceBytes};
 use crate::document::spans::ValueSpan;
 use crate::document::{FormatTag, Value};
 use crate::pointer::Pointer;
@@ -106,7 +107,7 @@ pub enum SyntheticReason {
 ///
 /// Populated by parsers for scalars whose body is meant to be re-parsed by
 /// another format (YAML block scalars `|` / `>` / `|-` / `>-`, markdown fenced
-/// code blocks). `None` everywhere else.
+/// code blocks, HCL heredocs). `None` everywhere else.
 ///
 /// This is the side-channel that lets composite-rule evaluation (Phase 4 of
 /// `add-validation-and-extended-formats`, see the
@@ -140,7 +141,7 @@ pub struct InlineBaseline {
 /// `Original` carries the source pointer (always present so callers can
 /// route back into the document) plus an optional [`ValueSpan`]. The span
 /// is `None` for read-only formats whose parser does not record byte
-/// ranges (jsonl, hcl, ini, dotenv, csv, tsv, ignore-list, markdown
+/// ranges (jsonl, ini, dotenv, csv, tsv, ignore-list, markdown
 /// body) — the pointer is still meaningful for navigation, only
 /// position-aware lookup is unavailable.
 ///
@@ -229,6 +230,9 @@ pub struct Ir<'a> {
     /// Borrowed source bytes — the parser's `original_bytes` for write-aware
     /// documents, an empty slice otherwise. See [`Ir::line_col_for`].
     bytes: &'a [u8],
+    /// The line index of `bytes` the document keeps; `None` for bytes
+    /// that came without a document, whose lines each lookup finds anew.
+    lines: Option<&'a LineIndex>,
     /// Byte offset in `bytes` where the document this IR views begins —
     /// `Some` only for one document of a multi-document stream (see
     /// [`crate::Document::stream_documents`]). See [`Ir::origin_line_col`].
@@ -272,7 +276,22 @@ impl<'a> Ir<'a> {
             provenance,
             format,
             bytes,
+            lines: None,
             origin: None,
+        }
+    }
+
+    /// [`Ir::with_bytes`] over the bytes of a document, whose line index
+    /// every lookup then shares.
+    pub(crate) fn with_source(
+        value: &'a Value,
+        provenance: &'a ProvenanceMap,
+        format: FormatTag,
+        source: &'a SourceBytes,
+    ) -> Self {
+        Self {
+            lines: Some(source.lines()),
+            ..Self::with_bytes(value, provenance, format, source)
         }
     }
 
@@ -375,7 +394,9 @@ impl<'a> Ir<'a> {
     /// starts at — `[n]` for content line `n + 1` — when a line may start
     /// left of the [`InlineBaseline::col`]: a Markdown fence indented by
     /// `col - 1` blanks takes at most that many from each content line, so
-    /// a line indented less starts at its first non-blank. Empty when every
+    /// a line indented less starts at its first non-blank; an HCL `<<-`
+    /// heredoc takes the same indent off every line but an empty one, and
+    /// none off a line an interpolation runs on to. Empty when every
     /// line starts at the baseline's column (a baseline at column 1, or no
     /// span or source bytes to look the lines up in); `None` without a
     /// baseline.
@@ -391,9 +412,20 @@ impl<'a> Ir<'a> {
         let end = span.value_range.end.min(self.bytes.len());
         let start = span.line_range.start.min(end);
         let strip = baseline.col - 1;
+        // The content of a heredoc says what was taken off each line.
+        let mut content = match (self.format, pointer.resolve(self.value)) {
+            (FormatTag::Hcl, Ok(Value::String(content))) => {
+                Some(content.as_bytes().split(|&b| b == b'\n'))
+            }
+            _ => None,
+        };
         let cols = self.bytes[start..end]
             .split(|&b| b == b'\n')
             .map(|line| {
+                let read = content.as_mut().and_then(Iterator::next);
+                if let Some(cut) = read.and_then(|read| cut_from_line(line, read)) {
+                    return u32::try_from(cut + 1).unwrap_or(u32::MAX);
+                }
                 let blanks = line.iter().take_while(|&&b| b == b' ').count();
                 1 + u32::try_from(blanks).unwrap_or(u32::MAX).min(strip)
             })
@@ -424,7 +456,7 @@ impl<'a> Ir<'a> {
         if self.bytes.is_empty() {
             return None;
         }
-        Some(derive_line_col(self.bytes, span.value_range.start))
+        Some(self.line_col_at(span.value_range.start))
     }
 
     /// The `(line, col)` a diagnostic falls back to when nothing about it
@@ -437,30 +469,27 @@ impl<'a> Ir<'a> {
     #[must_use]
     pub fn origin_line_col(&self) -> (u32, u32) {
         match self.origin {
-            Some(origin) if !self.bytes.is_empty() => derive_line_col(self.bytes, origin),
+            Some(origin) if !self.bytes.is_empty() => self.line_col_at(origin),
             _ => (1, 1),
+        }
+    }
+
+    /// The 1-indexed `(line, col)` of the byte offset `at` in the source.
+    fn line_col_at(&self, at: usize) -> (u32, u32) {
+        match self.lines {
+            Some(lines) => lines.line_col(self.bytes, at),
+            None => LineIndex::default().line_col(self.bytes, at),
         }
     }
 }
 
-/// Derive a 1-indexed `(line, col)` for byte offset `idx` in `bytes`.
-///
-/// The load-bearing primitive for the IR layer's diagnostic-position chain
-/// (Phase 2 of `add-ir-foundation`), independent of any one parser.
-#[must_use]
-fn derive_line_col(bytes: &[u8], idx: usize) -> (u32, u32) {
-    let cap = idx.min(bytes.len());
-    let mut line: u32 = 1;
-    let mut col: u32 = 1;
-    for &b in &bytes[..cap] {
-        if b == b'\n' {
-            line = line.saturating_add(1);
-            col = 1;
-        } else {
-            col = col.saturating_add(1);
-        }
-    }
-    (line, col)
+/// How many bytes a reader took off the start of the source line `line`
+/// to read it as `content`, neither with its `\n`; `None` when `content`
+/// is not the rest of `line`. A `\r` at the end of either does not count.
+pub(crate) fn cut_from_line(line: &[u8], content: &[u8]) -> Option<usize> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let content = content.strip_suffix(b"\r").unwrap_or(content);
+    line.strip_suffix(content).map(<[u8]>::len)
 }
 
 /// Owned IR: a `(Value, ProvenanceMap, FormatTag)` triple that holds the
@@ -534,7 +563,7 @@ pub struct StreamDocument<'a> {
     value: &'a Value,
     provenance: ProvenanceMap,
     format: FormatTag,
-    bytes: &'a [u8],
+    source: &'a SourceBytes,
     /// Start of the first line holding a node of this document, or of its
     /// `---` line when no node lies inside it (an empty document); `None`
     /// for a read-only parse.
@@ -560,7 +589,7 @@ impl<'a> StreamDocument<'a> {
     /// as the fallback position of a diagnostic.
     #[must_use]
     pub fn as_ir(&self) -> Ir<'_> {
-        let ir = Ir::with_bytes(self.value, &self.provenance, self.format, self.bytes);
+        let ir = Ir::with_source(self.value, &self.provenance, self.format, self.source);
         match self.origin {
             Some(origin) => ir.with_origin(origin),
             None => ir,
@@ -571,7 +600,7 @@ impl<'a> StreamDocument<'a> {
 /// Split a stream's `documents` and its `/{doc_idx}/...`-keyed
 /// `provenance` into one [`StreamDocument`] per document.
 ///
-/// `bounds`, when known, is each document's byte range in `bytes` — from
+/// `bounds`, when known, is each document's byte range in `source` — from
 /// the start of its `---` line (its first line, for an implicit document)
 /// to where the next document begins. A document's origin is the first
 /// line holding one of its spans, but only when that line lies inside the
@@ -582,7 +611,7 @@ pub(crate) fn split_stream<'a>(
     documents: &'a [Value],
     provenance: &ProvenanceMap,
     format: FormatTag,
-    bytes: &'a [u8],
+    source: &'a SourceBytes,
     bounds: Option<&[std::ops::Range<usize>]>,
 ) -> Vec<StreamDocument<'a>> {
     let mut parts: Vec<StreamDocument<'a>> = documents
@@ -593,7 +622,7 @@ pub(crate) fn split_stream<'a>(
             value,
             provenance: ProvenanceMap::new(),
             format,
-            bytes,
+            source,
             origin: None,
         })
         .collect();
@@ -733,7 +762,7 @@ mod tests {
 
     #[test]
     fn span_for_returns_none_for_original_without_span() {
-        // Read-only formats (jsonl/hcl/ini/...) emit `Original { pointer,
+        // Formats without positions (jsonl/ini/...) emit `Original { pointer,
         // span: None }`. The pointer is meaningful for navigation but
         // span-aware lookup must report `None` so callers fall back to
         // file-level diagnostics.
@@ -744,7 +773,7 @@ mod tests {
             pointer.as_canonical(),
             Provenance::original(pointer.clone(), None),
         );
-        let ir = Ir::new(&value, &provenance, FormatTag::Hcl);
+        let ir = Ir::new(&value, &provenance, FormatTag::Ini);
         assert_eq!(ir.span_for(&pointer), None);
     }
 
