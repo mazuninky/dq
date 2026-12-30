@@ -21,6 +21,13 @@ breaking changes are listed first under Changed.
   at the block when one is missing; they reported 1:1. A composite rule places a
   parse error inside a heredoc on its own line. `line:` works in the fixture of
   an HCL rule.
+- `dq lint` and `dq check` say how many files each rule checked: `rules: [{id,
+  files}]` beside `diagnostics` in the data formats (`json`, `yaml`, `toml`,
+  `toon`, `jsonl`), and on stderr under `-v`.
+- `--require-used` on `lint` and `check`: a rule that checked no file is a
+  `lint.unused_rule` result and exit 3. A typo in `match.glob` or `match.filter`
+  gave "no findings" and exit 0. `lint` does not ask it of `@std` rules, and is
+  refused (exit 6) when it loaded no others.
 
 ### Changed
 
@@ -28,6 +35,8 @@ breaking changes are listed first under Changed.
   has a `match.glob`.** The glob was matched against the name of the fixture
   file, so normally such a case skipped the rule and passed by expecting no
   violation. Add a `path` to it.
+- The data formats of `lint` and `check` have a new top-level key, `rules`. A
+  consumer that compares the whole report needs an update.
 - `match.glob` does not count a leading `./` of the path or of the glob:
   `dq lint ./k8s/a.yaml` skipped a rule for `k8s/**` that
   `dq lint k8s/a.yaml` ran. A glob that matched the dot itself (`*/*.yaml` for

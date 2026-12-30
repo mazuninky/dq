@@ -9,6 +9,7 @@ use std::io::Write;
 
 use crate::cli::{Cli, LintArgs};
 use crate::commands::lint_core::{self, LintRun};
+use crate::commands::rule_coverage::RequireUsed;
 use crate::output::Reporter;
 
 /// Run the `lint` command.
@@ -16,7 +17,8 @@ use crate::output::Reporter;
 /// # Errors
 ///
 /// - [`crate::error::InvalidInput`] (exit 6) for write-flag rejection,
-///   unknown `--rules` entries, or zero-match globs.
+///   unknown `--rules` entries, zero-match globs, or `--require-used` when
+///   no rule outside `@std` was loaded.
 /// - [`crate::error::LintFail`] (exit 4) on any error-severity diagnostic.
 /// - [`crate::error::LintWarnStrict`] (exit 1) on warn-severity diagnostics
 ///   under `--strict`.
@@ -27,6 +29,8 @@ use crate::output::Reporter;
 /// - [`crate::error::RuleErrorFail`] (exit 3) when a rule raised on a file
 ///   and `--allow-rule-errors` is not set: the other rules and files are
 ///   still linted and the report written.
+/// - [`crate::error::UnusedRuleFail`] (exit 3) under `--require-used` when
+///   a rule that is not of `@std` checked no file.
 pub fn run(
     cli: &Cli,
     args: &LintArgs,
@@ -45,6 +49,11 @@ pub fn run(
         extra: Vec::new(),
         suppress_auto_bind: false,
         allow_rule_errors: args.allow_rule_errors,
+        require_used: if args.require_used {
+            RequireUsed::AllButStd
+        } else {
+            RequireUsed::Nothing
+        },
     };
     lint_core::run(cli, run, input_format, reporter, out)
 }
@@ -95,6 +104,7 @@ mod tests {
             files: vec![path],
             rules: Vec::new(),
             allow_rule_errors: false,
+            require_used: false,
         };
         let reporter = JsonReporter;
         let mut out: Vec<u8> = Vec::new();
@@ -135,6 +145,7 @@ check:
             files: vec![doc_path],
             rules: vec![rule_path.to_string()],
             allow_rule_errors: false,
+            require_used: false,
         };
         let reporter = JsonReporter;
         let mut out: Vec<u8> = Vec::new();
@@ -172,6 +183,7 @@ check:
             files: vec![doc_path],
             rules: vec![rule_path.to_string()],
             allow_rule_errors: false,
+            require_used: false,
         };
         let reporter = JsonReporter;
         let mut out: Vec<u8> = Vec::new();
@@ -190,6 +202,7 @@ check:
             files: vec![Utf8PathBuf::from("x.yaml")],
             rules: Vec::new(),
             allow_rule_errors: false,
+            require_used: false,
         };
         let reporter = JsonReporter;
         let mut out: Vec<u8> = Vec::new();

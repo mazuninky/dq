@@ -29,6 +29,10 @@
 //! </testsuites>
 //! ```
 //!
+//! A diagnostic about no file has the suite's name as its `classname`, an
+//! attribute consumers group by, and a body without the
+//! `<file>:<line>:<col>` line.
+//!
 //! Severity → `<failure type="...">` mapping: `error → "error"`,
 //! `warn` / `warning` → `"warning"`, `info` → `"info"`, anything unknown
 //! collapses onto `"info"` (matching the SARIF reporter's "lenient default"
@@ -45,7 +49,10 @@
 use std::io::Write;
 
 use crate::error::InvalidInput;
-use crate::output::Reporter;
+use crate::output::{Reporter, diagnostic_path};
+
+/// The name of the one `<testsuite>`.
+const SUITE: &str = "dq-lint";
 
 /// JUnit XML reporter — writes one `<testsuites>` document per call.
 #[derive(Debug, Clone, Copy, Default)]
@@ -93,7 +100,7 @@ pub fn build_junit(diagnostics: &[serde_json::Value]) -> String {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<testsuites>\n");
     out.push_str(&format!(
-        "  <testsuite name=\"dq-lint\" tests=\"{total}\" failures=\"{failures}\" errors=\"0\" skipped=\"0\">\n"
+        "  <testsuite name=\"{SUITE}\" tests=\"{total}\" failures=\"{failures}\" errors=\"0\" skipped=\"0\">\n"
     ));
     for d in diagnostics {
         write_testcase(&mut out, d);
@@ -105,7 +112,7 @@ pub fn build_junit(diagnostics: &[serde_json::Value]) -> String {
 
 fn write_testcase(out: &mut String, d: &serde_json::Value) {
     let rule_id = d.get("rule_id").and_then(|s| s.as_str()).unwrap_or("");
-    let path = d.get("path").and_then(|s| s.as_str()).unwrap_or("");
+    let path = diagnostic_path(d);
     let message = d.get("message").and_then(|s| s.as_str()).unwrap_or("");
     let severity = d.get("severity").and_then(|s| s.as_str());
     let failure_type = map_failure_type(severity);
@@ -122,12 +129,15 @@ fn write_testcase(out: &mut String, d: &serde_json::Value) {
 
     out.push_str(&format!(
         "    <testcase classname=\"{}\" name=\"{}\">\n",
-        escape_attribute(path),
+        escape_attribute(path.unwrap_or(SUITE)),
         escape_attribute(rule_id),
     ));
     // Failure body: `<file>:<line>:<col>\n<message>` and an optional
     // `References:` block when the diagnostic carries non-empty references.
-    let mut body = format!("{path}:{line}:{col}\n{message}");
+    let mut body = match path {
+        Some(path) => format!("{path}:{line}:{col}\n{message}"),
+        None => message.to_owned(),
+    };
     if let Some(refs) = d.get("references").and_then(|v| v.as_array())
         && !refs.is_empty()
     {
@@ -387,5 +397,17 @@ mod tests {
         assert_eq!(map_failure_type(Some("warn")), "warning");
         assert_eq!(map_failure_type(Some("warning")), "warning");
         assert_eq!(map_failure_type(Some("info")), "info");
+    }
+
+    #[test]
+    fn a_diagnostic_about_no_file_has_no_place() {
+        let out = build_junit(&[serde_json::json!({
+            "rule_id": "r", "severity": "error", "message": "m", "line": 1, "col": 1,
+        })]);
+        assert!(
+            out.contains("<testcase classname=\"dq-lint\" name=\"r\">"),
+            "{out}"
+        );
+        assert!(out.contains("message=\"m\">m</failure>"), "{out}");
     }
 }

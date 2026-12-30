@@ -229,6 +229,20 @@ pub struct RuleErrorFail {
     pub count: usize,
 }
 
+/// Marker error returned by `lint` and `check` under `--require-used` when a
+/// rule checked no file. Maps to exit code 3 (`PARSE_ERROR`), as
+/// [`RuleErrorFail`] does and for the same reason: "no findings" would mean
+/// "not checked".
+///
+/// Each rule has already been named on stderr with the reason, and in a
+/// structured report it is a `lint.unused_rule` result.
+#[derive(Debug, thiserror::Error)]
+#[error("{count} rule(s) checked no file (--require-used)")]
+pub struct UnusedRuleFail {
+    /// Number of rules that checked no file.
+    pub count: usize,
+}
+
 /// `--doc N` named a document the file does not have. Maps to exit code 2
 /// (`NOT_FOUND`) — the same family as a JSON Pointer that addresses no
 /// node: the file is fine, the address is not in it.

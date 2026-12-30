@@ -39,6 +39,8 @@
 //! # 2 tests, 2 failures
 //! ```
 //!
+//! A diagnostic about no file has no `file`, `line` and `col`.
+//!
 //! Every diagnostic is reported as `not ok` because all diagnostics represent
 //! findings — severity does NOT gate the line type. The footer prints
 //! `# <N> tests, <N> failures` (both numbers equal because every diagnostic is
@@ -56,7 +58,7 @@
 use std::io::Write;
 
 use crate::error::InvalidInput;
-use crate::output::Reporter;
+use crate::output::{Reporter, diagnostic_path};
 
 /// TAP 13 reporter — writes one TAP document per call.
 #[derive(Debug, Clone, Copy, Default)]
@@ -108,7 +110,7 @@ fn write_diagnostic(out: &mut String, idx: usize, d: &serde_json::Value) {
     let rule_id = d.get("rule_id").and_then(|s| s.as_str()).unwrap_or("");
     let message = d.get("message").and_then(|s| s.as_str()).unwrap_or("");
     let severity = normalize_severity(d.get("severity").and_then(|s| s.as_str()));
-    let path = d.get("path").and_then(|s| s.as_str()).unwrap_or("");
+    let path = diagnostic_path(d);
     let line = d
         .get("line")
         .and_then(serde_json::Value::as_u64)
@@ -137,9 +139,11 @@ fn write_diagnostic(out: &mut String, idx: usize, d: &serde_json::Value) {
     // data between `---` and `...`. Each line is indented by two spaces.
     out.push_str("  ---\n");
     out.push_str(&format!("  severity: {severity}\n"));
-    out.push_str(&format!("  file: {path}\n"));
-    out.push_str(&format!("  line: {line}\n"));
-    out.push_str(&format!("  col: {col}\n"));
+    if let Some(path) = path {
+        out.push_str(&format!("  file: {path}\n"));
+        out.push_str(&format!("  line: {line}\n"));
+        out.push_str(&format!("  col: {col}\n"));
+    }
     out.push_str(&format!(
         "  message: \"{}\"\n",
         yaml_escape_double_quoted(message)
@@ -411,6 +415,17 @@ mod tests {
         assert_eq!(
             yaml_escape_double_quoted("a\u{1}b\u{7f}\u{85}\u{2028}c\\\"d"),
             "a\\x01b\\x7F\\x85\\Lc\\\\\\\"d"
+        );
+    }
+
+    #[test]
+    fn a_diagnostic_about_no_file_has_no_place() {
+        let out = build_tap(&[serde_json::json!({
+            "rule_id": "r", "severity": "error", "message": "m", "line": 1, "col": 1,
+        })]);
+        assert!(
+            out.contains("  severity: error\n  message: \"m\"\n  ...\n"),
+            "{out}"
         );
     }
 }

@@ -43,6 +43,10 @@ impl Reporter for ToonReporter {
         ensure_toon_value(value)?;
         self.report(&value.to_serde_json(), w)
     }
+
+    fn wants_rule_counts(&self) -> bool {
+        true
+    }
 }
 
 /// Opens a float marker: U+E000, a private-use character TOON writes bare.

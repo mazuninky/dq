@@ -79,6 +79,18 @@ fn assert_lints_without_a_rule_raising(name: &str, src: &str) {
         .stderr(predicate::str::contains("runtime error").not());
 }
 
+/// The ids of the rules that reported something in a `-F json` report. Its
+/// `rules` name every loaded rule, so the text of the report does not tell.
+fn reported_rules(stdout: &[u8]) -> Vec<String> {
+    let report: serde_json::Value = serde_json::from_slice(stdout).expect("JSON stdout");
+    report["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .map(|found| found["rule_id"].as_str().expect("rule_id").to_owned())
+        .collect()
+}
+
 #[test]
 fn a_circleci_config_is_not_linted_as_a_github_workflow() {
     let src = "\
@@ -100,12 +112,17 @@ workflows:
     let dir = TempDir::new().expect("tempdir");
     std::fs::create_dir(dir.path().join(".circleci")).expect("mkdir");
     std::fs::write(dir.path().join(".circleci/config.yml"), src).expect("write fixture");
-    dq().current_dir(dir.path())
+    let run = dq()
+        .current_dir(dir.path())
         .args(["--no-color", "lint", "-F", "json", ".circleci/config.yml"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("github-actions.").not())
         .stderr("");
+    let reported = reported_rules(&run.get_output().stdout);
+    assert!(
+        !reported.iter().any(|id| id.starts_with("github-actions.")),
+        "{reported:?}"
+    );
 }
 
 #[test]
@@ -118,12 +135,17 @@ fn a_github_workflow_is_still_linted_by_the_github_actions_rules() {
         "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n",
     )
     .expect("write fixture");
-    dq().current_dir(dir.path())
+    let run = dq()
+        .current_dir(dir.path())
         .args(["--no-color", "lint", "-F", "json", "ci.yml"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("github-actions.has-timeout"))
         .stderr("");
+    let reported = reported_rules(&run.get_output().stdout);
+    assert!(
+        reported.iter().any(|id| id == "github-actions.has-timeout"),
+        "{reported:?}"
+    );
 }
 
 #[test]

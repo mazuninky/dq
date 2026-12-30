@@ -16,5 +16,11 @@ expression: normalized
         "https://kubernetes.io/docs/concepts/containers/images/#updating-images"
       ]
     }
+  ],
+  "rules": [
+    {
+      "id": "test.k8s.image-pull-policy-always",
+      "files": 1
+    }
   ]
 }

@@ -76,7 +76,7 @@ use std::io::Write;
 use indexmap::IndexSet;
 
 use crate::error::InvalidInput;
-use crate::output::Reporter;
+use crate::output::{Reporter, diagnostic_path};
 
 /// SARIF 2.1.0 reporter — writes a single-run SARIF document per call.
 #[derive(Debug, Clone, Copy, Default)]
@@ -229,16 +229,12 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The `level`, `message` and `locations` of the result for `d`.
+/// The `level`, `message` and `locations` of the result for `d`; without
+/// `locations` when `d` names no file.
 fn diagnostic_to_result(d: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
     let level = map_severity(d.get("severity").and_then(|s| s.as_str()));
     let message = d
         .get("message")
-        .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .to_owned();
-    let path = d
-        .get("path")
         .and_then(|s| s.as_str())
         .unwrap_or_default()
         .to_owned();
@@ -259,6 +255,9 @@ fn diagnostic_to_result(d: &serde_json::Value) -> serde_json::Map<String, serde_
     let mut result = serde_json::Map::new();
     result.insert("level".to_owned(), serde_json::Value::from(level));
     result.insert("message".to_owned(), text_message(&message));
+    let Some(path) = diagnostic_path(d) else {
+        return result;
+    };
     result.insert(
         "locations".to_owned(),
         serde_json::json!([{

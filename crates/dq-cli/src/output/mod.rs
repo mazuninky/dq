@@ -268,13 +268,32 @@ pub trait Reporter {
     /// `"rules": [{ "id", "description", "references" }]`, one entry per
     /// rule the producer knows of.
     ///
-    /// Only SARIF describes its rules (`tool.driver.rules`); every other
-    /// reporter prints the envelope as is or ignores the extra key, so the
-    /// default is `false` and the producers (`lint`, `check`, `validate`)
-    /// leave the key out.
+    /// Only SARIF describes its rules (`tool.driver.rules`), so the default
+    /// is `false` and the producers (`lint`, `check`, `validate`) leave the
+    /// catalogue out.
     fn wants_rule_catalog(&self) -> bool {
         false
     }
+
+    /// Whether the envelope of `lint` and `check` should carry, next to
+    /// `diagnostics`, how many files each rule checked: `"rules": [{ "id",
+    /// "files" }]`, one entry per loaded rule.
+    ///
+    /// `true` for the reporters that print the envelope as data (JSON, YAML,
+    /// TOML, JSONL, TOON). It is the key of the catalogue, so a reporter
+    /// asks for one of the two at most.
+    fn wants_rule_counts(&self) -> bool {
+        false
+    }
+}
+
+/// The file a diagnostic is about; `None` when it is about no file (an inline
+/// rule that checked nothing), so that a report names no place for it.
+pub(crate) fn diagnostic_path(diagnostic: &serde_json::Value) -> Option<&str> {
+    diagnostic
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty())
 }
 
 /// Whether each of the two streams is coloured: stdout as [`resolve_color`]

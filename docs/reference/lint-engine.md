@@ -11,8 +11,8 @@ the `dq-exec` crate (`crates/dq-exec/src/`); the standard library of rules is
 
 | Command | Purpose |
 |---|---|
-| `dq lint <files/globs>… [--rules SRC]… [--allow-rule-errors]` | Run rule sets over files. |
-| `dq check (--rule ID-OR-PATH \| --inline YAML) <files>… [--allow-rule-errors]` | Run one rule. No auto-binding. |
+| `dq lint <files/globs>… [--rules SRC]… [--allow-rule-errors] [--require-used]` | Run rule sets over files. |
+| `dq check (--rule ID-OR-PATH \| --inline YAML) <files>… [--allow-rule-errors] [--require-used]` | Run one rule. No auto-binding. |
 | `dq fix <files/globs>… [--rules SRC]… [--allow-rule-errors]` | Apply rule fixes; write modes as in [write-commands.md](write-commands.md). |
 | `dq test <dir \| @std/NS \| @std>` | Run every `*.test.yml` fixture under a directory, or the embedded fixtures of a standard namespace (`@std`: of every namespace). |
 | `dq explain <rule-id>` | Description, severity, references of a rule (`console` or `json`). |
@@ -37,7 +37,9 @@ files' findings and the parse error on stderr, as before. `dq fix` still
 stops at such a file: it writes files.
 
 A rule that raises a jq error did not run, and its findings may be missing, so
-that run exits 3 as well; see [below](#a-rule-that-raises).
+that run exits 3 as well; see [below](#a-rule-that-raises). So does a run under
+`--require-used` in which a rule checked no file; see
+[below](#a-rule-that-checks-nothing).
 
 ## Rule files
 
@@ -130,6 +132,50 @@ A failed file outranks a rule error in `fix --continue-on-error` (exit 7). A
 check or the document start: it stays a warning. `dq test` fails a case whose
 rule raises. In the library, `Evaluator::evaluate` returns the errors beside the
 diagnostics.
+
+### A rule that checks nothing
+
+A typo in `match.glob` or `match.filter` keeps a rule off every file, and "no
+findings" then means "not checked". dq counts, per loaded rule, the files it
+**checked**: format, glob and filter let it through, and its check ran to the
+end, on at least one document of the file. A stream is one file, and so is a file
+named twice, `./a.yaml` and `a.yaml` included. A composite rule is counted by its
+outer rule.
+
+- **The report** in a data format (`json`, `yaml`, `toml`, `toon`, `jsonl`) has
+  the counts beside the findings, one entry per loaded rule in load order, zeros
+  included: `"rules": [{"id": "org.no-debug", "files": 112}]`. `-v` prints them on
+  stderr. The console, SARIF, JUnit and TAP do not carry them.
+- **`--require-used`** (`lint`, `check`) makes a rule that checked no file an
+  error: a result under `lint.unused_rule`, severity `error`, at the rule file or
+  directory, a line on stderr, under `-q` too, and exit 3. The message names the
+  gate that closed last:
+
+```
+ERROR rule checked no file rule_id=org.no-debug source=rules.yml reason=match.glob 'job/**' matched none of the 112 file(s) of its format
+1 rule(s) checked no file (--require-used)
+```
+
+Use the flag where the run covers all the files the rules are for, as in CI. A
+pre-commit hook passes only the changed files, and rules rightly match nothing
+there. `dq lint` does not ask it of `@std` rules, since a namespace always has
+rules for files a repository does not hold; `dq check` asks it of whatever rule
+it was given. A `lint` with the flag that loads no rule but `@std` ones is refused
+(exit 6): there is nothing to ask it of, as when the run starts in a directory
+without `.dq/rules`. A plugin is no rule here. A copy made with `dq rules add
+@std/k8s` is a set of your own rules, and the flag asks it of each of them.
+
+A rule that raised, or that is for a file that does not parse, is not reported a
+second time as unused: the run already fails and says why. Under
+`--allow-rule-errors` a rule that raised on every file is. When several things
+fail a run, its last line on stderr is about the first of: a file that does not
+parse, a rule error, an unused rule. Each is named on stderr; under `-q` only the
+first of several files that do not parse is.
+
+The count sees the gates of the rule itself, not the check. A typo inside
+`check.jq` (`.spec.contaners[]?`), or in the `match` of a composite's nested rule,
+checks every file and finds nothing; a
+[fixture](#fixture-tests-dq-test) catches it.
 
 ### Diagnostics
 

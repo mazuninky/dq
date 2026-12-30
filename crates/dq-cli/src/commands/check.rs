@@ -18,6 +18,7 @@ use dq_exec::{RuleLoader, RuleSet, RuleSource};
 
 use crate::cli::{CheckArgs, Cli};
 use crate::commands::lint_core::{self, LintRun};
+use crate::commands::rule_coverage::RequireUsed;
 use crate::error::InvalidInput;
 use crate::output::Reporter;
 
@@ -30,6 +31,8 @@ use crate::output::Reporter;
 ///   the rule id can't be resolved.
 /// - [`crate::error::RuleErrorFail`] (exit 3) when the rule raised on a file
 ///   and `--allow-rule-errors` is not set.
+/// - [`crate::error::UnusedRuleFail`] (exit 3) under `--require-used` when
+///   the rule checked no file, an `@std` one too: the user named it.
 /// - [`crate::error::LintFail`] / [`crate::error::LintWarnStrict`] for
 ///   non-zero exit codes (see [`crate::commands::lint_core`]).
 pub fn run(
@@ -62,6 +65,11 @@ pub fn run(
         extra,
         suppress_auto_bind: true,
         allow_rule_errors: args.allow_rule_errors,
+        require_used: if args.require_used {
+            RequireUsed::All
+        } else {
+            RequireUsed::Nothing
+        },
     };
     lint_core::run(cli, run, input_format, reporter, out)
 }
@@ -203,6 +211,7 @@ mod tests {
             inline: None,
             files: vec![Utf8PathBuf::from("f.yaml")],
             allow_rule_errors: false,
+            require_used: false,
         };
         let reporter = JsonReporter;
         let mut out: Vec<u8> = Vec::new();
@@ -236,6 +245,7 @@ check:
             inline: Some(inline.to_owned()),
             files: vec![path],
             allow_rule_errors: false,
+            require_used: false,
         };
         let reporter = JsonReporter;
         let mut out: Vec<u8> = Vec::new();
@@ -253,6 +263,7 @@ check:
             inline: None,
             files: vec![Utf8PathBuf::from("f.yaml")],
             allow_rule_errors: false,
+            require_used: false,
         };
         let reporter = JsonReporter;
         let mut out: Vec<u8> = Vec::new();
@@ -341,6 +352,7 @@ spec:
             inline: None,
             files: vec![path],
             allow_rule_errors: false,
+            require_used: false,
         };
         let reporter = JsonReporter;
         let mut out: Vec<u8> = Vec::new();
