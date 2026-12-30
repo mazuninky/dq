@@ -8,4 +8,3 @@
 
 # Test fixtures are byte-checked; never let git massage them.
 crates/*/tests/fixtures/** -text
-spikes/*/fixtures/** -text

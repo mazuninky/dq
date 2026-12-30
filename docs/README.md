@@ -7,25 +7,10 @@ Contributor documentation for dq. The user guide is the repository
 
 - [architecture.md](architecture.md) — principles, crate layering, how data
   flows through parse, read, write and lint.
-- [roadmap.md](roadmap.md) — what's next: active plans, open bugs, gaps,
-  deferred work, and what the project decided not to do.
 - [decisions.md](decisions.md) — dated log of the shipped changes: what each
   did, the decisions behind it, what it left out.
 - [plugin-abi.md](plugin-abi.md) — the `dq:plugin@0.1.0` WASM plugin contract
   (with [the WIT file](../crates/dq-plugin/wit/dq-plugin.wit)).
-
-## Plans
-
-Work in progress, with design and remaining steps.
-
-- [plans/add-std-skills-rules.md](plans/add-std-skills-rules.md) — `@std/skills`
-  rules for `SKILL.md` frontmatter and `evals.json`.
-- [plans/lint-fail-closed.md](plans/lint-fail-closed.md) — rules as gates: a
-  rule that raises fails the run; fixtures with a path; `.npmrc`.
-- [plans/skill-command.md](plans/skill-command.md) — `dq skill`: the agent skill
-  ships in the binary and updates with it (released in 2026.48.1).
-- [plans/structured-errors.md](plans/structured-errors.md) — a caret under the
-  offending byte and a JSON error object under `-F json` (phases 1 and 2 of 4 done).
 
 ## Reference
 
@@ -60,21 +45,3 @@ How dq behaves today.
 - [reference/skill.md](reference/skill.md) — `dq skill`, the automatic update.
 - [reference/distribution.md](reference/distribution.md) — versioning, release
   and Docker workflows, installers, self-update, CI.
-
-## Archive
-
-Historical documents in [archive/](archive/), kept for context:
-
-- [archive/dq-plan-2026-05.md](archive/dq-plan-2026-05.md) — the original
-  design document and milestone plan (M1–M12), in Russian. Its principles are
-  in [architecture.md](architecture.md), its open items in
-  [roadmap.md](roadmap.md).
-- [archive/plan-validation-2026-05-03.md](archive/plan-validation-2026-05-03.md)
-  — a review of the original plan's engineering conventions (May 2026).
-- Finished plans, with their design and measurements:
-  [archive/perf-json-parse-linear.md](archive/perf-json-parse-linear.md)
-  (linear-time JSON span map),
-  [archive/perf-jq-compile-cache.md](archive/perf-jq-compile-cache.md)
-  (each jq expression compiled once per evaluator) and
-  [archive/perf-pointer-recursive-walks.md](archive/perf-pointer-recursive-walks.md)
-  (one pointer through the `diff` and `merge` walks).

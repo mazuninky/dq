@@ -59,5 +59,4 @@ the writer (XML, HCL, INI, dotenv, CSV/TSV, JSON Lines) uses the writer's.
 canonicalisation, a watch mode and per-format knobs do not exist. The first
 three need an emitter that keeps comments; neither the YAML read path nor
 `toml_edit` nor the JSON writer exposes such control, and saphyr's scanner
-drops comment tokens before the event stream. See
-[../roadmap.md](../roadmap.md#decided-not-to-do).
+drops comment tokens before the event stream.

@@ -41,8 +41,8 @@ Examples:
 
 <!--
 Links to a spec, a similar feature in another tool, an Atlassian/Kubernetes/
-schema document, or an existing plan in docs/plans/ describing related work. Helpful
-even for rough proposals.
+schema document, or an existing issue describing related work. Helpful even for
+rough proposals.
 -->
 
 ### Alternatives considered

@@ -283,7 +283,7 @@ string, a number, a boolean or null exits 1 ("an HCL document is a body of
 attributes, so its root is a map, not an array").
 
 Limits: HCL documents carry no spans, so every Terraform diagnostic reports
-line 1 (an open item in [../roadmap.md](../roadmap.md)); each repeated
+line 1; each repeated
 block has its own pointer for when they do.
 
 ### INI / properties
@@ -566,7 +566,7 @@ from the global flags):
 `WriteOptions::default()` produces exactly what `write` produces. Textual
 edits never re-emit, so both flags are no-ops there (see [fmt.md](fmt.md)).
 `--quote-style`, `--flow-style` and `--strip-comments` do not exist; they need
-a comment-preserving emitter (see [../roadmap.md](../roadmap.md)).
+a comment-preserving emitter.
 
 ## Deliberately unsupported
 

@@ -19,8 +19,7 @@ YAML rules with jq or JSON Schema cover most checks
 ([reference/lint-engine.md](reference/lint-engine.md)). A plugin is for the
 rest: logic that is awkward in jq, a custom aggregation, a check that wants a
 real programming language. Plugins see the parsed document, not the file
-bytes; they cannot add new formats (the original plan's `parse` / `format`
-plugin exports were not built, see [roadmap.md](roadmap.md)).
+bytes; they cannot add new formats.
 
 ## Enabling plugins
 
@@ -363,5 +362,3 @@ load.
   per-rule hook.
 - No `dq plugin add` installer or registry; plugins are files in a directory
   you pass with `--plugins`.
-
-Open items are collected in [roadmap.md](roadmap.md).

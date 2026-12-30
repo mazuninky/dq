@@ -27,8 +27,7 @@ other reference pages (linked from the command table below).
 | `skill install`, `update`, `status`, `remove` | Install the agent skill embedded in the binary | [skill.md](skill.md) |
 | `generate-docs --output-dir DIR` | Hidden; writes completions and man pages for packaging | [distribution.md](distribution.md) |
 
-`dq config` and `dq init` from the original plan do not exist; see
-[../roadmap.md](../roadmap.md).
+There is no `dq config` and no `dq init`.
 
 ## How the binary is built
 
@@ -305,10 +304,9 @@ usage line, `--help` hint), including the usage errors raised by handlers
 (`--doc` refusals, stdin without `--input-format`, a `-F` a write command
 cannot keep a file in).
 
-Not implemented yet, although the original design asked for it: a JSON error
+Not implemented yet: a JSON error
 object on stderr under `-F json` (today `-F json` changes nothing about error
 rendering, except for `validate`, whose diagnostics go through the reporter).
-It is planned in [../plans/structured-errors.md](../plans/structured-errors.md).
 
 ## Exit codes
 

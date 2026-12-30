@@ -6,8 +6,7 @@
 //! - `String` → number of `char`s. **Note**: the spec calls for UTF-8 grapheme
 //!   clusters; M1 simplifies this to `chars().count()` which counts Unicode
 //!   scalar values rather than user-perceived characters. Real grapheme
-//!   counting requires `unicode-segmentation` and is deferred — see the
-//!   `docs/archive/dq-plan-2026-05.md` (M2/M9 notes) and `docs/roadmap.md`.
+//!   counting requires `unicode-segmentation` and is deferred.
 //! - Anything else (null, bool, int, float, big-int, big-float) is a
 //!   [`WrongType`] error (exit 1).
 

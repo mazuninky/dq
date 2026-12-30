@@ -5,8 +5,7 @@ files without damaging them, and it is a platform for writing linters over
 those files with nothing but YAML and jq. This page gives the principles
 behind it and how the code is layered. Behaviour in detail is in
 [reference/](reference/); why things were decided the way they were is in
-[decisions.md](decisions.md); the original Russian plan these principles come
-from is archived as [archive/dq-plan-2026-05.md](archive/dq-plan-2026-05.md).
+[decisions.md](decisions.md).
 
 ## Who it is for
 
@@ -61,7 +60,7 @@ Dependencies point downwards only:
 | `dq-cli` | The `dq` binary: clap argument parsing, command handlers, reporters, the bulk driver, exit-code mapping. A thin layer over the crates above. |
 
 Outside the workspace: `examples/plugin-rust/` (reference plugin, its own
-workspace) and `spikes/` (throwaway investigations, not built).
+workspace).
 
 ## How data flows
 
@@ -118,6 +117,5 @@ Kept on purpose; see [reference/cli.md](reference/cli.md#how-the-binary-is-built
 - **Checks that jq cannot express**: a WASM plugin
   ([plugin-abi.md](plugin-abi.md)).
 
-Anything user-visible or cross-crate starts with a plan in
-[plans/](plans/); when it ships, it gets a dated entry in
+Anything user-visible or cross-crate starts with an issue; when it ships, it gets a dated entry in
 [decisions.md](decisions.md) and the reference pages are updated.
