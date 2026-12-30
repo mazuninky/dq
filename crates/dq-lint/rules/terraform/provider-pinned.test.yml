@@ -8,6 +8,7 @@ tests:
       violations:
         - rule: terraform.provider-pinned
           message_contains: "aws"
+          line: 1
   - name: provider with exact version passes
     input: |
       provider "aws" {
@@ -36,6 +37,7 @@ tests:
       violations:
         - rule: terraform.provider-pinned
           message_contains: "kubernetes"
+          line: 4
   - name: required_providers entry exempts modern Terraform layout
     input: |
       terraform {
@@ -67,6 +69,7 @@ tests:
       violations:
         - rule: terraform.provider-pinned
           message_contains: "aws"
+          line: 8
   - name: aliased providers each pinned at block level pass
     input: |
       provider "aws" {
@@ -105,6 +108,7 @@ tests:
       violations:
         - rule: terraform.provider-pinned
           message_contains: "aws"
+          line: 1
   - name: a version-less required_providers in a second terraform block fires
     input: |
       terraform {
@@ -124,6 +128,7 @@ tests:
       violations:
         - rule: terraform.provider-pinned
           message_contains: "aws"
+          line: 11
   - name: required_providers in a second terraform block exempts every alias
     input: |
       terraform {

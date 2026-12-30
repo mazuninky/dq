@@ -8,6 +8,7 @@ tests:
       violations:
         - rule: terraform.module-pin-version
           message_contains: "vpc"
+          line: 1
   - name: registry module with version passes
     input: |
       module "vpc" {
@@ -39,6 +40,7 @@ tests:
       violations:
         - rule: terraform.module-pin-version
           message_contains: "x"
+          line: 1
   - name: git source pinned via ?ref= is exempt
     input: |
       module "vpc" {
@@ -69,3 +71,4 @@ tests:
       violations:
         - rule: terraform.module-pin-version
           message_contains: "vpc"
+          line: 1

@@ -8,6 +8,7 @@ tests:
       violations:
         - rule: terraform.output-no-sensitive-without-flag
           message_contains: "db_password"
+          line: 1
   - name: output with sensitive = true passes
     input: |
       output "db_password" {
@@ -32,6 +33,7 @@ tests:
       violations:
         - rule: terraform.output-no-sensitive-without-flag
           message_contains: "api_token"
+          line: 1
   - name: output named ssh_key fires
     input: |
       output "ssh_key" {
@@ -41,6 +43,7 @@ tests:
       violations:
         - rule: terraform.output-no-sensitive-without-flag
           message_contains: "ssh_key"
+          line: 1
   - name: top-level attributes in place of blocks are skipped
     input: |
       resource = "x"
@@ -64,3 +67,4 @@ tests:
       violations:
         - rule: terraform.output-no-sensitive-without-flag
           message_contains: "db_password"
+          line: 1

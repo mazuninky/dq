@@ -211,7 +211,7 @@ impl Document {
                 }),
             }
         };
-        let mut bytes = self.original_bytes.clone();
+        let mut bytes = self.original_bytes.to_vec();
         bytes.splice(at..at, text);
         let Some(Ok(fresh)) = parse_again(self.format, &bytes) else {
             return Err(());
@@ -231,7 +231,7 @@ impl Document {
         if !fits {
             return Err(());
         }
-        self.original_bytes = bytes;
+        self.original_bytes = bytes.into();
         self.value = fresh.value;
         self.spans = fresh.spans;
         self.provenance = fresh.provenance;

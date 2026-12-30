@@ -67,10 +67,12 @@ leaf projects into it. The Dockerfile parser, read-only, populates
 an `Original` entry with a span for every node of every instruction: the
 record, `instruction` and `line` at the keyword on the line the instruction
 starts on, `arguments` and everything inside it at the first argument on that
-line; the root has none. Every other format (JSONL, HCL, INI, dotenv,
-CSV/TSV, ignore-list, XML, frontmatter body) has an empty provenance map:
-diagnostics on them fall back to line 1. That is why Terraform findings
-report line 1 today.
+line; the root has none. The HCL parser populates one with a position for every
+node but the root and a node under an empty key
+([formats.md](formats.md#hcl) says which position); it is a place and nothing
+more, so HCL still has no textual edits. Every other format (JSONL,
+INI, dotenv, CSV/TSV, ignore-list, XML, frontmatter body) has an empty
+provenance map: diagnostics on them fall back to line 1.
 
 ### Inline offsets
 
@@ -86,6 +88,9 @@ scalar's content starts so composite rules can project inner positions:
   many blanks from a line: a content line indented less starts at its own
   first non-blank, and `Ir::inline_line_cols_for` gives that column line by
   line.
+- HCL heredocs: `Some({byte_start: 0, line: 1, col})` with `col` the file
+  column the content starts at: 1 for `<<EOT`, after the indent it takes off
+  for `<<-EOT`. `Ir::inline_line_cols_for` gives the column line by line.
 - JSON strings with `\n` escapes: best effort, may be `None`.
 - Everything else: `None`; composite rules then fall back to the anchor's
   span.

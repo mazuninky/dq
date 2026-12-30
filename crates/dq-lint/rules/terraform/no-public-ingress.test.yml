@@ -13,6 +13,7 @@ tests:
       violations:
         - rule: terraform.no-public-ingress
           message_contains: "cidr_blocks"
+          line: 6
   - name: gcp firewall with public source_ranges fires
     input: |
       resource "google_compute_firewall" "open" {
@@ -28,6 +29,7 @@ tests:
       violations:
         - rule: terraform.no-public-ingress
           message_contains: "source_ranges"
+          line: 4
   - name: private CIDR is allowed
     input: |
       resource "aws_security_group" "internal" {
@@ -50,6 +52,7 @@ tests:
     expected:
       violations:
         - rule: terraform.no-public-ingress
+          line: 3
   - name: egress 0.0.0.0/0 is not flagged
     input: |
       resource "aws_security_group" "web" {
@@ -76,6 +79,7 @@ tests:
       violations:
         - rule: terraform.no-public-ingress
           message_contains: "cidr_blocks"
+          line: 6
   - name: aws ipv6_cidr_blocks ::/0 in ingress fires
     input: |
       resource "aws_security_group" "v6" {
@@ -90,6 +94,7 @@ tests:
       violations:
         - rule: terraform.no-public-ingress
           message_contains: "ipv6_cidr_blocks"
+          line: 6
   - name: gcp firewall with public ipv6 source_ranges fires
     input: |
       resource "google_compute_firewall" "v6" {
@@ -105,6 +110,7 @@ tests:
       violations:
         - rule: terraform.no-public-ingress
           message_contains: "source_ranges"
+          line: 4
   - name: multiple ingress blocks — public one fires
     input: |
       resource "aws_security_group" "web" {
@@ -125,6 +131,7 @@ tests:
       violations:
         - rule: terraform.no-public-ingress
           message_contains: "cidr_blocks"
+          line: 12
   - name: public ingress in the first of repeated blocks fires
     input: |
       resource "aws_security_group" "web" {
@@ -145,3 +152,4 @@ tests:
       violations:
         - rule: terraform.no-public-ingress
           message_contains: "cidr_blocks"
+          line: 6

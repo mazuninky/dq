@@ -233,7 +233,7 @@ dq validate -F sarif deploy.yaml 2> dq-results.sarif
 | JSON              | ✓    | ✓     | object key order            |
 | JSONL / NDJSON    | ✓    | ✓     | line-oriented               |
 | TOML              | ✓    | ✓     | comments + order            |
-| HCL / Terraform   | ✓    | ✓     | labels-as-keys; spans @ line 1 |
+| HCL / Terraform   | ✓    | ✓     | labels-as-keys; findings have line:col |
 | XML / .pom / .xsd | ✓    | ✓     | partial; mixed content → `#text` |
 | INI / properties  | ✓    | ✓     | section order               |
 | dotenv (`.env*`)  | ✓    | ✓     | source order + quotes       |
@@ -364,7 +364,7 @@ dq completions fish > ~/.config/fish/completions/dq.fish
 - **No XSD / RelaxNG / Schematron** schema validators — only JSON Schema 2020-12.
 - **No OpenAPI runtime validation** — only OpenAPI shape rules at lint time.
 - **No `--quote-style` / `--flow-style` / `--strip-comments`** — would require a comment-preserving emitter; today only textual-edit preserves.
-- **HCL spans** report at line 1; column-precise spans aren't supported yet.
+- **No textual edits for HCL**: findings carry the real line and column, but a point edit rewrites the file through the writer and drops comments.
 
 ## References
 

@@ -10,14 +10,25 @@ match:
   format: hcl
 check:
   jq: |
+    # A key as a segment of a JSON Pointer.
+    def segment: "/" + (tostring | gsub("~"; "~0") | gsub("/"; "~1"));
+    # The body at a pointer, or each body of a repeated block at its own.
+    def bodies($at): if type == "array" then to_entries[] | {at: "\($at)/\(.key)", body: .value} else {at: $at, body: .} end;
+    # Where to point in a body: an attribute it has, else the block itself.
+    def member($key): if type == "object" and has($key) then "/" + $key else "" end;
     # A root that is not a map yields nothing instead of raising.
     objects | [.variable // {} | objects | to_entries[]
       | .key as $name
-      | .value | (if type == "array" then .[] else . end)
+      | .value | bodies("/variable" + ($name | segment))
+      | .at as $at
+      | .body
       | select(.description? == null
               or (.description | type != "string")
               or (.description | length == 0))
-      | {name: $name}][]
+      | {name: $name, pointer: ($at + member("description"))}][]
   message: "Variable '{{ .name }}' has no description"
+loc:
+  # The `description` argument, or the variable block without one.
+  pointer: '.pointer'
 references:
   - https://developer.hashicorp.com/terraform/language/values/variables#input-variable-documentation

@@ -150,7 +150,7 @@ dq fix -i --rules @std/k8s deploy.yaml
 | JSON | `.json` | ✅ | ✅ | `preserve_order` for object keys |
 | JSON Lines | `.jsonl`, `.ndjson` | ✅ | ✅ | one record per line |
 | TOML | `.toml` | ✅ | ✅ | textual edit preserves comments & ordering |
-| HCL | `.tf`, `.hcl` | ✅ | ✅ | labels-as-keys nesting; spans report at line 1 |
+| HCL | `.tf`, `.hcl` | ✅ | ✅ | labels-as-keys nesting; diagnostics carry line and column |
 | XML | `.xml`, `.pom`, `.xsd` | ✅ | ✅ | partial round-trip; mixed content folds into `"#text"` |
 | INI / properties | `.ini`, `.properties` | ✅ | ✅ | section/key pointers |
 | dotenv | `.env`, `.env.*` | ✅ | ✅ | flat KEY=VALUE map |

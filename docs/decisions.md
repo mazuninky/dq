@@ -442,3 +442,18 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **An error counts rules over the whole file**, whichever way they are written, so that a rule has one number in a list, a stream and a mix of both.
 
 **Deferred or left out.** `dq rules add FILE` does not check the file's rules. `dq test` does not read a TOML input.
+
+## 2026-12-30 — HCL findings carry their line and column
+
+**What it did.** The HCL reader records where every value and block stands, and the `@std/terraform` rules point there. It reverses "HCL spans: still out" of the format expansion. Behaviour: [reference/formats.md](reference/formats.md#hcl).
+
+**Decisions and reasons**
+
+- **Positions, not textual edits.** A finding without a line is of little use in a file of a few hundred lines. Edits that keep comments are a separate, larger piece of work, and positions do not need them: the document gets a provenance map, as a Dockerfile does, and no span map. What any write command produces for an HCL file does not change.
+- **An attribute is placed at its value, a block at its type name.** The first is what YAML, JSON and TOML do. A block has no value of its own to point at, and its first line is where a reader looks.
+- **A heredoc is placed at its content**, as a YAML block scalar is, so that a composite rule counts lines from the right one.
+- **Positions are those of the text that is there.** An edit rewrites the file, so its places are read from the new text; between the edits of a batch there are none.
+- **The line starts of a document are indexed once**, at the first position asked for. Every finding used to count lines from the top of the file, in every format; with positions in HCL, 20,000 findings in 900 KB took half a minute. The index belongs to the bytes, and changing them drops it.
+- **Every read records them, not only `lint`.** It costs about 60 ms per MB, and configuration files are kilobytes. A second reader, as YAML and JSON have, would have to be kept in step, and fixtures could not check a line.
+
+**Deferred or left out.** Positions of comments; a node under an empty key, which no dq pointer can name.

@@ -19,20 +19,32 @@ check:
   # bodies: two `provider "aws"` blocks (an alias next to the default) are
   # `provider.aws: [{...}, {...}]`, two `terraform {}` blocks are
   # `terraform: [{...}, {...}]`. `bodies` turns either shape into a stream
-  # of bodies, so every aliased provider block is checked on its own, and
-  # a `required_providers` in any `terraform` block counts.
+  # of bodies, `bodies_at` into one with the pointer of each, so every
+  # aliased provider block is checked on its own, and a
+  # `required_providers` in any `terraform` block counts.
   jq: |
+    # A key as a segment of a JSON Pointer.
+    def segment: "/" + (tostring | gsub("~"; "~0") | gsub("/"; "~1"));
+    # The body at a pointer, or each body of a repeated block at its own.
+    def bodies_at($at): if type == "array" then to_entries[] | {at: "\($at)/\(.key)", body: .value} else {at: $at, body: .} end;
+    # Where to point in a body: an attribute it has, else the block itself.
+    def member($key): if type == "object" and has($key) then "/" + $key else "" end;
     # A root that is not a map yields nothing instead of raising.
     def bodies: if type == "array" then .[] else . end;
     objects | ([.terraform | bodies | objects | .required_providers? | bodies | objects]
       | add // {}) as $req
     | [.provider // {} | objects | to_entries[]
       | .key as $name
-      | .value | bodies | objects
+      | .value | bodies_at("/provider" + ($name | segment))
+      | .at as $at
+      | .body | objects
       | select(.version? == null)
       | select(($req[$name]? | type) != "object"
                or (($req[$name]?.version // null) == null))
-      | {name: $name}][]
+      | {name: $name, pointer: ($at + member("version"))}][]
   message: "Provider '{{ .name }}' has no version constraint (set it on the provider block or in terraform.required_providers)"
+loc:
+  # The provider block, or a `version` it sets to null.
+  pointer: '.pointer'
 references:
   - https://developer.hashicorp.com/terraform/language/providers/requirements

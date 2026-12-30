@@ -282,9 +282,20 @@ blocks, so only a map can be written as one: `-F hcl` of an array, a
 string, a number, a boolean or null exits 1 ("an HCL document is a body of
 attributes, so its root is a map, not an array").
 
-Limits: HCL documents carry no spans, so every Terraform diagnostic reports
-line 1; each repeated
-block has its own pointer for when they do.
+Positions, for `loc.pointer`, schema checks and composite anchors:
+
+| Pointer | Place in the file |
+|---|---|
+| an attribute (`/resource/aws_instance/web/ami`), an item or a member inside its value | the first byte of the value |
+| a heredoc | the first byte of its content; an empty one, its marker |
+| a block (`/terraform`, `/resource/aws_instance/web`) | the block's type name |
+| one of several blocks of a kind (`/ingress/1`) | that block's type name |
+| a label level or the list of such blocks (`/resource`, `/ingress`) | the first block under it |
+| the root, and a node under an empty key | none: `1:1` |
+
+After an edit the positions are those of the text dq wrote. They serve
+diagnostics alone: HCL has no textual edits, comments and layout are dropped as
+said above.
 
 ### INI / properties
 

@@ -82,10 +82,10 @@ pub(crate) fn load_document_for_rewrite(
 ///
 /// This helper mirrors [`load_document_with_path`] but routes YAML and
 /// JSON through their span-collecting parsers. Every other format falls
-/// through to `Format::parse` (span-aware for TOML via `toml_edit`,
-/// span-less and read-only for the rest by design — the spec at
-/// `add-ir-foundation/specs/data-query-ir/spec.md` documents the
-/// fall-through to `(1, 1)` for those formats).
+/// through to `Format::parse`: span-aware for TOML via `toml_edit`;
+/// positions for diagnostics alone, with no textual edits, for HCL,
+/// Dockerfile and a Markdown fenced code block's content; none for the
+/// rest, whose findings fall through to `(1, 1)`.
 ///
 /// We deliberately do NOT change the semantics of [`load_document_with_path`]
 /// — it is shared with every read command (`get`, `query`, `select`, etc.)

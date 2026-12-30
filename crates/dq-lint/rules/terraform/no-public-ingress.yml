@@ -21,29 +21,28 @@ check:
   #
   # Per the HCL JSON encoding, multiple `ingress {}` blocks on a single
   # resource serialize as an array — one block becomes an object, two+
-  # become an array of objects. The leading `(if type == "array" then
-  # .[] else . end)` normalises both shapes into a stream of objects so
-  # we don't silently miss the "two ingress blocks, one is public" case.
+  # become an array of objects. Both shapes are read, so we don't
+  # silently miss the "two ingress blocks, one is public" case.
   # IPv6 ::/0 is treated as equally permissive as IPv4 0.0.0.0/0.
   jq: |
-    [
-      ( .. | objects | .ingress?
-        | (if type == "array" then .[] else . end)
+    # A JSON Pointer is built for the paths found alone: one for every map
+    # of a large file is most of the time of a run.
+    def segment: "/" + (tostring | gsub("~"; "~0") | gsub("/"; "~1"));
+    def public: arrays | select(any(. == "0.0.0.0/0" or . == "::/0"));
+    path(
+      ( .. | objects | .ingress
+        | if type == "array" then .[] else . end
         | objects
-        | to_entries[]?
-        | select(.key == "cidr_blocks" or .key == "ipv6_cidr_blocks")
-        | select(.value | type == "array")
-        | select(.value | any(. == "0.0.0.0/0" or . == "::/0"))
-        | {key: .key}
+        | .[keys_unsorted[] | select(. == "cidr_blocks" or . == "ipv6_cidr_blocks")]
+        | public
       ),
-      ( .. | objects | to_entries[]?
-        | select(.key == "source_ranges")
-        | select(.value | type == "array")
-        | select(.value | any(. == "0.0.0.0/0" or . == "::/0"))
-        | {key: .key}
-      )
-    ] | flatten | .[]
+      ( .. | objects | .source_ranges | public )
+    ) as $path
+    | {key: $path[-1], pointer: ([$path[] | segment] | join(""))}
   message: "{{ .key }} contains 0.0.0.0/0 (or ::/0) — restrict to a private CIDR or named source"
+loc:
+  # The list of source ranges.
+  pointer: '.pointer'
 references:
   - https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/security-group-rules.html
   - https://cloud.google.com/vpc/docs/firewalls

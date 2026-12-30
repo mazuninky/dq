@@ -47,6 +47,7 @@
 //! 6. Prefix every projected diagnostic's message with the outer
 //!    `message` template so users see `<outer message>: <inner message>`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use camino::Utf8Path;
@@ -276,12 +277,16 @@ pub(crate) fn run_composite(
         }
     };
 
+    // Items of one anchor share its position: finding it reads every line
+    // of the content there.
+    let mut anchors = HashMap::new();
     for item in array {
         process_extract_item(
             outer_rule,
             composite,
             path,
             ir,
+            &mut anchors,
             item,
             current_depth,
             max_depth,
@@ -294,12 +299,13 @@ pub(crate) fn run_composite(
 /// look up the format, parse `value`, and either emit a parse-failed
 /// diagnostic or recurse into the nested rule.
 #[allow(clippy::too_many_arguments)]
-fn process_extract_item(
+fn process_extract_item<'i>(
     outer_rule: &CompiledRule,
     composite: &CompiledCompositeCheck,
     path: &Utf8Path,
     outer_ir: &dq_core::Ir<'_>,
-    item: &dq_core::Value,
+    anchors: &mut HashMap<&'i str, AnchorPosition>,
+    item: &'i dq_core::Value,
     current_depth: usize,
     max_depth: usize,
     out: &mut Evaluation,
@@ -374,7 +380,9 @@ fn process_extract_item(
 
     // Resolve outer anchor coordinates up front — used for both the
     // parse-failed branch and the projected-diagnostic branch.
-    let anchor_position = resolve_anchor_position(outer_id, outer_ir, anchor_str);
+    let anchor_position = anchors
+        .entry(anchor_str)
+        .or_insert_with(|| resolve_anchor_position(outer_id, outer_ir, anchor_str));
 
     let inner_doc = match parser.parse(value_str.as_bytes()) {
         Ok(doc) => doc,

@@ -17,7 +17,10 @@ check:
     objects | [.terraform | if type == "array" then .[] else . end | objects] as $blocks
     | select($blocks | length > 0)
     | select($blocks | all(.backend == null))
-    | {summary: "no backend configured"}
+    | {summary: "no backend configured", pointer: "/terraform"}
   message: "terraform block has no backend — state will be local"
+loc:
+  # The terraform block, the first of several.
+  pointer: '.pointer'
 references:
   - https://developer.hashicorp.com/terraform/language/settings/backends/configuration

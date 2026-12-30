@@ -24,6 +24,7 @@
 mod insert;
 mod number;
 mod read_back;
+pub(crate) mod source;
 pub mod spans;
 mod stream;
 
@@ -38,6 +39,7 @@ use crate::error::{Error, PathErrorKind};
 use crate::ir::{Ir, Provenance, ProvenanceMap};
 use crate::pointer::{Pointer, Segment};
 use crate::textual_edit::{insertion_renderer_for_format, renderer_for_format};
+use source::SourceBytes;
 
 pub(crate) use number::{DecimalParts, float_literal_value, may_exceed_f64};
 pub use number::{plain_float, shortest_float};
@@ -210,7 +212,7 @@ pub enum FrontmatterKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     value: Value,
-    original_bytes: Vec<u8>,
+    original_bytes: SourceBytes,
     spans: SpanMap,
     format: FormatTag,
     multi_doc: bool,
@@ -225,11 +227,12 @@ pub struct Document {
     ///
     /// One [`Provenance::Original`] entry per pointer in `spans`, sharing
     /// the same canonical RFC 6901 keys. Empty for read-only formats whose
-    /// parsers do not record byte ranges (jsonl, hcl, ini, dotenv, csv,
-    /// tsv, ignore-list, markdown body) — see [`Document::as_ir`] for how
+    /// parsers do not record byte ranges (jsonl, ini, dotenv, csv, tsv,
+    /// ignore-list, markdown body) — see [`Document::as_ir`] for how
     /// this surfaces to callers. The read-only Markdown and Dockerfile
     /// parsers supply theirs through
-    /// [`Document::with_value_bytes_and_provenance`] with no `spans`.
+    /// [`Document::with_value_bytes_and_provenance`] with no `spans`; the
+    /// HCL parser, through [`Document::with_provenance`], with none either.
     ///
     /// Eagerly built in the [`Document::with_spans`] constructor (Phase 1
     /// `add-ir-foundation`): the cost is one ordered iteration over an
@@ -272,6 +275,10 @@ struct PendingRewrite {
     value: Value,
     /// The layout before them.
     layout: Layout,
+    /// Where the values of that tree are in the bytes, which stay as they
+    /// are until the edits are written. The document has none meanwhile:
+    /// a pointer into the edited tree may name another value.
+    provenance: ProvenanceMap,
     /// Whether one of them replaced or removed an HCL expression: the file
     /// is then written even when the tree reads as it did.
     replaces_expression: bool,
@@ -755,7 +762,7 @@ impl Document {
     pub fn value_only(value: Value, format: FormatTag) -> Self {
         Self {
             value,
-            original_bytes: Vec::new(),
+            original_bytes: SourceBytes::default(),
             spans: SpanMap::new(),
             format,
             multi_doc: false,
@@ -779,7 +786,7 @@ impl Document {
     pub fn multi_value_only(values: Vec<Value>, format: FormatTag) -> Self {
         Self {
             value: Value::Array(values),
-            original_bytes: Vec::new(),
+            original_bytes: SourceBytes::default(),
             spans: SpanMap::new(),
             format,
             multi_doc: true,
@@ -807,7 +814,7 @@ impl Document {
         let provenance = provenance_from_spans(&spans);
         Self {
             value,
-            original_bytes,
+            original_bytes: original_bytes.into(),
             spans,
             format,
             multi_doc: false,
@@ -846,7 +853,7 @@ impl Document {
     ) -> Self {
         Self {
             value,
-            original_bytes,
+            original_bytes: original_bytes.into(),
             spans,
             format,
             multi_doc: false,
@@ -880,7 +887,7 @@ impl Document {
     ) -> Self {
         Self {
             value,
-            original_bytes,
+            original_bytes: original_bytes.into(),
             spans: SpanMap::new(),
             format,
             multi_doc: false,
@@ -899,7 +906,7 @@ impl Document {
     pub fn frontmatter(value: Value, body: Vec<u8>, kind: FrontmatterKind) -> Self {
         Self {
             value,
-            original_bytes: Vec::new(),
+            original_bytes: SourceBytes::default(),
             spans: SpanMap::new(),
             format: FormatTag::Frontmatter,
             multi_doc: false,
@@ -1126,7 +1133,14 @@ impl Document {
     /// a rewrite edit that changes nothing ([`Document::edits_by_rewrite`])
     /// leaves them as they are.
     pub(crate) fn with_source_bytes(mut self, bytes: &[u8]) -> Self {
-        self.original_bytes = bytes.to_vec();
+        self.original_bytes = bytes.to_vec().into();
+        self
+    }
+
+    /// Place the values of the tree in the bytes, for diagnostics alone:
+    /// with no span map the document gets no textual edits.
+    pub(crate) fn with_provenance(mut self, provenance: ProvenanceMap) -> Self {
+        self.provenance = provenance;
         self
     }
 
@@ -1150,8 +1164,8 @@ impl Document {
     ///
     /// # Empty provenance
     ///
-    /// Documents produced by read-only parsers (jsonl, hcl, ini, dotenv,
-    /// csv, tsv, ignore-list, frontmatter body, markdown body)
+    /// Documents produced by parsers that record no positions (jsonl, ini,
+    /// dotenv, csv, tsv, ignore-list, frontmatter body, markdown body)
     /// carry an empty [`ProvenanceMap`] — the parsers route through
     /// [`Document::value_only`] / [`Document::multi_value_only`] /
     /// [`Document::frontmatter`], none of which emit provenance entries.
@@ -1159,9 +1173,14 @@ impl Document {
     /// such documents, while `as_ir().format()` still surfaces the
     /// concrete tag — callers can therefore distinguish "no provenance
     /// available for this format" from "this format does not exist".
+    ///
+    /// An HCL document has no span map but a provenance entry, with a
+    /// position, for every node but the root and the node under an empty
+    /// key. A rewrite edit ([`Document::edits_by_rewrite`]) replaces them
+    /// with those of the text it writes.
     #[must_use]
     pub fn as_ir(&self) -> Ir<'_> {
-        Ir::with_bytes(
+        Ir::with_source(
             &self.value,
             &self.provenance,
             self.format,
@@ -1418,6 +1437,7 @@ impl Document {
                 if let Some(pending) = self.rewrite.pending.take() {
                     self.value = pending.value;
                     self.layout = pending.layout;
+                    self.provenance = pending.provenance;
                 }
                 Err(err)
             }
@@ -1465,6 +1485,7 @@ impl Document {
             Box::new(PendingRewrite {
                 value: self.value.clone(),
                 layout: self.layout.clone(),
+                provenance: std::mem::take(&mut self.provenance),
                 replaces_expression: false,
                 action,
                 pointer: pointer.clone(),
@@ -1483,12 +1504,13 @@ impl Document {
 
     /// Write the tree the rewrite edits not written yet left whole through
     /// the format's writer. The written bytes become the document's, and
-    /// its tree is what they read back as — an INI, dotenv or CSV value is
-    /// a string, so `2` reads back as `"2"`. A tree that reads as the one
-    /// before the edits, when no edit replaced an HCL expression, leaves
-    /// the bytes — comments, layout — as they are, as long as there are
-    /// bytes to leave: `80` set in INI where the file has `80`. On any
-    /// error the document is left as it was before the edits.
+    /// its tree, with the places of its values, is what they read back as —
+    /// an INI, dotenv or CSV value is a string, so `2` reads back as `"2"`.
+    /// A tree that reads as the one before the edits, when no edit replaced
+    /// an HCL expression, leaves the bytes — comments, layout — as they
+    /// are, as long as there are bytes to leave: `80` set in INI where the
+    /// file has `80`. On any error the document is left as it was before
+    /// the edits.
     ///
     /// # Read-back check
     ///
@@ -1513,6 +1535,7 @@ impl Document {
         let PendingRewrite {
             value: before,
             layout: before_layout,
+            provenance: before_provenance,
             replaces_expression,
             action,
             pointer,
@@ -1568,12 +1591,14 @@ impl Document {
             Ok(Some((fresh, bytes))) if !(keep && fresh.value.same_data(&before)) => {
                 self.value = fresh.value;
                 self.layout = fresh.layout;
-                self.original_bytes = bytes;
+                self.provenance = fresh.provenance;
+                self.original_bytes = bytes.into();
                 Ok(())
             }
             outcome => {
                 self.value = before;
                 self.layout = before_layout;
+                self.provenance = before_provenance;
                 outcome.map(|_| ())
             }
         }
@@ -2770,8 +2795,8 @@ impl Document {
                 });
             if written.is_ok() && emptied {
                 // Every line break there is now is one the value brought.
-                let bytes = std::mem::take(&mut self.original_bytes);
-                self.original_bytes = with_line_break(line_break, bytes);
+                let bytes = std::mem::take(&mut *self.original_bytes);
+                self.original_bytes = with_line_break(line_break, bytes).into();
             }
             return written;
         }
@@ -3656,8 +3681,8 @@ impl Document {
                         reason: "dq cannot keep the table it empties".to_owned(),
                     })?;
                 if no_line_break_left && line_break != LineBreak::Lf {
-                    let bytes = std::mem::take(&mut self.original_bytes);
-                    self.original_bytes = with_line_break(line_break, bytes);
+                    let bytes = std::mem::take(&mut *self.original_bytes);
+                    self.original_bytes = with_line_break(line_break, bytes).into();
                     return self.adopt_reparse("delete", &canonical);
                 }
                 return Ok(());

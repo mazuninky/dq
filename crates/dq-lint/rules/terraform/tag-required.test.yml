@@ -9,6 +9,7 @@ tests:
       violations:
         - rule: terraform.tag-required
           message_contains: "aws_instance.web"
+          line: 1
   - name: aws resource with tags map passes
     input: |
       resource "aws_instance" "web" {
@@ -40,6 +41,7 @@ tests:
       violations:
         - rule: terraform.tag-required
           message_contains: "aws_s3_bucket.untagged"
+          line: 5
   - name: top-level attributes in place of blocks are skipped
     input: |
       resource = "x"
@@ -68,3 +70,4 @@ tests:
       violations:
         - rule: terraform.tag-required
           message_contains: "aws_s3_bucket.logs"
+          line: 1

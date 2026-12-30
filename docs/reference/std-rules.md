@@ -99,8 +99,8 @@ GCP firewalls], `output-no-sensitive-without-flag` [error],
 `tag-required` [warn; `resource "aws_*"` blocks need `tags`],
 `provider-pinned` [warn], `state-backend-required` [warn],
 `module-pin-version` [warn; remote module sources need `version`, local
-`./` / `../` are exempt], `variable-has-description` [info]. HCL has no spans,
-so every finding reports line 1.
+`./` / `../` are exempt], `variable-has-description` [info]. A finding
+is placed at the argument that is wrong, or at the block when one is missing.
 
 **`openapi`** (6, YAML/JSON documents with a string `openapi` field; plain
 jq and JSON Schema, no OpenAPI library): `info-required-fields` [error,
@@ -122,7 +122,6 @@ expanded.
 - `github-actions.action-pinned-by-sha` looks at steps only: a reusable workflow
   called by a tag (`jobs.<id>.uses`) is not reported.
 - `github-actions` rules do not look at steps inside a `parallel` group.
-- Terraform findings report line 1.
 - The rule counts originally targeted for the first release (k8s 18,
   dockerfile 8, npm 8, github-actions 6) were not reached. Named but never
   written: k8s `missing-security-context`, `default-capabilities`,

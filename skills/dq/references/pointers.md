@@ -197,7 +197,7 @@ bob,25
 /resource/aws_s3_bucket/example/bucket → "x"
 ```
 
-HCL spans report at line 1 only — column-precise spans are not yet supported.
+`loc.pointer` places a finding at the attribute's value, or at the block's type name for a block. Blocks of one type and the same labels are a list: `/ingress/1` is the second `ingress { … }`.
 
 ### Dockerfile — instructions array
 
