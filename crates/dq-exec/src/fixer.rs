@@ -741,9 +741,7 @@ fn rule_applies_to(
     if !rule.rule.match_.format.iter().any(|f| f == format_name) {
         return false;
     }
-    if let Some(matcher) = rule.glob_matcher.as_ref()
-        && !matcher.is_match(path.as_str())
-    {
+    if !rule.glob_admits(path) {
         return false;
     }
     if let Some(filter) = rule.filter_engine.as_ref() {
