@@ -12,7 +12,8 @@
 //! For each rule, in declaration order:
 //!
 //! 1. Format match: `format_name` must appear in `match.format`.
-//! 2. Glob match: when `match.glob` is set, the file path must match.
+//! 2. Glob match: when `match.glob` is set, the file path must match;
+//!    a leading `./` of either does not count.
 //! 3. Filter match: when `match.filter` is set, run it and require a
 //!    truthy first output (anything non-null / non-`false`).
 //! 4. Check eval: run `check.jq`; each emitted value is one violation.
@@ -387,6 +388,22 @@ impl CompiledRule {
     pub(crate) fn has_position_override(&self) -> bool {
         self.loc_pointer_engine.is_some() || self.loc_line_engine.is_some()
     }
+
+    /// Whether `match.glob` lets the rule run on the file at `path`; a rule
+    /// without a glob runs on any file. `./k8s/a.yaml` and `k8s/a.yaml` name
+    /// one file, so a leading `./` does not count.
+    pub(crate) fn glob_admits(&self, path: &Utf8Path) -> bool {
+        self.glob_matcher
+            .as_ref()
+            .is_none_or(|matcher| matcher.is_match(without_current_dir(path.as_str())))
+    }
+}
+
+/// `path` without a leading `./` (`.\` too, where that is a separator).
+fn without_current_dir(path: &str) -> &str {
+    path.strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(std::path::is_separator))
+        .unwrap_or(path)
 }
 
 impl std::fmt::Debug for CompiledRule {
@@ -609,6 +626,9 @@ pub(crate) fn compile_rule_to_depth(
     let check = compile_check(&rule, source, current_depth, max_depth, cache)?;
     let glob_matcher = match rule.match_.glob.as_deref() {
         Some(pattern) => {
+            // The paths it is matched against have no leading `./` either
+            // (see `CompiledRule::glob_admits`).
+            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
             let glob = globset::Glob::new(pattern).map_err(|err| ExecError::GlobCompile {
                 rule_id: rule.id.clone(),
                 source: err,
@@ -769,9 +789,7 @@ pub(crate) fn evaluate_one_rule_at_depth(
     }
 
     // 2. Glob match.
-    if let Some(matcher) = rule.glob_matcher.as_ref()
-        && !matcher.is_match(path.as_str())
-    {
+    if !rule.glob_admits(path) {
         return;
     }
 
@@ -1543,6 +1561,30 @@ check:
                 assert_eq!(rule_id, "test.bad-jq");
             }
             other => panic!("expected RuleCompile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_leading_dot_slash_does_not_count_for_a_glob() {
+        for (glob, path, admits) in [
+            ("k8s/*.yaml", "k8s/a.yaml", true),
+            ("k8s/*.yaml", "./k8s/a.yaml", true),
+            ("./k8s/*.yaml", "k8s/a.yaml", true),
+            ("./k8s/*.yaml", "./k8s/a.yaml", true),
+            ("k8s/*.yaml", "../k8s/a.yaml", false),
+            ("k8s/*.yaml", "/k8s/a.yaml", false),
+            (".k8s/*.yaml", ".k8s/a.yaml", true),
+        ] {
+            let evaluator = evaluator_from_yaml(&format!(
+                "id: t.g\ndescription: d\nseverity: error\nmatch: {{ format: yaml, glob: '{glob}' }}\n\
+                 check: {{ jq: '.', message: m }}\n"
+            ));
+            let rule = &evaluator.rules[0];
+            assert_eq!(
+                rule.glob_admits(Utf8Path::new(path)),
+                admits,
+                "{glob} {path}"
+            );
         }
     }
 

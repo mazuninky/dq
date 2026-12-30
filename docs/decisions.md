@@ -428,3 +428,17 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **Two spellings of a name are one file when the directory lists one entry for both**, by device and inode: a file renamed in case only between versions is renamed on macOS too, and a hard link stays the user's.
 
 **Deferred or left out.** Other agents' configuration, rules and instruction files; updating a project's skill on its own (it is under version control); Windows links. `atl` gets the same command with an implementation of its own.
+
+## 2026-12-30 — Fixtures with a path, rule files with a list
+
+**What it did.** A fixture case may carry `path`, which `match.glob` is matched against; a rule file may hold a list of rules in one document; `./x` and `x` are one path to a glob. Behaviour: [reference/lint-engine.md](reference/lint-engine.md#fixture-tests-dq-test).
+
+**Decisions and reasons**
+
+- **A case that tests nothing is an error, not a pass.** Without a `path` a glob was matched against the fixture's own name, the rule was skipped, and a case that expected no violation passed. It breaks every such fixture, also the few whose own name the glob matched; those need a `path` too. A fixture whose rules have no glob passes as before.
+- **A foreign `format` stays legal without a `path`.** The `@std/dockerfile` fixtures name `format: yaml` to show that the rule leaves YAML alone. With a `path` it is an error: there the format usually comes from the name, by mistake.
+- **`path` is never read.** A fixture is one file that says everything. For the same reason it is relative and has no `..`.
+- **The leading `./` is dropped from the path and from the glob**, so that a rule written for `./k8s/**` goes on matching. Nothing else about paths is normalised. The price is in globs that counted on the dot: `*/*.yaml` matched `./a.yaml`, a file of no directory, and no longer does; neither does `./` inside braces or behind a backslash; and `./**` is now `**`, which also matches a path that leads out of the directory (`../w/a.yaml`).
+- **An error counts rules over the whole file**, whichever way they are written, so that a rule has one number in a list, a stream and a mix of both.
+
+**Deferred or left out.** `dq rules add FILE` does not check the file's rules. `dq test` does not read a TOML input.

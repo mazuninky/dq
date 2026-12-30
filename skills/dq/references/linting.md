@@ -126,7 +126,7 @@ dq fix -i --rules @std/k8s deploy.yaml   # restrict to one ruleset
 
 ## User rules
 
-Drop `*.yml` files under `./.dq/rules/` — one rule per file. They are auto-bound on every `dq lint` / `dq fix` invocation **without a namespace prefix** (the rule's own `id:` is the binding key).
+Drop `*.yml` files under `./.dq/rules/` — one rule per file, or a YAML list of rules. They are auto-bound on every `dq lint` / `dq fix` invocation **without a namespace prefix** (the rule's own `id:` is the binding key).
 
 ```yaml
 # .dq/rules/no-debug-images.yml
@@ -192,7 +192,17 @@ tests:
           message_contains: "app:debug-latest"
 ```
 
-A case is evaluated with the fixture file's own path, so a rule restricted by `match.glob` only fires in a fixture whose path the glob matches.
+A rule with `match.glob` needs a `path` in every case of a format it takes: the path the input pretends to be at (relative, no `..`; nothing is read there). Without one the case is an error, since the glob would decide on the fixture's own name.
+
+```yaml
+  - name: a file outside k8s/ is left alone
+    path: other/pod.yaml
+    input: 'kind: Pod'
+    expected:
+      violations: []
+```
+
+The input's format is `format:` if given, else the one the name of `path` implies, else the first of the rule's `match.format`.
 
 Run all fixture suites:
 

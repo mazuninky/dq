@@ -41,10 +41,15 @@ that run exits 3 as well; see [below](#a-rule-that-raises).
 
 ## Rule files
 
-One rule per `*.yml` file (a file may also hold a list of rules). Fields are
-checked strictly (`deny_unknown_fields` on the rule and on `match`, `check`,
-`loc`, `fix`): a typo is a parse error naming the field, and the loader
-reports every broken rule of a set at once rather than stopping at the first.
+One rule per `*.yml` file by convention. A file may hold several: a list of
+rules in one document, a `---` stream of documents, or both; the rules load in
+the order they stand. A rule that does not parse is named as `#N`, its place
+among all the rules of the file; an error in its `check` or `match.format` names
+its `id` when it has one. An empty list is an error.
+
+Fields are checked strictly (`deny_unknown_fields` on the rule and on `match`,
+`check`, `loc`, `fix`): a typo is a parse error naming the field. The loader
+stops at the first broken rule.
 
 ```yaml
 id: org.no-debug-images          # required; <namespace>.<kebab-name> by convention
@@ -54,7 +59,7 @@ severity: error                  # required; error | warn | info
 match:                           # required
   format: yaml                   # required; a format name or a list: [yaml, json]
   filter: '.kind == "Pod"'       # optional jq; the rule applies when the first output is truthy
-  glob: 'k8s/**/*.yaml'          # optional; matched against the file path
+  glob: 'k8s/**/*.yaml'          # optional; matched against the path as the run names it
 check:                           # required; exactly one kind, see rule-checks.md
   jq: '.spec.containers[]? | select(.image | test("debug|nightly"))'
   message: "container '{{ .name }}' uses {{ .image }}"
@@ -79,7 +84,9 @@ once when the evaluator is built; a compile error names the rule (exit 3).
 every rule in declaration order:
 
 1. **Format**: skip unless the file's format is in `match.format`.
-2. **Glob**: skip unless `match.glob` (if set) matches the path.
+2. **Glob**: skip unless `match.glob` (if set) matches the path the run was
+   given. A leading `./` of either does not count: `./k8s/a.yaml` and
+   `k8s/a.yaml` are one file.
 3. **Filter**: run `match.filter` (if set); skip when there is no output or
    the first output is `false` or `null`.
 4. **Check**: dispatch on the check kind. For `jq`, **every value the
@@ -223,7 +230,8 @@ tests:
     input: |
       kind: Pod
       spec: { containers: [ { name: app, image: app:latest } ] }
-    # format: yaml        # optional; defaults to the rule's first match.format
+    # path: k8s/pod.yaml  # optional; where the input pretends to be
+    # format: yaml        # optional; see below
     expected:
       violations:
         - rule: k8s.no-latest-tag
@@ -237,9 +245,7 @@ tests:
 ```
 
 `dq test <dir>` finds every `*.test.yml` recursively, loads the sibling rule,
-parses `input`, evaluates it under the fixture file's own path (so a
-`match.glob` is matched against that path, and a rule it excludes reports
-nothing), and compares order-insensitively: a case passes
+parses `input`, evaluates it, and compares order-insensitively: a case passes
 when every expected violation matches an actual diagnostic (same rule id,
 and `message_contains` / `message_equals` / `line` when given) and no actual
 diagnostic is left unmatched and no rule raised a jq runtime error on the
@@ -250,7 +256,33 @@ uses do not, and such a line stays 1 in a fixture even though `dq lint`
 reports the real one. Failures print the missing and the extra diagnostics
 and each rule error as `raised: rule=<id> <field>: <jq error>` (a `raised`
 list in `-F json` and `-F tap`), so a fixture case catches a rule that
-raises even when it expects no violation. The summary line reads `summary: N passed, F failed, E errored,
+raises even when it expects no violation.
+
+`path` is the path the case is evaluated under: `match.glob` is matched against
+it. It is relative, without `..`, and nothing is read there. Without it the
+path is the fixture file's own.
+
+```yaml
+tests:
+  - name: a manifest is checked
+    path: k8s/app/pod.yaml
+    input: 'kind: Pod'
+    expected: { violations: [{ rule: org.pod }] }
+  - name: a file outside k8s/ is left alone
+    path: other/pod.yaml
+    input: 'kind: Pod'
+    expected: { violations: [] }
+```
+
+The input is read as `format`; without it, as the format the name of `path`
+implies; else as the first of the rule's `match.format`. A case that would pass
+without testing anything is an error (`ERROR`):
+
+- it has no `path`, and a rule that takes its format has a `match.glob`, its own
+  or a nested rule's;
+- it has a `path`, and no rule of the file takes its format.
+
+The summary line reads `summary: N passed, F failed, E errored,
 T total`. `dq test @std/<ns>` runs the fixtures embedded in the binary for one
 standard namespace against the embedded rules (labelled
 `@std/<ns>/<rule>.test.yml`), and `dq test @std` those of every namespace; an
