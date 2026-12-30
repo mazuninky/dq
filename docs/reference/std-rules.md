@@ -60,8 +60,11 @@ non-`:latest` images].
 whole file and reports `1:1`.
 
 **`github-actions`** (4, YAML workflows): `no-pull-request-target-with-checkout`
-[error], `action-pinned-by-sha` [warn], `has-permissions` [warn],
-`has-timeout` [info].
+[error], `action-pinned-by-sha` [warn; a step's action needs a full commit SHA,
+a `docker://` image a `@sha256:` digest; `actions/*` and actions of the same
+repository, `$/…` and `./…`, are exempt], `has-permissions` [warn],
+`has-timeout` [info; a job that calls a reusable workflow is exempt, GitHub takes
+no `timeout-minutes` there].
 
 **`npm`** (6, `package.json`): `no-wildcard-deps` [error],
 `scripts-no-rm-rf-root` [error], `has-license` [warn, fix: `fix.ops`, the
@@ -116,6 +119,9 @@ expanded.
 
 - `github-actions.no-pull-request-target-with-checkout` does not recognise a
   checkout of `${{ github.head_ref }}`.
+- `github-actions.action-pinned-by-sha` looks at steps only: a reusable workflow
+  called by a tag (`jobs.<id>.uses`) is not reported.
+- `github-actions` rules do not look at steps inside a `parallel` group.
 - Terraform findings report line 1.
 - The rule counts originally targeted for the first release (k8s 18,
   dockerfile 8, npm 8, github-actions 6) were not reached. Named but never

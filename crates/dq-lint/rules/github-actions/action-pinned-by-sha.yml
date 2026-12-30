@@ -4,6 +4,8 @@ description: |
   a movable tag like `@v1` or `@main`. Tag-based references can be
   rewritten by the action author at any time, allowing supply-chain
   attacks. SHAs are immutable.
+  Actions of the same repository (`$/...`, `./...`) and `docker://`
+  images pinned by a `@sha256:` digest are not reported.
 severity: warn
 match:
   format: yaml
@@ -11,7 +13,8 @@ match:
   # without it a CircleCI `config.yml` (`version` + `jobs:`) would match.
   filter: 'type == "object" and has("on") and has("jobs") and (.jobs | . == null or type == "object")'
 check:
-  jq: '(.jobs // {})[] | objects | (.steps // []) | arrays | .[] | objects | select(.uses) | select(.uses | tostring | test("^actions/") | not) | select(.uses | tostring | test("@[0-9a-f]{40}$") | not) | {step: (.name // .id // "<unnamed>"), uses: .uses}'
-  message: "Step '{{ .step }}' uses '{{ .uses }}' (pin to a full SHA, not a tag)"
+  jq: '(.jobs // {})[] | objects | (.steps // []) | arrays | .[] | objects | select(.uses) | select(.uses | tostring | test("^actions/|^\\./|^\\$/") | not) | select(.uses | tostring | test("@[0-9a-f]{40}$|^docker://.*@sha256:[0-9a-f]{64}$") | not) | {step: (.name // .id // "<unnamed>"), uses: .uses}'
+  message: "Step '{{ .step }}' uses '{{ .uses }}' (pin to a full SHA, not a tag; a sha256 digest for docker://)"
 references:
+  - https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
   - https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions

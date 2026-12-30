@@ -75,3 +75,66 @@ tests:
           jobs: [build]
     expected:
       violations: []
+  - name: call of a local reusable workflow passes
+    input: |
+      on: [push]
+      jobs:
+        call:
+          uses: ./.github/workflows/x.yml
+    expected:
+      violations: []
+  - name: call of a reusable workflow in another repository passes
+    input: |
+      on: [push]
+      jobs:
+        call:
+          uses: owner/repo/.github/workflows/x.yml@v1
+    expected:
+      violations: []
+  - name: ordinary job beside a reusable workflow call fires alone
+    input: |
+      on: [push]
+      jobs:
+        call:
+          uses: ./.github/workflows/x.yml
+        build:
+          runs-on: ubuntu-latest
+          steps: [{ run: make }]
+    expected:
+      violations:
+        - rule: github-actions.has-timeout
+          message_contains: "'build'"
+  - name: job with a null uses fires
+    input: |
+      on: [push]
+      jobs:
+        empty:
+          runs-on: ubuntu-latest
+          uses: null
+    expected:
+      violations:
+        - rule: github-actions.has-timeout
+          message_contains: "'empty'"
+  - name: job whose steps use actions fires
+    input: |
+      on: [push]
+      jobs:
+        steps-only:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: owner/repo@v1
+    expected:
+      violations:
+        - rule: github-actions.has-timeout
+          message_contains: "'steps-only'"
+  - name: job with a non-string uses fires
+    input: |
+      on: [push]
+      jobs:
+        numbered:
+          runs-on: ubuntu-latest
+          uses: 3
+    expected:
+      violations:
+        - rule: github-actions.has-timeout
+          message_contains: "'numbered'"
