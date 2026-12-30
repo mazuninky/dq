@@ -45,6 +45,11 @@ breaking changes are listed first under Changed.
   `docker://` image pinned by digest.
 - `github-actions.has-timeout` no longer reports a job that calls a reusable
   workflow: GitHub does not accept `timeout-minutes` there.
+- `terraform.output-no-sensitive-without-flag` no longer reports an output named
+  after an identifier: `…_accessor_id`, `…_accessor`, `…_arn`, `…_fingerprint`,
+  `…_key_id`, `…_key_name`, `…_secret_name`, or after a public key:
+  `…_public_key`, `…_public_key_openssh`, `…_public_key_pem`.
+- `terraform.state-backend-required` takes a `cloud` block as remote state.
 
 ## [2026.48.1] - 2026-11-23
 

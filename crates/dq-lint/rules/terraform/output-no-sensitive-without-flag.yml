@@ -5,6 +5,10 @@ description: |
   set `sensitive = true` so Terraform redacts the value in CLI output
   and plan diffs. Without the flag the value lands in CI logs and
   remote-state inspection commands in plain text.
+  Outputs whose name ends in a word for an identifier rather than the
+  secret (`accessor`, `accessor_id`, `arn`, `fingerprint`, `key_id`,
+  `key_name`, `public_key`, also as `public_key_openssh`, `_pem`,
+  `_fingerprint_md5` or `_fingerprint_sha256`, `secret_name`) are left alone.
 severity: error
 match:
   format: hcl
@@ -18,7 +22,10 @@ check:
     def member($key): if type == "object" and has($key) then "/" + $key else "" end;
     # A root that is not a map yields nothing instead of raising.
     objects | [.output // {} | objects | to_entries[]
-      | select(.key | tostring | test("(?i)(secret|password|token|key|credential)"))
+      | select(.key | tostring
+        | test("(?i)(secret|password|token|key|credential)")
+          # A name ending in one of these is an identifier, not the secret.
+          and (test("(?i)(^|[_-])(accessor([_-]id)?|arn|fingerprint|key[_-](id|name)|public[_-]key([_-](openssh|pem|fingerprint[_-](md5|sha256)))?|secret[_-]name)$") | not))
       | .key as $name
       | .value | bodies("/output" + ($name | segment))
       | .at as $at
