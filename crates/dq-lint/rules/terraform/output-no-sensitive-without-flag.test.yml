@@ -68,3 +68,201 @@ tests:
         - rule: terraform.output-no-sensitive-without-flag
           message_contains: "db_password"
           line: 1
+  - name: output named ci_token_accessor_id passes
+    input: |
+      output "ci_token_accessor_id" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named token_accessor passes
+    input: |
+      output "token_accessor" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named secret_arn passes
+    input: |
+      output "secret_arn" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named ssh_key_fingerprint passes
+    input: |
+      output "ssh_key_fingerprint" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named kms_key_id passes
+    input: |
+      output "kms_key_id" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named ssh_key_name passes
+    input: |
+      output "ssh_key_name" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named ssh_public_key passes
+    input: |
+      output "ssh_public_key" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named db_secret_name passes
+    input: |
+      output "db_secret_name" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named ci-token-accessor-id passes
+    input: |
+      output "ci-token-accessor-id" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named key_id passes
+    input: |
+      output "key_id" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named vault_secret_id fires
+    input: |
+      output "vault_secret_id" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'vault_secret_id'"
+          line: 1
+  - name: output named arn_token fires
+    input: |
+      output "arn_token" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'arn_token'"
+          line: 1
+  - name: output named key_id_token fires
+    input: |
+      output "key_id_token" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'key_id_token'"
+          line: 1
+  - name: output named accessor_id_secret fires
+    input: |
+      output "accessor_id_secret" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'accessor_id_secret'"
+          line: 1
+  - name: output named private_key fires
+    input: |
+      output "private_key" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'private_key'"
+          line: 1
+  - name: output named token_name_key fires
+    input: |
+      output "token_name_key" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'token_name_key'"
+          line: 1
+  - name: output named keyname fires
+    input: |
+      output "keyname" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'keyname'"
+          line: 1
+  - name: output named ssh_public_key_openssh passes
+    input: |
+      output "ssh_public_key_openssh" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named public_key_pem passes
+    input: |
+      output "public_key_pem" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named ssh_public_key_fingerprint_md5 passes
+    input: |
+      output "ssh_public_key_fingerprint_md5" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named ssh_public_key_fingerprint_sha256 passes
+    input: |
+      output "ssh_public_key_fingerprint_sha256" {
+        value = var.x
+      }
+    expected:
+      violations: []
+  - name: output named private_key_openssh fires
+    input: |
+      output "private_key_openssh" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'private_key_openssh'"
+          line: 1
+  - name: output named private_key_pem fires
+    input: |
+      output "private_key_pem" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'private_key_pem'"
+          line: 1
+  - name: output named public_key_token fires
+    input: |
+      output "public_key_token" {
+        value = var.x
+      }
+    expected:
+      violations:
+        - rule: terraform.output-no-sensitive-without-flag
+          message_contains: "'public_key_token'"
+          line: 1

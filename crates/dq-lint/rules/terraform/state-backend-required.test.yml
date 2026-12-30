@@ -79,3 +79,48 @@ tests:
       }
     expected:
       violations: []
+  - name: terraform block with a cloud block passes
+    input: |
+      terraform {
+        cloud {
+          organization = "x"
+        }
+      }
+    expected:
+      violations: []
+  - name: a cloud block in the second of two terraform blocks passes
+    input: |
+      terraform {
+        required_version = ">= 1.6"
+      }
+      terraform {
+        cloud {
+          organization = "x"
+        }
+      }
+    expected:
+      violations: []
+  - name: cloud written as an attribute fires
+    input: |
+      terraform {
+        cloud = "x"
+      }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          line: 1
+  - name: terraform block with required_providers only fires
+    input: |
+      terraform {
+        required_providers {
+          aws = {
+            source = "hashicorp/aws"
+          }
+        }
+      }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          line: 1
