@@ -26,12 +26,13 @@
 
 use std::path::Path;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
 
 use crate::diagnostic::Diagnostic;
 use crate::error::Result;
 use crate::evaluator::{Evaluation, Evaluator};
+use crate::rule::{Check, Rule};
 use crate::rule_dir;
 use crate::ruleset::{RuleSet, RuleSource};
 
@@ -44,22 +45,40 @@ pub struct RuleTestFile {
 }
 
 /// One test case within a [`RuleTestFile`].
+///
+/// A case that cannot test the rule is a [`TestOutcome::Error`]: it has a
+/// `path` and a format no rule takes, or it has no `path` and a rule that takes
+/// its format has a `match.glob`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleTestCase {
     /// Human-readable test name — surfaces in the runner's pass/fail
     /// output.
     pub name: String,
-    /// Raw input text. The runner parses it according to `format` (or
-    /// the first format in the rule's `match.format` if `format` is
-    /// `None`).
+    /// The path the case is evaluated under: `match.glob` is matched
+    /// against it and diagnostics carry it. Nothing is read there. It is
+    /// relative and has no `..`. `None` is the path of the fixture file.
+    #[serde(default, deserialize_with = "path_or_empty")]
+    pub path: Option<Utf8PathBuf>,
+    /// Raw input text, parsed according to `format`.
     pub input: String,
     /// Optional explicit format override. When `None`, the runner uses
-    /// the first format declared in the rule's `match.format` list.
+    /// the format the name of `path` implies ([`dq_core::detect`]), else the
+    /// first format declared in the rule's `match.format` list.
     #[serde(default)]
     pub format: Option<String>,
     /// What the runner expects to see — see [`ExpectedOutcome`].
     pub expected: ExpectedOutcome,
+}
+
+/// Read a `path:` that is there: one without a value is an empty path, which
+/// the case is refused for, not a case without a path.
+fn path_or_empty<'de, D>(deserializer: D) -> std::result::Result<Option<Utf8PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let path = Option::<Utf8PathBuf>::deserialize(deserializer)?;
+    Ok(Some(path.unwrap_or_default()))
 }
 
 /// Expected diagnostics for a test case.
@@ -285,36 +304,31 @@ fn run_fixture_text(
         Ok(e) => e,
         Err(err) => return file_error(fixture, format!("rule compile error: {err}")),
     };
-    // The rule's primary format — used as a default when a test case
-    // omits the `format:` field.
-    let default_format = ruleset
-        .rules
-        .first()
-        .and_then(|r| r.match_.format.first())
-        .cloned()
-        .unwrap_or_else(|| "yaml".to_owned());
-
     // 4. Execute each test case.
     let mut outcomes = Vec::new();
     for case in fixture_file.tests {
-        outcomes.push(run_case(fixture, &evaluator, &default_format, case));
+        outcomes.push(run_case(fixture, &evaluator, &ruleset.rules, case));
     }
     outcomes
 }
 
-/// Execute one [`RuleTestCase`] against `evaluator`.
+/// Execute one [`RuleTestCase`] against `evaluator`, which `rules` compiled
+/// into.
 fn run_case(
     fixture: &Utf8Path,
     evaluator: &Evaluator,
-    default_format: &str,
+    rules: &[Rule],
     case: RuleTestCase,
 ) -> TestOutcome {
-    let format = case
-        .format
-        .clone()
-        .unwrap_or_else(|| default_format.to_owned());
-    let doc = match parse_input(&case.input, &format) {
-        Ok(doc) => doc,
+    let read = case_format(&case, rules).and_then(|format| {
+        // First, so a case no rule can apply to does not fail on a reader
+        // that no rule asked for.
+        check_case_tests_rules(&case, &format, rules)?;
+        let doc = parse_input(&case.input, &format)?;
+        Ok((doc, format))
+    });
+    let (doc, format) = match read {
+        Ok(read) => read,
         Err(msg) => {
             return TestOutcome::Error {
                 fixture: fixture.to_path_buf(),
@@ -328,13 +342,107 @@ fn run_case(
     // to the `line:col` `dq lint` reports, so a fixture's `line:` holds;
     // elsewhere (the span-less YAML and JSON readers) it falls through to
     // `(1, 1)`.
-    let actual = evaluator.evaluate(fixture, &doc.as_ir(), &format);
+    let path = case.path.as_deref().unwrap_or(fixture);
+    let actual = evaluator.evaluate(path, &doc.as_ir(), &format);
     compare(
         fixture.to_path_buf(),
         case.name,
         &case.expected.violations,
         &actual,
     )
+}
+
+/// The format to read the input of `case` in.
+///
+/// # Errors
+///
+/// Those of [`check_case_path`].
+fn case_format(case: &RuleTestCase, rules: &[Rule]) -> std::result::Result<String, String> {
+    if let Some(path) = &case.path {
+        check_case_path(path)?;
+    }
+    let implied = case.path.as_deref().and_then(dq_core::detect);
+    Ok(match (&case.format, implied) {
+        (Some(format), _) => format.clone(),
+        (None, Some(implied)) => implied.name().to_owned(),
+        (None, None) => rules
+            .first()
+            .and_then(|rule| rule.match_.format.first())
+            .cloned()
+            .unwrap_or_else(|| "yaml".to_owned()),
+    })
+}
+
+/// Refuse a `case` read as `format` that cannot test `rules`: it has a `path`
+/// and no rule takes the format, or it has none and a rule that takes the
+/// format has a `match.glob` to match one against.
+///
+/// Without a `path` the format is one of the first rule or one the case
+/// names; naming one no rule takes is how a fixture shows that
+/// `match.format` leaves such a file alone, glob or not: the format is
+/// matched before the glob.
+fn check_case_tests_rules(
+    case: &RuleTestCase,
+    format: &str,
+    rules: &[Rule],
+) -> std::result::Result<(), String> {
+    let takes = |rule: &Rule| rule.match_.format.iter().any(|name| name == format);
+    if case.path.is_some() {
+        if rules.iter().any(takes) {
+            return Ok(());
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for name in rules.iter().flat_map(|rule| &rule.match_.format) {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        return Err(format!(
+            "the case tests nothing: its format is {format}, match.format is {}",
+            names.join(", ")
+        ));
+    }
+    match rules.iter().filter(|rule| takes(rule)).find_map(glob_of) {
+        Some((id, glob)) => Err(format!(
+            "the case needs a `path`: rule {id} has match.glob '{glob}', which would be matched \
+             against the name of the fixture file"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a case `path` that is empty, absolute or has a `..`.
+fn check_case_path(path: &Utf8Path) -> std::result::Result<(), String> {
+    let problem = if path.as_str().is_empty() {
+        "is empty"
+    } else if path
+        .components()
+        .any(|part| matches!(part, Utf8Component::RootDir | Utf8Component::Prefix(_)))
+    {
+        "is absolute"
+    } else if path
+        .components()
+        .any(|part| part == Utf8Component::ParentDir)
+    {
+        "has a '..'"
+    } else if path.file_name().is_none() {
+        "names no file"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "path '{path}' {problem}: the path of a case is relative, without '..'"
+    ))
+}
+
+/// The id and the `match.glob` of `rule`, or of the first rule `nested:` in
+/// it that has one: a nested rule is matched against the same path.
+fn glob_of(rule: &Rule) -> Option<(&str, &str)> {
+    match (&rule.match_.glob, &rule.check) {
+        (Some(glob), _) => Some((&rule.id, glob)),
+        (None, Check::Composite { nested, .. }) => glob_of(nested),
+        (None, _) => None,
+    }
 }
 
 /// Parse a fixture's `input:` text under `format` with dq's own reader
@@ -758,6 +866,84 @@ tests:
         let outcomes = RuleTester::run_dir(&dir).expect("run");
         assert_eq!(outcomes.len(), 1);
         assert!(matches!(outcomes[0], TestOutcome::Pass { .. }));
+    }
+
+    /// Runs `cases`, the items of a `tests:` list, against `rule` and gives
+    /// each outcome as `pass`, `fail` or the error text.
+    fn outcomes_of(rule: &str, cases: &str) -> Vec<String> {
+        let (_t, dir) = tempdir_utf8();
+        write_rule_and_fixture(&dir, rule, &format!("tests:\n{cases}"));
+        RuleTester::run_dir(&dir)
+            .expect("run")
+            .into_iter()
+            .map(|outcome| match outcome {
+                TestOutcome::Pass { .. } => "pass".to_owned(),
+                TestOutcome::Fail { .. } => "fail".to_owned(),
+                TestOutcome::Error { error, .. } => error,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_glob_is_tested_by_the_path_of_a_case() {
+        let rule = RULE_NAME_NOT_EMPTY.replace(
+            "format: yaml",
+            "format: [json, yaml]\n  glob: 'k8s/**/*.yaml'",
+        );
+        let fires = "expected: { violations: [{ rule: test.name-not-empty }] }";
+        let outcomes = outcomes_of(
+            &rule,
+            &format!(
+                "  - {{ name: in, path: k8s/a/b.yaml, input: 'name: \"\"', {fires} }}\n  \
+                 - {{ name: dot, path: ./k8s/b.yaml, input: 'name: \"\"', {fires} }}\n  \
+                 - {{ name: out, path: other/b.yaml, input: 'name: \"\"', expected: {{}} }}\n  \
+                 - {{ name: none, input: '{{}}', expected: {{}} }}\n"
+            ),
+        );
+        assert_eq!(
+            outcomes,
+            [
+                "pass",
+                "pass",
+                "pass",
+                "the case needs a `path`: rule test.name-not-empty has match.glob \
+                 'k8s/**/*.yaml', which would be matched against the name of the fixture file"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_case_with_a_bad_path_or_a_format_of_no_rule_is_an_error() {
+        let case =
+            |keys: &str| format!("  - {{ name: c, input: '{{}}', expected: {{}}, {keys} }}\n");
+        let cases: String = [
+            "path: ''",
+            "path: ",
+            "path: /etc/a.yaml",
+            "path: a/../../b.yaml",
+            "path: ./",
+            "path: a.json",
+            "format: json, path: a.yaml",
+            "path: name.unknown",
+            "format: json",
+        ]
+        .map(case)
+        .concat();
+        let rest = "the path of a case is relative, without '..'";
+        assert_eq!(
+            outcomes_of(RULE_NAME_NOT_EMPTY, &cases),
+            [
+                format!("path '' is empty: {rest}"),
+                format!("path '' is empty: {rest}"),
+                format!("path '/etc/a.yaml' is absolute: {rest}"),
+                format!("path 'a/../../b.yaml' has a '..': {rest}"),
+                format!("path './' names no file: {rest}"),
+                "the case tests nothing: its format is json, match.format is yaml".to_owned(),
+                "the case tests nothing: its format is json, match.format is yaml".to_owned(),
+                "pass".to_owned(),
+                "pass".to_owned(),
+            ]
+        );
     }
 
     #[test]

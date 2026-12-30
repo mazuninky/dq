@@ -4,7 +4,8 @@
 //! tells `dq explain` and the loader's de-duplication step where the rules
 //! came from. Three loaders cover the inputs the CLI needs:
 //!
-//! - [`RuleSet::from_str`] — inline YAML (single rule or a `---`-separated stream).
+//! - [`RuleSet::from_str`] — inline YAML (a rule, a list of rules, or a
+//!   `---`-separated stream of either).
 //! - [`RuleSet::from_path`] — single file or directory tree (`.yml` / `.yaml`,
 //!   excluding `*.test.yml` / `*.test.yaml` fixtures).
 //! - [`RuleSet::from_std`] — `@std/<name>` namespace lookup (M8 stub; the
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
+use serde::de::{Deserializer as _, Error as _, SeqAccess, Visitor};
 use serde_norway::Value as YamlValue;
 
 use crate::error::{ExecError, Result};
@@ -51,10 +53,11 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
-    /// Parse `yaml` as a single rule **or** a `---`-separated YAML stream.
+    /// Parse `yaml`: a document, or a `---`-separated stream of them, each
+    /// a rule or a list of rules.
     ///
-    /// `serde_norway::Deserializer::from_str` walks the document stream; each
-    /// document is deserialized as one [`Rule`]. The resulting `RuleSet`
+    /// The rules of a list load as if each were a document of its own, and
+    /// an error counts a rule over the whole text. The resulting `RuleSet`
     /// records `source` verbatim (callers usually pass [`RuleSource::Inline`]
     /// or [`RuleSource::Std`]).
     ///
@@ -75,29 +78,46 @@ impl RuleSet {
     ///
     /// # Errors
     ///
-    /// - The errors above for a document that is not a rule.
+    /// - The errors above for a document that is not a rule or a list of
+    ///   rules, and for an empty list.
     /// - [`ExecError::NoFormat`] for an empty `match.format`, and
     ///   [`ExecError::UnknownFormat`] for a name in it dq has no format of,
     ///   in a rule or in a rule nested in it.
     pub fn from_str(yaml: &str, source: RuleSource) -> Result<Self> {
         let mut rules = Vec::new();
-        // Collect document spans in two parallel passes: the typed
-        // deserialize consumes the Deserializer iterator, so we need
-        // to re-iterate when recovering ids on failure. The
-        // serde_norway `Deserializer::from_str` borrows the YAML text and
-        // re-iteration is cheap.
-        for de in serde_norway::Deserializer::from_str(yaml) {
-            let parsed: std::result::Result<Rule, serde_norway::Error> = Rule::deserialize(de);
-            match parsed {
-                Ok(rule) => {
-                    rule.check_formats()?;
-                    rules.push(rule);
+        // A document's deserializer can be read only once, so one that is no
+        // rule is read as a list from a second walk, which goes on from the
+        // last such document. It parses nothing until it is asked.
+        let mut second_walk = serde_norway::Deserializer::from_str(yaml);
+        let mut walked = 0;
+        for (document, de) in serde_norway::Deserializer::from_str(yaml).enumerate() {
+            let first = rules.len();
+            let mut item = None;
+            let mut failure = None;
+            match Rule::deserialize(de) {
+                Ok(rule) => rules.push(rule),
+                Err(not_a_rule) => {
+                    let mut list = RuleList::default();
+                    let read = second_walk
+                        .nth(document - walked)
+                        .map(|de| de.deserialize_any(&mut list));
+                    walked = document + 1;
+                    if list.found {
+                        item = Some(list.rules.len());
+                        failure = read.and_then(std::result::Result::err);
+                        rules.append(&mut list.rules);
+                    } else {
+                        failure = Some(not_a_rule);
+                    }
                 }
-                Err(err) => {
-                    let rule_index = rules.len() + 1;
-                    let rule_id = recover_rule_id_at_index(yaml, rule_index);
-                    return Err(map_rule_parse_error(err, rule_id, rule_index));
-                }
+            }
+            // Before the failure, which is of a later rule.
+            for rule in &rules[first..] {
+                rule.check_formats()?;
+            }
+            if let Some(err) = failure {
+                let rule_id = recover_rule_id(yaml, document, item);
+                return Err(map_rule_parse_error(err, rule_id, rules.len() + 1));
             }
         }
         exact_schemas(yaml, &mut rules);
@@ -108,7 +128,7 @@ impl RuleSet {
     ///
     /// Behaviour:
     ///
-    /// - When `path` is a file: parse it as a rule (or rule stream).
+    /// - When `path` is a file: parse it as a rule (or a list or a stream of rules).
     /// - When `path` is a directory: walk recursively, links followed
     ///   ([`rule_dir::files_under`]), picking up every `.yml` / `.yaml`
     ///   file (in any case) that is no `*.test.yml` / `*.test.yaml`
@@ -235,6 +255,34 @@ impl RuleSet {
     }
 }
 
+/// Reads a document that is a list of rules.
+#[derive(Default)]
+struct RuleList {
+    /// Whether the document is a list.
+    found: bool,
+    /// Its rules, up to the first that does not parse.
+    rules: Vec<Rule>,
+}
+
+impl<'de> Visitor<'de> for &mut RuleList {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of rules")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<(), A::Error> {
+        self.found = true;
+        while let Some(rule) = items.next_element()? {
+            self.rules.push(rule);
+        }
+        if self.rules.is_empty() {
+            return Err(A::Error::custom("the list holds no rule"));
+        }
+        Ok(())
+    }
+}
+
 /// Give every inline `check.schema` of `rules` — parsed from `yaml` by
 /// `serde_norway`, which rounds a float to an `f64`, reads `1e400` as a
 /// string and refuses an integer past `u128` — the value dq's own YAML
@@ -242,7 +290,7 @@ impl RuleSet {
 /// [`crate::rule::Check::Schema`]).
 ///
 /// The YAML reader sees the same documents as `serde_norway`; should the
-/// two ever disagree on how many there are, or where a schema sits, the
+/// two ever disagree on how many rules there are, or where a schema sits, the
 /// rule keeps the schema `serde_norway` read.
 ///
 /// A number keeps the rule's spelling too (`0.00000000001`, `2.50`), and a
@@ -266,9 +314,27 @@ fn exact_schemas(yaml: &str, rules: &mut [Rule]) {
     let documents = doc
         .values()
         .unwrap_or_else(|| std::slice::from_ref(doc.value()));
-    if documents.len() != rules.len() {
+    // The span parse keys a stream's documents `/N/...`, a lone one `/...`;
+    // the rules of a list are one level further down.
+    let mut places: Vec<(dq_core::Pointer, &dq_core::Value)> = Vec::new();
+    for (index, document) in documents.iter().enumerate() {
+        let mut at = dq_core::Pointer::default();
+        if documents.len() > 1 {
+            at.push_segment(dq_core::Segment::Index(index));
+        }
+        if let dq_core::Value::Array(items) = document {
+            for (index, item) in items.iter().enumerate() {
+                let mut at = at.clone();
+                at.push_segment(dq_core::Segment::Index(index));
+                places.push((at, item));
+            }
+        } else {
+            places.push((at, document));
+        }
+    }
+    if places.len() != rules.len() {
         tracing::debug!(
-            documents = documents.len(),
+            read = places.len(),
             rules = rules.len(),
             "rule schemas keep serde_norway's numbers"
         );
@@ -276,13 +342,8 @@ fn exact_schemas(yaml: &str, rules: &mut [Rule]) {
     }
     let spans = dq_core::parse_yaml_with_spans(yaml.as_bytes()).ok();
     let literals = spans.as_ref().map(|doc| Literals::new(yaml, doc));
-    for (index, (rule, document)) in rules.iter_mut().zip(documents).enumerate() {
-        // The span parse keys a stream's documents `/N/...`, a lone one `/...`.
-        let mut at = dq_core::Pointer::default();
-        if documents.len() > 1 {
-            at.push_segment(dq_core::Segment::Index(index));
-        }
-        exact_schema(rule, document, literals.as_ref(), &mut at);
+    for (rule, (mut at, value)) in rules.iter_mut().zip(places) {
+        exact_schema(rule, value, literals.as_ref(), &mut at);
     }
 }
 
@@ -451,30 +512,21 @@ fn member<'v>(value: &'v dq_core::Value, key: &str) -> Option<&'v dq_core::Value
     }
 }
 
-/// Recover the `id:` field for the rule at `rule_index` (1-based) in
-/// the YAML document stream `yaml`.
+/// Recover the `id:` of a rule that did not parse: the document `document`
+/// (from 0) of the stream `yaml`, or its item `item` when it is a list.
 ///
-/// Walks the same `serde_norway::Deserializer::from_str` iterator as
-/// `from_str` does, materialising each document into a [`YamlValue`]
-/// instead of a typed [`Rule`]. Returns `None` when the document is
-/// not a mapping, when `id` is missing / non-string, or when the index
-/// is out of range. The caller falls back to `"<unknown>"` in that case
-/// so the error message still has a placeholder.
-fn recover_rule_id_at_index(yaml: &str, rule_index: usize) -> Option<String> {
-    for (i, de) in serde_norway::Deserializer::from_str(yaml).enumerate() {
-        if i + 1 != rule_index {
-            // Skip preceding documents — we only need the failing one.
-            // `YamlValue::deserialize` consumes the deserializer
-            // unconditionally, which is fine: we ignore the result.
-            let _ = YamlValue::deserialize(de);
-            continue;
-        }
-        let value = YamlValue::deserialize(de).ok()?;
-        let mapping = value.as_mapping()?;
-        let id_value = mapping.get(YamlValue::String("id".to_owned()))?;
-        return id_value.as_str().map(str::to_owned);
-    }
-    None
+/// Materialises the document into a [`YamlValue`] instead of a typed
+/// [`Rule`]. Returns `None` when the rule is not a mapping, when its `id` is
+/// missing or no string, or when there is no such rule; the caller names the
+/// rule by its position then.
+fn recover_rule_id(yaml: &str, document: usize, item: Option<usize>) -> Option<String> {
+    let de = serde_norway::Deserializer::from_str(yaml).nth(document)?;
+    let value = YamlValue::deserialize(de).ok()?;
+    let rule = match item {
+        Some(item) => value.as_sequence()?.get(item)?,
+        None => &value,
+    };
+    rule.as_mapping()?.get("id")?.as_str().map(str::to_owned)
 }
 
 /// Translate a `serde_norway::Error` produced by `Rule::deserialize` into
@@ -491,7 +543,7 @@ fn map_rule_parse_error(
 ) -> ExecError {
     let formatted = format!("{err}");
     if let Some(parsed) = extract_sentinel(&formatted) {
-        let rule_id = rule_id.unwrap_or_else(|| "<unknown>".to_owned());
+        let rule_id = rule_id.unwrap_or_else(|| format!("#{rule_index}"));
         return match parsed {
             CheckParseError::MutuallyExclusive { present_fields } => {
                 ExecError::CheckMutuallyExclusive {
@@ -546,6 +598,72 @@ mod tests {
         assert_eq!(set.rules.len(), 1);
         assert_eq!(set.rules[0].id, "a.one");
         assert!(matches!(set.source, RuleSource::Inline));
+    }
+
+    /// `rule` as an item of a list.
+    fn item(rule: &str) -> String {
+        format!("- {}", rule.trim_end().replace('\n', "\n  ") + "\n")
+    }
+
+    #[test]
+    fn from_str_loads_a_list_as_the_stream_of_its_rules() {
+        let (a, b, c) = (item(RULE_A), item(RULE_B), item(RULE_C));
+        for yaml in [
+            format!("{a}{b}{c}"),
+            format!("{a}{b}---\n{RULE_C}"),
+            format!("{RULE_A}---\n{b}{c}"),
+            format!("{a}---\n{b}---\n{c}"),
+        ] {
+            let set = RuleSet::from_str(&yaml, RuleSource::Inline).expect("load");
+            let ids: Vec<&str> = set.rules.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(ids, ["a.one", "a.two", "a.three"], "{yaml}");
+        }
+    }
+
+    #[test]
+    fn from_str_names_a_broken_rule_of_a_list_by_its_place_in_the_file() {
+        let load = |yaml: &str| {
+            RuleSet::from_str(yaml, RuleSource::Inline)
+                .expect_err("load")
+                .to_string()
+        };
+        let (a, b) = (item(RULE_A), item(RULE_B));
+        let err = load(&format!("{a}{b}---\n{RULE_C}---\n{a}- bogus: 1\n"));
+        assert!(err.contains("rule #5 failed to parse"), "{err}");
+        let err = load(&format!("{RULE_A}---\n[]\n"));
+        assert!(err.contains("rule #2 failed to parse"), "{err}");
+        assert!(err.contains("the list holds no rule"), "{err}");
+        // By its id, and by its place when it has none.
+        let empty = "- id: x.y\n  description: d\n  severity: error\n  match: { format: yaml }\n  \
+                     check: {}\n";
+        assert!(load(&format!("{a}{empty}")).starts_with("rule x.y check is empty"));
+        let empty = empty.replace("id: x.y\n  ", "");
+        assert!(load(&format!("{a}{empty}")).starts_with("rule #2 check is empty"));
+        // The first broken rule, whatever breaks it.
+        let unknown = b.replace("format: json", "format: jsn");
+        assert!(
+            load(&format!("{unknown}- bogus: 1\n")).starts_with("rule a.two has unknown format")
+        );
+    }
+
+    #[test]
+    fn a_schema_in_a_list_is_read_as_one_in_its_own_document() {
+        let rule = "id: n.one\ndescription: x\nseverity: error\nmatch: { format: yaml }\n\
+                    check:\n  schema: { $defs: { l: &l { maximum: 1e400 } }, minimum: 2.50, \
+                    const: 18446744073709551616, not: *l }\n";
+        let read = |yaml: &str, index: usize| {
+            let set = RuleSet::from_str(yaml, RuleSource::Inline).expect("load");
+            let Check::Schema { schema, notes, .. } = &set.rules[index].check else {
+                panic!("expected a schema check");
+            };
+            assert_eq!(notes.spelling_at("/not/maximum"), Some("1e400"), "{yaml}");
+            schema.to_string()
+        };
+        let alone = read(rule, 0);
+        assert!(alone.contains("18446744073709551616"), "{alone}");
+        let list = format!("{}{}", item(RULE_A), item(rule));
+        assert_eq!(read(&list, 1), alone);
+        assert_eq!(read(&format!("{RULE_A}---\n{list}"), 2), alone);
     }
 
     #[test]

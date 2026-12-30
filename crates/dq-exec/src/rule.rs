@@ -188,8 +188,8 @@ pub struct RuleMatch {
     /// when this expression evaluates to a truthy value.
     #[serde(default)]
     pub filter: Option<String>,
-    /// Optional shell-glob pattern matched against the file's relative
-    /// path.
+    /// Optional shell-glob pattern matched against the file's path as the
+    /// run names it, a leading `./` of either left out.
     #[serde(default)]
     pub glob: Option<String>,
 }

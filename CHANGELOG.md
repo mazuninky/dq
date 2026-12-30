@@ -8,6 +8,27 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+### Added
+
+- A case of a rule fixture (`*.test.yml`) takes `path`, the path its input is
+  evaluated under, so a rule with `match.glob` can be tested. The input's format
+  follows from the path's name when the case gives no `format`.
+- A rule file may hold a list of rules in one YAML document. A `---` stream
+  works as before, and the two can be mixed.
+
+### Changed
+
+- **A fixture case without `path` is an error when a rule that takes its format
+  has a `match.glob`.** The glob was matched against the name of the fixture
+  file, so normally such a case skipped the rule and passed by expecting no
+  violation. Add a `path` to it.
+- `match.glob` does not count a leading `./` of the path or of the glob:
+  `dq lint ./k8s/a.yaml` skipped a rule for `k8s/**` that
+  `dq lint k8s/a.yaml` ran. A glob that matched the dot itself (`*/*.yaml` for
+  `./a.yaml`) no longer does, and `./**` now means `**`.
+- A rule that does not parse and has no `id` is named by its place in the file
+  (`#2`) in every error, not `<unknown>` in some.
+
 ## [2026.48.1] - 2026-11-23
 
 ### Added
