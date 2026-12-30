@@ -6,10 +6,10 @@ Thanks for your interest in improving `dq`. This document covers everything you 
 
 Before you open a pull request:
 
-- **Write a plan for non-trivial work.** Bug fixes and small improvements can go straight to a PR. New formats, new subcommands, new rule semantics, or any change to the public CLI surface start with a plan in [`docs/plans/<name>.md`](../docs/plans/) (goal, design, remaining work). When the change ships, add a dated entry to [`docs/decisions.md`](../docs/decisions.md) and update [`docs/reference/`](../docs/reference/). See [`docs/README.md`](../docs/README.md) for the documentation map.
+- **Agree on non-trivial work first.** Bug fixes and small improvements can go straight to a PR. New formats, new subcommands, new rule semantics, or any change to the public CLI surface start with an issue (goal, design, what it leaves out). When the change ships, add a dated entry to [`docs/decisions.md`](../docs/decisions.md) and update [`docs/reference/`](../docs/reference/). See [`docs/README.md`](../docs/README.md) for the documentation map.
 - **Keep changes focused.** One logical change per PR. A bug fix should not also refactor unrelated code; a new rule should not also bump unrelated dependencies.
 - **Do not expand scope unprompted.** Don't add features that were not requested. Don't rewrite code you didn't need to touch. Don't add backwards-compat shims for code paths that don't exist yet.
-- **No breaking CLI changes without discussion.** `dq` is a tool people script against and run in CI. Flag renames, removed commands, and changes to default output shape need an issue or a plan first.
+- **No breaking CLI changes without discussion.** `dq` is a tool people script against and run in CI. Flag renames, removed commands, and changes to default output shape need an issue first.
 
 ## Prerequisites
 
@@ -84,7 +84,7 @@ crates/
    - `chore:` – maintenance, dependency bumps
    - `release:` – version bumps (produced by [`scripts/bump-version.sh`](../scripts/bump-version.sh))
    Optional scope in parentheses (e.g. `feat(lint):`, `fix(core):`) is encouraged.
-5. **Open the PR.** Fill out the template: summary, linked issue or plan (`Fixes #NN` / `Refs docs/plans/<name>.md`), and how you tested. Keep the title short — use the description for detail.
+5. **Open the PR.** Fill out the template: summary, linked issue (`Fixes #NN`), and how you tested. Keep the title short — use the description for detail.
 6. **Respond to review.** Push follow-up commits rather than force-pushing, unless a reviewer explicitly asks for a rebase. Mark conversations resolved as you address them.
 7. **CI must be green.** The `ci-success` check gates the PR: it needs `lint`, `test` and `cargo deny` from `ci.yml`. If any of them fails, fix the underlying issue rather than retrying.
 

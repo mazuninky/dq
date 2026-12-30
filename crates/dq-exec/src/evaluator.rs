@@ -262,9 +262,7 @@ impl Evaluation {
 ///   same expression therefore produce *different* `Arc` instances —
 ///   intentional: a global cache would leak in long-lived processes and
 ///   would have to thread test isolation through every fixture that
-///   pokes at a bad expression on purpose. See
-///   `docs/archive/perf-jq-compile-cache.md` ("Why not a process-wide cache")
-///   for the full rationale.
+///   pokes at a bad expression on purpose.
 /// - **Exact-string cache key.** No hashing, no whitespace
 ///   normalisation — `". + 1"` and ".+1" are different keys. The miss
 ///   cost is one compile; the hit cost is an `Arc::clone` (refcount

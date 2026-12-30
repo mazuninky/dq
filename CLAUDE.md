@@ -13,10 +13,8 @@ crates/
   dq-transform/  embedded jq engine (jaq) for query, set --jq, rules
   dq-plugin/     WASM plugin runtime (wasmtime, WIT contract, behind feature)
 examples/        plugin-rust reference plugin
-spikes/          throwaway investigations (saphyr/, etc.)
-docs/            contributor docs: architecture.md, reference/ (current behaviour), plans/ (in flight),
-                 roadmap.md, decisions.md (dated log), plugin-abi.md
-docs/archive/    historical docs, incl. the original plan (dq-plan-2026-05.md, Russian)
+docs/            contributor docs: architecture.md, reference/ (current behaviour),
+                 decisions.md (dated log), plugin-abi.md
 skills/dq/       the agent skill, embedded in the binary (`dq skill install`); evals/ is not
 ```
 
@@ -26,11 +24,11 @@ Everything described in [README.md](README.md) is the stable surface — assume 
 
 - **WASM plugin runtime** — `dq-plugin` crate, gated by `--features plugins`. WIT contract is `dq:plugin@0.1.0`; v0.1.0 is a preview, breaking changes possible before v1.0.0. Sandbox runs without WASI: no network, no filesystem, no processes. Fuel ~1 s CPU, memory cap 64 MiB. Plugin discovery is non-recursive lexically-sorted `*.wasm` under `--plugins <DIR>`. Without the feature flag the flag is parsed but loading any `*.wasm` exits 6 (`InvalidInput`). Contract: [docs/plugin-abi.md](docs/plugin-abi.md) together with [crates/dq-plugin/wit/dq-plugin.wit](crates/dq-plugin/wit/dq-plugin.wit).
 
-For in-flight work see [docs/plans/](docs/plans/) and [docs/roadmap.md](docs/roadmap.md). Don't rely on this CLAUDE.md to track what is active; it'll go stale.
+For in-flight work see the [open issues](https://github.com/mazuninky/dq/issues). Don't rely on this CLAUDE.md to track what is active; it'll go stale.
 
 ## Anti-scope (deferred / explicitly out)
 
-These are *decisions*, not omissions — don't add them without a plan in `docs/plans/` that revisits the decision:
+These are *decisions*, not omissions — don't add them without an issue that revisits the decision:
 
 - Community plugin registry.
 - `--quote-style` / `--flow-style` / `--strip-comments` flags. Require a comment-preserving emitter; currently only the textual-edit path preserves, native writers don't.
@@ -82,7 +80,7 @@ cd ../.. && cargo run --features plugins -- lint \
 - **New format**: implement the `Format` trait in `crates/dq-core/src/parsers/<name>.rs`, register it in `parsers::registry()` (and in the filename table in `crates/dq-core/src/format.rs` if it has no telling extension), add round-trip tests under `crates/dq-core/tests/`.
 - **New `@std` rule**: drop a `*.yml` under `crates/dq-lint/rules/<namespace>/`, add a `*.test.yml` fixture next to it. `cargo test -p dq-lint` runs the fixture suite.
 - **New subcommand**: add the clap args in `crates/dq-cli/src/cli/args/<name>.rs` (registered in `cli/args.rs`), the handler in `crates/dq-cli/src/commands/`, exit-code mapping in `crates/dq-cli/src/exit_code.rs`.
-- **Anything user-visible or cross-crate**: write `docs/plans/<name>.md` (goal, design, remaining work) before writing code. When it ships, add a dated entry to [docs/decisions.md](docs/decisions.md) and update the pages under [docs/reference/](docs/reference/).
+- **Anything user-visible or cross-crate**: agree on the goal and the design in an issue before writing code. When it ships, add a dated entry to [docs/decisions.md](docs/decisions.md) and update the pages under [docs/reference/](docs/reference/).
 
 ## License
 

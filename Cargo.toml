@@ -8,7 +8,7 @@ members = [
     "crates/dq-plugin",
     "crates/dq-transform",
 ]
-exclude = ["spikes/*", "examples/*"]
+exclude = ["examples/*"]
 
 [workspace.package]
 version = "2026.48.1"

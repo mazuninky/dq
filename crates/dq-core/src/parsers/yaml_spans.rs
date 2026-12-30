@@ -6,10 +6,8 @@
 //! [`SpanMap`] (canonical RFC 6901 pointer → [`ValueSpan`]) keyed off the
 //! exact byte ranges that `Document::set_at` and `Document::del_at` splice.
 //!
-//! The architecture follows the saphyr spike at
-//! `spikes/saphyr/src/main.rs` — see also the safe-writes section of
-//! `docs/decisions.md` for the rationale on why we
-//! splice raw bytes instead of round-tripping through an emitter.
+//! The architecture follows an early saphyr spike; the safe-writes section of
+//! `docs/decisions.md` has the rationale on why we splice raw bytes instead of round-tripping through an emitter.
 //!
 //! # Public surface
 //!

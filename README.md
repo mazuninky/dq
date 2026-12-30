@@ -409,7 +409,7 @@ For an overview of the source tree, conventions, and explicit anti-scope, see [`
 
 - **[CLAUDE.md](CLAUDE.md)** — repo orientation for contributors and Claude Code: crate layout, conventions, anti-scope, how to extend.
 - **[skills/dq/SKILL.md](skills/dq/SKILL.md)** — Claude Code skill: install + common patterns + format coverage + exit codes.
-- **[docs/](docs/README.md)** — contributor documentation: [architecture](docs/architecture.md), [reference](docs/README.md#reference) for every command, format and the lint engine, [roadmap](docs/roadmap.md) (plans in flight and open work), [decision log](docs/decisions.md), [plugin ABI](docs/plugin-abi.md).
+- **[docs/](docs/README.md)** — contributor documentation: [architecture](docs/architecture.md), [reference](docs/README.md#reference) for every command, format and the lint engine, [decision log](docs/decisions.md), [plugin ABI](docs/plugin-abi.md).
 - **[CHANGELOG.md](CHANGELOG.md)** — release notes.
 
 ## Releases & versioning

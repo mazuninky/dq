@@ -1,8 +1,8 @@
 # Decision log
 
-This file records why dq looks the way it does: one section per shipped change, oldest first, each with what the change did, the decisions it made and the reasons for them (including alternatives that were turned down), and what it deliberately left out. It is history, not a contract. Current behaviour is documented under [reference/](reference/), open work lives in [roadmap.md](roadmap.md), and the WASM plugin contract is in [plugin-abi.md](plugin-abi.md). Where a decision has since been changed by the code, the section says so in a line starting with "Since then".
+This file records why dq looks the way it does: one section per shipped change, oldest first, each with what the change did, the decisions it made and the reasons for them (including alternatives that were turned down), and what it deliberately left out. It is history, not a contract. Current behaviour is documented under [reference/](reference/), and the WASM plugin contract is in [plugin-abi.md](plugin-abi.md). Where a decision has since been changed by the code, the section says so in a line starting with "Since then".
 
-Dates are the day a change was archived. Milestone numbers (M1…M12) come from the roadmap in the original plan, [archive/dq-plan-2026-05.md](archive/dq-plan-2026-05.md). Several changes were archived on the same day; within a day they are listed in the order they were built. Archive dates lag behind implementation for some of them: M6 (distribution) and M8 (lint engine) were built on 2026-05-04 and M10 (autofix) on 2026-05-05, but all three were archived on 2026-05-06, so the M9 section below refers to the lint engine before its own section appears.
+Dates are the day a change was archived. Milestone numbers (M1…M12) come from the original plan. Several changes were archived on the same day; within a day they are listed in the order they were built. Archive dates lag behind implementation for some of them: M6 (distribution) and M8 (lint engine) were built on 2026-05-04 and M10 (autofix) on 2026-05-05, but all three were archived on 2026-05-06, so the M9 section below refers to the lint engine before its own section appears.
 
 ## 2026-05-03 — Read-only foundation (init-data-query-foundation)
 
@@ -46,7 +46,7 @@ Milestone M2, called the riskiest block in the plan: everything after it depends
 
 **Decisions and reasons**
 
-- **Textual edit, not a re-emitting YAML writer.** An earlier spike ([spikes/saphyr/RESULTS.md](../spikes/saphyr/RESULTS.md)) showed that no pure-Rust YAML crate keeps comments: the saphyr-parser scanner discards comment tokens before the event stream (saphyr issue #103, no roadmap), so an emitter cannot restore what it never sees. dq therefore uses `saphyr-parser` only for structure: it walks events and builds a map from canonical pointer to byte range, keeps the original bytes untouched, and `set_at` splices new bytes into one range. Comments survive because the bytes around them are never rewritten. This is how `toml_edit` already works for TOML. Rejected: a custom scanner, parser and emitter (about six months); `libfyaml` over FFI, the only parser that keeps comment tokens (C dependency, breaks the single static binary, bigger CI matrix); `yaml-rust2` (same scanner loss); shipping without round-trip (loses the main differentiator).
+- **Textual edit, not a re-emitting YAML writer.** An earlier spike showed that no pure-Rust YAML crate keeps comments: the saphyr-parser scanner discards comment tokens before the event stream (saphyr issue #103, no roadmap), so an emitter cannot restore what it never sees. dq therefore uses `saphyr-parser` only for structure: it walks events and builds a map from canonical pointer to byte range, keeps the original bytes untouched, and `set_at` splices new bytes into one range. Comments survive because the bytes around them are never rewritten. This is how `toml_edit` already works for TOML. Rejected: a custom scanner, parser and emitter (about six months); `libfyaml` over FFI, the only parser that keeps comment tokens (C dependency, breaks the single static binary, bigger CI matrix); `yaml-rust2` (same scanner loss); shipping without round-trip (loses the main differentiator).
 - **A spike with success criteria fixed in advance, as a gate.** On five fixtures (k8s manifest, Helm values, anchors, multi-document, Hugo front matter): every scalar gets a span; a one-scalar `set` changes exactly one line of the diff; inserting a missing key produces valid YAML; parse plus span build of a 1 MB manifest ≤ 100 ms and span recompute ≤ 5 ms; at most two weeks. Failure would have meant falling back to libfyaml or to no preservation. The spike passed.
 - **Two YAML paths.** Reads kept the `serde_yml` value parser; only writes used the span builder. Unifying them was left for later. Since then: reads go through `serde_norway` with `saphyr-parser` spans (see the M1 section).
 - **TOML through `toml_edit`**, the crate `cargo` uses to edit `Cargo.toml`: it already does textual edits with spans. The `toml` crate was kept for whole-document writes (conversion, `fmt`).
@@ -232,11 +232,11 @@ Milestone M8 (built 2026-05-04): dq becomes a platform for writing linters.
 - **`check` runs one rule,** given as `--rule <id-or-path>` or `--inline <yaml>`. The rule is a flag so the trailing file list stays unambiguous.
 - **Each rule's jq is compiled once** and shared across files and workers.
 
-**The rule library.** The target was at least 40 rules in four namespaces (k8s 18, dockerfile 8, npm 8, github-actions 6), later raised by M11 to at least 57. It was never reached in that form. Today there are 66 rules in 9 namespaces: dockerfile 4, github-actions 4, jsonschema 3, k8s 14, markdown 19, npm 6, openapi 6, skills 2, terraform 8, under [crates/dq-lint/rules/](../crates/dq-lint/rules/). Named in the plan but absent: k8s `missing-security-context`, `default-capabilities`, `deployment-no-replicas`, `missing-namespace`; dockerfile `run-as-root`, `no-update-without-install`, `multiple-cmd`, `pin-base-image-by-digest` (and `hadolint-style-shell-command` from the proposal); npm `no-pinned-deps`, `lockfile-required`; github-actions `no-bash-curl-pipe`, `no-deprecated-actions`. The `skills` namespace came later; see [plans/add-std-skills-rules.md](plans/add-std-skills-rules.md).
+**The rule library.** The target was at least 40 rules in four namespaces (k8s 18, dockerfile 8, npm 8, github-actions 6), later raised by M11 to at least 57. It was never reached in that form. Today there are 66 rules in 9 namespaces: dockerfile 4, github-actions 4, jsonschema 3, k8s 14, markdown 19, npm 6, openapi 6, skills 2, terraform 8, under [crates/dq-lint/rules/](../crates/dq-lint/rules/). Named in the plan but absent: k8s `missing-security-context`, `default-capabilities`, `deployment-no-replicas`, `missing-namespace`; dockerfile `run-as-root`, `no-update-without-install`, `multiple-cmd`, `pin-base-image-by-digest` (and `hadolint-style-shell-command` from the proposal); npm `no-pinned-deps`, `lockfile-required`; github-actions `no-bash-curl-pipe`, `no-deprecated-actions`. The `skills` namespace came later.
 
 Since then: every document of a multi-document YAML stream is linted on its own. The open question "should `dq lint -` read stdin with `-F`" was settled as yes, but `-F` selects the reporter for `lint`, so stdin input currently fails asking for `-F` (exit 6); whether that stays is open.
 
-**Deferred or left out.** `fix` (M10), Markdown rules (M9), composite and JSON Schema rules (M11), a community registry and plugins (M12), `--watch`, jq variables in rules, a `--no-std` switch, `dq test --parallel`, conditionals in message templates, GitLab Code Quality, HTML and step-summary reporters, caching compiled rules across runs (still open; the cache that shipped lives for one evaluator, see [archive/perf-jq-compile-cache.md](archive/perf-jq-compile-cache.md)), benchmark-driven tuning, streaming evaluation. This change's task list was never ticked off in the archive, although the engine, commands and reporters shipped.
+**Deferred or left out.** `fix` (M10), Markdown rules (M9), composite and JSON Schema rules (M11), a community registry and plugins (M12), `--watch`, jq variables in rules, a `--no-std` switch, `dq test --parallel`, conditionals in message templates, GitLab Code Quality, HTML and step-summary reporters, caching compiled rules across runs (the cache that shipped lives for one evaluator), benchmark-driven tuning, streaming evaluation. This change's task list was never ticked off in the archive, although the engine, commands and reporters shipped.
 
 ## 2026-05-06 — Autofix (add-autofix)
 
@@ -364,7 +364,7 @@ PR #40, on top of the dependency update (#39).
 - **TOON keeps the documented `.nan` / `.inf` strings,** as its spec has no non-finite numbers.
 
 **Deferred or left out.**
-- Kept as features in the [roadmap](roadmap.md), not treated as bugs: structured errors (a caret under the offending byte, a JSON error object on stderr) and the `DQ_*` environment overrides.
+- Kept as features, not treated as bugs: structured errors (a caret under the offending byte, a JSON error object on stderr) and the `DQ_*` environment overrides.
 - Not built: textual (comment-keeping) edits for XML, HCL, INI, dotenv and CSV.
 - XML: comments and PIs inside an element are written before its children.
 - `fmt` copies TOML byte for byte, comments included.
@@ -374,7 +374,7 @@ PR #40, on top of the dependency update (#39).
 
 ## 2026-11-21 — Linear JSON spans, cached jq compiles, in-place pointer walks (perf)
 
-Three performance changes that shipped in 2026.20.2, archived together once their numbers were measured. The designs, with the alternatives turned down, are in [archive/perf-json-parse-linear.md](archive/perf-json-parse-linear.md), [archive/perf-jq-compile-cache.md](archive/perf-jq-compile-cache.md) and [archive/perf-pointer-recursive-walks.md](archive/perf-pointer-recursive-walks.md). The numbers are criterion `--quick` runs on an Apple M4 Pro; the before-numbers came from an M1 Pro, about 1.8× slower.
+Three performance changes that shipped in 2026.20.2, archived together once their numbers were measured. The numbers are criterion `--quick` runs on an Apple M4 Pro; the before-numbers came from an M1 Pro, about 1.8× slower.
 
 **What it did.**
 - **JSON spans in linear time.** The span builder scanned back to the previous newline for every value, which is quadratic on compact JSON: 10,000 records took 13.9 s. A `LineIndex` built once (newline offsets, binary search, indent cached per line) replaced the scans. 10,000 records now parse in 18 ms, next to YAML (26 ms) and TOML (28 ms).
@@ -415,7 +415,7 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 
 ## 2026-11-22 — The agent skill ships in the binary (`dq skill`)
 
-**What it did.** `SKILL.md` and `references/` are embedded in the binary; `dq skill install | update | status | remove` manage the installed copy, and the first run of a newer dq brings an unedited one to its version. Behaviour: [reference/skill.md](reference/skill.md). Design: [plans/skill-command.md](plans/skill-command.md).
+**What it did.** `SKILL.md` and `references/` are embedded in the binary; `dq skill install | update | status | remove` manage the installed copy, and the first run of a newer dq brings an unedited one to its version. Behaviour: [reference/skill.md](reference/skill.md).
 
 **Decisions and reasons**
 

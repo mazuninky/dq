@@ -10,8 +10,7 @@
 //! fixtures.
 //!
 //! Sanity coverage only — comprehensive testing (golden snapshot fixtures,
-//! property-based round-trip) is the responsibility of a follow-up
-//! `rust-cli-test-writer` task.
+//! property-based round-trip) is not here.
 
 use std::fs;
 use std::path::PathBuf;

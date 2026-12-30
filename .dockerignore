@@ -6,7 +6,6 @@ target/
 .github/
 .claude/
 docs/
-spikes/
 tests/
 **/tests/
 **/snapshots/

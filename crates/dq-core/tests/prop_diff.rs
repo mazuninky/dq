@@ -35,9 +35,7 @@ mod oracle {
         let mut ops = Vec::new();
         // The recursive worker walks via `&mut Pointer` (push/pop) instead of
         // building owned child pointers for each step — that keeps the per-walk
-        // cost O(N × depth) rather than O(N × depth²). See the
-        // `docs/archive/perf-pointer-recursive-walks.md` for the bench numbers
-        // behind this choice.
+        // cost O(N × depth) rather than O(N × depth²).
         let mut path = Pointer::default();
         diff_into(&mut path, a, b, &mut ops);
         ops

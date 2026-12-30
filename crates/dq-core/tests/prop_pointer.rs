@@ -7,9 +7,6 @@
 //! equivalence — if push/pop ever diverges from `with_segment` (e.g. due to
 //! a future storage change), the property fails and forces a deliberate
 //! decision rather than a silent semantic break.
-//!
-//! Test plan tracked in
-//! `docs/archive/perf-pointer-recursive-walks.md`.
 
 use dq_core::pointer::{Pointer, Segment};
 use proptest::prelude::*;

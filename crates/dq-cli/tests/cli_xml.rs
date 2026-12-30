@@ -6,8 +6,7 @@
 //!
 //! Sanity coverage only — comprehensive testing (golden-file runner,
 //! snapshot tests for `convert -F xml` outputs, property tests for
-//! round-trip) is the responsibility of a follow-up
-//! `rust-cli-test-writer` task.
+//! round-trip) is not here.
 
 use std::path::PathBuf;
 

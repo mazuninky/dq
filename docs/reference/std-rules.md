@@ -110,11 +110,9 @@ or per operation, `security: []` opts out].
 `evals-schema` [error, JSON `evals.json` against `evals.schema.json`; each
 eval's statements as skill-creator's `expectations` strings or as
 `assertions` objects or strings]. Being
-expanded; see [../plans/add-std-skills-rules.md](../plans/add-std-skills-rules.md).
+expanded.
 
 ## Known gaps
-
-Tracked in [../roadmap.md](../roadmap.md):
 
 - `github-actions.no-pull-request-target-with-checkout` does not recognise a
   checkout of `${{ github.head_ref }}`.

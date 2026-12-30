@@ -2,7 +2,7 @@
 Thanks for contributing to dq! A few pointers before you submit:
 
 - For non-trivial changes (new format, new rule semantics, new subcommand),
-  write a plan in docs/plans/<name>.md first so we can align on scope. See
+  open an issue first so we can align on scope. See
   .github/CONTRIBUTING.md for the workflow.
 - Keep the PR focused on one logical change.
 - CI must be green (cargo fmt, cargo clippy -D warnings, cargo test on
@@ -13,9 +13,9 @@ Thanks for contributing to dq! A few pointers before you submit:
 
 <!-- What does this PR do and why? One or two paragraphs. -->
 
-## Related issues / plans
+## Related issues
 
-<!-- e.g. Fixes #123, Refs #456, Refs docs/plans/<name>.md. Delete if not applicable. -->
+<!-- e.g. Fixes #123, Refs #456. Delete if not applicable. -->
 
 ## Changes
 

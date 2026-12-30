@@ -44,8 +44,7 @@ commit on its `master` branch: its `stable` branch is rewritten, and an old
 pin drops out of the history). The release and Docker builds restore no
 cache: a cache written by another run could change what is released.
 
-Not shipped, although planned originally: a Windows build
-(`x86_64-pc-windows-msvc`, zip archive). See [../roadmap.md](../roadmap.md).
+Not shipped: a Windows build (`x86_64-pc-windows-msvc`, zip archive).
 
 ## Container images
 

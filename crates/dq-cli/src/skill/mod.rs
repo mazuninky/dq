@@ -1,6 +1,5 @@
 //! The agent skill the binary carries: writing it to the disk, keeping it at
-//! the version of the binary, removing it. `docs/plans/skill-command.md` is
-//! the design.
+//! the version of the binary, removing it. Behaviour: `docs/reference/skill.md`.
 //!
 //! What dq wrote is known by a manifest in the skill directory
 //! ([`manifest`]). Nothing here overwrites or deletes a file the manifest

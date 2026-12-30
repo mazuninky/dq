@@ -71,8 +71,7 @@ pub fn diff(a: &Value, b: &Value) -> Vec<PatchOp> {
     // building owned child pointers for each step, and decides at the
     // parent whether a child needs a segment at all. The walk is linear in
     // the size of the visited trees; each emitted op clones the pointer,
-    // O(depth). See `docs/archive/perf-pointer-recursive-walks.md` for the
-    // bench numbers behind this choice.
+    // O(depth).
     let mut path = Pointer::default();
     Step::of(a, b).emit(&mut path, b, &mut ops);
     ops
