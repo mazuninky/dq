@@ -3,6 +3,8 @@ description: |
   Jobs should declare a `timeout-minutes` so a hung runner doesn't
   consume the default 360 minute (6 hour) ceiling, blocking concurrent
   runs and burning Actions budget.
+  Jobs that call a reusable workflow (`uses:`) are not reported, since
+  GitHub does not accept `timeout-minutes` there.
 severity: info
 match:
   format: yaml
@@ -10,7 +12,8 @@ match:
   # without it a CircleCI `config.yml` (`version` + `jobs:`) would match.
   filter: 'type == "object" and has("on") and has("jobs") and (.jobs | . == null or type == "object")'
 check:
-  jq: '(.jobs // {}) | to_entries[] | select(.value | type == "object") | select(.value["timeout-minutes"] == null) | {job: .key}'
+  jq: '(.jobs // {}) | to_entries[] | select(.value | type == "object") | select(.value["timeout-minutes"] == null and (.value.uses | type) != "string") | {job: .key}'
   message: "Job '{{ .job }}' has no timeout-minutes (defaults to 360)"
 references:
   - https://docs.github.com/en/actions/using-jobs/setting-a-maximum-execution-time-for-a-job
+  - https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations

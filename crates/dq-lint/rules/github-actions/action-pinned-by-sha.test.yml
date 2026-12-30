@@ -93,3 +93,149 @@ tests:
           jobs: [build]
     expected:
       violations: []
+  - name: local action by path passes
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: ./.github/actions/x
+    expected:
+      violations: []
+  - name: action at the repository root passes
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: ./
+    expected:
+      violations: []
+  - name: docker image pinned by digest passes
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: docker://alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    expected:
+      violations: []
+  - name: docker image with registry, port, tag and digest passes
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: docker://ghcr.io:443/o/i:1.2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    expected:
+      violations: []
+  - name: docker image by tag fires
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: docker://alpine:3.20
+    expected:
+      violations:
+        - rule: github-actions.action-pinned-by-sha
+          message_contains: "uses 'docker://alpine:3.20'"
+  - name: docker image with a 63-digit digest fires
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: docker://alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde
+    expected:
+      violations:
+        - rule: github-actions.action-pinned-by-sha
+          message_contains: "uses 'docker://alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde'"
+  - name: action by version tag fires
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: owner/repo@v1
+    expected:
+      violations:
+        - rule: github-actions.action-pinned-by-sha
+          message_contains: "uses 'owner/repo@v1'"
+  - name: action in a subdirectory by branch fires
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: owner/repo/path@main
+    expected:
+      violations:
+        - rule: github-actions.action-pinned-by-sha
+          message_contains: "uses 'owner/repo/path@main'"
+  - name: action without a ref fires
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: owner/repo
+    expected:
+      violations:
+        - rule: github-actions.action-pinned-by-sha
+          message_contains: "uses 'owner/repo'"
+  - name: path into the parent directory fires
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: ../x
+    expected:
+      violations:
+        - rule: github-actions.action-pinned-by-sha
+          message_contains: "uses '../x'"
+  - name: dot segment inside an action name fires
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: owner/./x@v1
+    expected:
+      violations:
+        - rule: github-actions.action-pinned-by-sha
+          message_contains: "uses 'owner/./x@v1'"
+  - name: same-repository action at the running commit passes
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: $/.github/actions/x
+    expected:
+      violations: []
+  - name: action name starting with a dollar sign fires
+    input: |
+      on: [push]
+      jobs:
+        build:
+          runs-on: ubuntu-latest
+          steps:
+            - uses: $x/repo@v1
+    expected:
+      violations:
+        - rule: github-actions.action-pinned-by-sha
+          message_contains: "uses '$x/repo@v1'"

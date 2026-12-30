@@ -29,6 +29,14 @@ breaking changes are listed first under Changed.
 - A rule that does not parse and has no `id` is named by its place in the file
   (`#2`) in every error, not `<unknown>` in some.
 
+### Fixed
+
+- `github-actions.action-pinned-by-sha` no longer reports an action of the same
+  repository (`uses: $/…`, `uses: ./…`), which has no version to pin, or a
+  `docker://` image pinned by digest.
+- `github-actions.has-timeout` no longer reports a job that calls a reusable
+  workflow: GitHub does not accept `timeout-minutes` there.
+
 ## [2026.48.1] - 2026-11-23
 
 ### Added
