@@ -31,4 +31,9 @@ pub struct CheckArgs {
     /// and so did not run: warn instead of failing the run (exit 3).
     #[arg(long)]
     pub allow_rule_errors: bool,
+
+    /// Fail the run (exit 3) when the rule checked no file, so give it all
+    /// the files the rules are for.
+    #[arg(long)]
+    pub require_used: bool,
 }

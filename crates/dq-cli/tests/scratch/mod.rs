@@ -1,7 +1,7 @@
 //! The scratch directory of the rule tests (`cli_rule_error_reports.rs`,
-//! `cli_rule_error_fix.rs`, `cli_rule_sources.rs`, `cli_jq_halt.rs`): the
-//! `dq` binary run in it, with what varies between runs taken out of its
-//! stderr.
+//! `cli_rule_error_fix.rs`, `cli_rule_sources.rs`, `cli_jq_halt.rs`,
+//! `cli_rule_coverage.rs`): the `dq` binary run in it, with what varies
+//! between runs taken out of its stderr.
 
 use std::path::PathBuf;
 use std::time::Duration;

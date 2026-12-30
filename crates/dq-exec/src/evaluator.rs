@@ -185,8 +185,35 @@ impl std::fmt::Display for RuleError {
     }
 }
 
+/// How far a rule got on a document: the gate that closed, or the check.
+///
+/// The variants are in the order of the pipeline, so the greatest of a
+/// stream's documents is how far the rule got on the file, and the greatest
+/// of the files is what kept a rule that checked nothing from checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleReach {
+    /// The document's format is not in `match.format`.
+    OtherFormat,
+    /// `match.glob` does not match the file.
+    GlobMissed,
+    /// `match.format` and `match.glob` let the rule through, and no document
+    /// was there to go on with ([`Evaluator::reach_before_documents`]).
+    NoDocument,
+    /// `match.filter` did not let the document through.
+    FilteredOut,
+    /// `match.filter`, `check.jq` or, in a composite rule, one of a nested
+    /// rule raised ([`RuleErrorStage::skips_rule`]).
+    Raised,
+    /// The `extract` of a composite rule gave no array to check. A
+    /// diagnostic of the rule says so.
+    ExtractFailed,
+    /// The check ran to the end, whatever it found.
+    Checked,
+}
+
 /// What [`Evaluator::evaluate`] found in one document: the diagnostics,
-/// and the rules that raised on the way (in rule order).
+/// the rules that raised on the way (in rule order), and how far each rule
+/// got.
 #[derive(Debug, Clone, Default)]
 pub struct Evaluation {
     /// One per violation, in rule order.
@@ -194,6 +221,10 @@ pub struct Evaluation {
     /// One per rule expression that raised. Non-empty means some rule
     /// did not (fully) run on this document.
     pub rule_errors: Vec<RuleError>,
+    /// How far each rule got, in the order of [`Evaluator::rules`]. A rule
+    /// nested in a composite one has no entry: it is part of the outer
+    /// rule's check.
+    pub reached: Vec<RuleReach>,
     /// Which rule errors are logged instead of kept in `rule_errors`.
     logged: LoggedRuleErrors,
 }
@@ -209,7 +240,7 @@ enum LoggedRuleErrors {
     /// Those that do not skip a rule ([`RuleErrorStage::skips_rule`]):
     /// [`Evaluator::evaluate_reporting`].
     Recovered,
-    /// All: [`Evaluator::evaluate_file`].
+    /// All: [`Evaluator::evaluate_file`] and [`Evaluator::evaluate_logging`].
     All,
 }
 
@@ -389,6 +420,19 @@ impl CompiledRule {
         self.loc_pointer_engine.is_some() || self.loc_line_engine.is_some()
     }
 
+    /// The gate that keeps the rule off the file at `path` whatever is in
+    /// it — `match.format`, then `match.glob` — or `None` when both let it
+    /// through.
+    fn closed_to_file(&self, path: &Utf8Path, format_name: &str) -> Option<RuleReach> {
+        if !self.rule.match_.format.iter().any(|f| f == format_name) {
+            Some(RuleReach::OtherFormat)
+        } else if !self.glob_admits(path) {
+            Some(RuleReach::GlobMissed)
+        } else {
+            None
+        }
+    }
+
     /// Whether `match.glob` lets the rule run on the file at `path`; a rule
     /// without a glob runs on any file. `./k8s/a.yaml` and `k8s/a.yaml` name
     /// one file, so a leading `./` does not count.
@@ -514,9 +558,38 @@ impl Evaluator {
         ir: &dq_core::Ir<'_>,
         format_name: &str,
     ) -> Vec<Diagnostic> {
+        self.evaluate_logging(path, ir, format_name).diagnostics
+    }
+
+    /// Run every applicable rule against `ir` and log the ones that raise,
+    /// as [`Evaluator::evaluate_file`] does, and return the diagnostics
+    /// together with how far each rule got ([`Evaluation::reached`]).
+    #[must_use]
+    pub fn evaluate_logging(
+        &self,
+        path: &Utf8Path,
+        ir: &dq_core::Ir<'_>,
+        format_name: &str,
+    ) -> Evaluation {
         let evaluation = Evaluation::logging(LoggedRuleErrors::All);
         self.evaluate_into(evaluation, path, ir, format_name)
-            .diagnostics
+    }
+
+    /// How far each rule gets on the file at `path` before a document of it
+    /// is read, in the order of [`Evaluator::rules`]:
+    /// [`RuleReach::NoDocument`] where format and glob let the rule through.
+    /// It is all there is to say of a file that does not parse, or no
+    /// document of which is evaluated; of any other, every evaluation says it
+    /// too ([`Evaluation::reached`]).
+    #[must_use]
+    pub fn reach_before_documents(&self, path: &Utf8Path, format_name: &str) -> Vec<RuleReach> {
+        self.rules
+            .iter()
+            .map(|rule| {
+                rule.closed_to_file(path, format_name)
+                    .unwrap_or(RuleReach::NoDocument)
+            })
+            .collect()
     }
 
     /// Run every applicable rule against `ir`, as
@@ -557,7 +630,7 @@ impl Evaluator {
         // helpers [`dq_core::Ir::line_col_for`] for `loc.pointer`
         // resolution.
         for rule in &self.rules {
-            evaluate_one_rule_at_depth(
+            let reach = evaluate_one_rule_at_depth(
                 rule,
                 path,
                 ir,
@@ -566,6 +639,7 @@ impl Evaluator {
                 self.max_extract_depth,
                 &mut evaluation,
             );
+            evaluation.reached.push(reach);
         }
         evaluation
     }
@@ -764,7 +838,9 @@ fn compile_check(
 }
 
 /// Run the per-rule pipeline against `(path, ir, format_name)` and
-/// push any resulting diagnostics and rule errors into `out`. `current_depth` /
+/// push any resulting diagnostics and rule errors into `out`. Returns how far
+/// the rule got; the caller keeps it, as only a top-level rule has an entry
+/// in [`Evaluation::reached`]. `current_depth` /
 /// `max_depth` carry the composite-recursion budget so a `Composite`
 /// dispatch can recurse into its `nested` rule and trip the bound
 /// without crashing. Every check runs over `ir.value()` itself.
@@ -782,31 +858,23 @@ pub(crate) fn evaluate_one_rule_at_depth(
     current_depth: usize,
     max_depth: usize,
     out: &mut Evaluation,
-) {
-    // 1. Format match.
-    if !rule.rule.match_.format.iter().any(|f| f == format_name) {
-        return;
-    }
-
-    // 2. Glob match.
-    if !rule.glob_admits(path) {
-        return;
+) -> RuleReach {
+    // 1. Format match. 2. Glob match.
+    if let Some(gate) = rule.closed_to_file(path, format_name) {
+        return gate;
     }
 
     // 3. Filter match.
     if let Some(filter) = rule.filter_engine.as_ref() {
         match run_on_document(filter, ir.value()) {
             Ok(out) => {
-                let Some(first) = out.first() else {
-                    return;
-                };
-                if !is_truthy(first) {
-                    return;
+                if !out.first().is_some_and(is_truthy) {
+                    return RuleReach::FilteredOut;
                 }
             }
             Err(err) => {
                 out.record_rule_error(RuleError::new(rule, RuleErrorStage::MatchFilter, &err));
-                return;
+                return RuleReach::Raised;
             }
         }
     }
@@ -818,19 +886,21 @@ pub(crate) fn evaluate_one_rule_at_depth(
                 Ok(v) => v,
                 Err(err) => {
                     out.record_rule_error(RuleError::new(rule, RuleErrorStage::CheckJq, &err));
-                    return;
+                    return RuleReach::Raised;
                 }
             };
             for violation in &violations {
                 let diagnostic = build_jq_diagnostic(rule, path, ir, violation, message, out);
                 out.diagnostics.push(diagnostic);
             }
+            RuleReach::Checked
         }
         CompiledCheck::Schema(compiled) => {
             run_schema_check(rule, compiled, path, ir, out);
+            RuleReach::Checked
         }
         CompiledCheck::Composite(compiled) => {
-            run_composite(rule, compiled, path, ir, current_depth, max_depth, out);
+            run_composite(rule, compiled, path, ir, current_depth, max_depth, out)
         }
     }
 }
@@ -2305,5 +2375,51 @@ loc:
             eval.evaluate(&Utf8PathBuf::from("doc.yaml"), &owned.to_borrowed(), "yaml");
         assert_eq!(evaluation.diagnostics.len(), 1);
         assert!(evaluation.rule_errors.is_empty());
+    }
+
+    /// Every gate, and the ways a check does not run to the end; a nested
+    /// rule has no entry of its own.
+    #[test]
+    fn evaluate_says_how_far_each_rule_got() {
+        use RuleReach::{Checked, ExtractFailed, FilteredOut, GlobMissed, OtherFormat, Raised};
+        let jq = |match_: &str, check: &str| {
+            format!(
+                "{{id: t, description: d, severity: error, match: {{{match_}}}, \
+                 check: {{jq: '{check}', message: m}}}}"
+            )
+        };
+        let composite = |extract: &str, nested: &str| {
+            format!(
+                "{{id: t, description: d, severity: error, match: {{format: yaml}}, \
+                 check: {{extract: '{extract}', nested: {nested}, message: m}}}}"
+            )
+        };
+        let item = r#"[{value: "1", format: "json", anchor: "/spec"}]"#;
+        let rules = [
+            (jq("format: json", "."), OtherFormat),
+            (jq("format: yaml, glob: 'b/*'", "."), GlobMissed),
+            (jq("format: yaml, filter: .absent", "."), FilteredOut),
+            (jq("format: yaml, filter: .spec.x", "."), Raised),
+            (jq("format: yaml", ".spec.x"), Raised),
+            (jq("format: yaml", "empty"), Checked),
+            (composite(".spec", &jq("format: json", ".")), ExtractFailed),
+            (composite(item, &jq("format: json", ".x")), Raised),
+            (composite(item, &jq("format: json", ".")), Checked),
+        ];
+        let yaml: Vec<&str> = rules.iter().map(|(rule, _)| rule.as_str()).collect();
+        let eval = evaluator_from_yaml(&yaml.join("\n---\n"));
+        let expected: Vec<RuleReach> = rules.iter().map(|(_, reach)| *reach).collect();
+
+        let owned = ir_for_test(&json!({"spec": "x"}), "yaml");
+        let path = Utf8PathBuf::from("a/doc.yaml");
+        let ir = owned.to_borrowed();
+        assert_eq!(eval.evaluate(&path, &ir, "yaml").reached, expected);
+        let logged = eval.evaluate_logging(&path, &ir, "yaml");
+        assert_eq!(logged.reached, expected);
+        assert!(logged.rule_errors.is_empty());
+        assert_eq!(
+            eval.reach_before_documents(&path, "yaml")[..3],
+            [OtherFormat, GlobMissed, RuleReach::NoDocument]
+        );
     }
 }

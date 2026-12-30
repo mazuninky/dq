@@ -14,9 +14,11 @@
 //!    did not run on the file: `lint.rule_error`, see
 //!    [`crate::commands::rule_errors`].
 //! 6. Hand the canonical `{ "diagnostics": [...] }` shape to the configured
-//!    reporter.
+//!    reporter, with how many files each rule checked for a data format
+//!    ([`crate::commands::rule_coverage`]).
 //! 7. Compute the lint exit code:
-//!    - a file that does not parse, or a rule that raised → exit 3.
+//!    - a file that does not parse, a rule that raised, or one that checked
+//!      no file under `--require-used` → exit 3.
 //!    - any `Severity::Error` diagnostic → [`LintFail`] (exit 4).
 //!    - any `Severity::Warn` diagnostic AND `cli.strict` → [`LintWarnStrict`]
 //!      (exit 1).
@@ -29,7 +31,9 @@
 use std::io::Write;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use dq_exec::{Diagnostic, Evaluator, LoaderArgs, Rule, RuleLoader, RuleSet, Severity};
+use dq_exec::{
+    Diagnostic, Evaluator, LoaderArgs, Rule, RuleLoader, RuleReach, RuleSet, RuleSource, Severity,
+};
 use indexmap::IndexSet;
 
 use crate::cli::{Cli, DocSelector};
@@ -37,6 +41,7 @@ use crate::commands::io_helpers::{
     checked_index, every_file_lacks, load_document_for_lint, pick_format, skip_out_of_range,
 };
 use crate::commands::plugin_loader::{self, LoadedPlugins};
+use crate::commands::rule_coverage::{self, FileReach, RequireUsed, RuleCoverage, UnusedRules};
 use crate::commands::rule_errors::{self, RuleErrors};
 use crate::error::{InvalidInput, LintFail, LintWarnStrict, position_note};
 use crate::output::{OutputFormat, Reporter};
@@ -63,6 +68,8 @@ pub(crate) struct LintRun<'a> {
     /// `--allow-rule-errors`: a rule that raises is a warning and leaves the
     /// report and the exit code alone.
     pub(crate) allow_rule_errors: bool,
+    /// `--require-used`: the rules that must check a file.
+    pub(crate) require_used: RequireUsed,
 }
 
 /// Run the lint pipeline.
@@ -70,7 +77,8 @@ pub(crate) struct LintRun<'a> {
 /// # Errors
 ///
 /// - [`InvalidInput`] (exit 6) when `--rules` references an unknown
-///   `@std/<ns>` or a non-existent path.
+///   `@std/<ns>` or a non-existent path, or [`LintRun::require_used`] covers
+///   none of the rules it must ([`RequireUsed::AllButStd`]).
 /// - `dq_core::Error::*` for the usual file-load failures; a file that does
 ///   not parse (or is templated) is reported as a `lint.parse`
 ///   (`lint.templated_file`) result with the others, every other file still
@@ -79,6 +87,9 @@ pub(crate) struct LintRun<'a> {
 ///   filter or check and [`LintRun::allow_rule_errors`] is off: the report
 ///   is written first, with every other rule's findings. A file that does
 ///   not parse gives the run's error; the rule errors are still reported.
+/// - [`crate::error::UnusedRuleFail`] (exit 3) when a rule that
+///   [`LintRun::require_used`] covers checked no file, reported the same way;
+///   the two errors above come first.
 /// - [`LintFail`] (exit 4) when any error-severity diagnostic is emitted.
 /// - [`LintWarnStrict`] (exit 1) when warnings are emitted under `--strict`.
 pub(crate) fn run(
@@ -95,6 +106,7 @@ pub(crate) fn run(
         extra,
         suppress_auto_bind,
         allow_rule_errors,
+        require_used,
     } = what;
 
     let expanded = expand_lint_inputs(files)?;
@@ -121,12 +133,14 @@ pub(crate) fn run(
 
     let loader_args = LoaderArgs {
         rules,
-        cwd,
+        cwd: cwd.clone(),
         discovered_formats: discovered_formats.clone(),
         suppress_auto_bind,
     };
     let mut rulesets = RuleLoader::resolve(&loader_args).map_err(anyhow::Error::new)?;
     rulesets.extend(extra);
+    let sources = rule_sources(&rulesets);
+    require_used.ensure_covers_any(&sources)?;
 
     let evaluator = Evaluator::new(rulesets).map_err(anyhow::Error::new)?;
 
@@ -153,6 +167,7 @@ pub(crate) fn run(
         diagnostics: Vec::new(),
         unparsed: Vec::new(),
         rule_errors: RuleErrors::default(),
+        coverage: RuleCoverage::new(evaluator.rules(), sources),
         structured: !console,
         allow_rule_errors,
     };
@@ -165,14 +180,21 @@ pub(crate) fn run(
         &mut report,
     );
     let Report {
-        diagnostics,
+        mut diagnostics,
         unparsed,
         rule_errors,
+        coverage,
         ..
     } = report;
     if let Err(err) = linted {
-        log_unreported(&unparsed, &rule_errors);
+        // The run stopped before the last file: a rule that checked none so
+        // far might have checked one of the others.
+        log_unreported(&unparsed, &rule_errors, &UnusedRules::default());
         return Err(err);
+    }
+    let unused = coverage.unused(require_used, allow_rule_errors, &cwd);
+    if !console {
+        diagnostics.extend(unused.diagnostics());
     }
     let mut envelope = build_envelope(&diagnostics);
     if reporter.wants_rule_catalog() {
@@ -181,20 +203,24 @@ pub(crate) fn run(
             rules.extend(own_catalog(&diagnostics));
         }
         envelope["rules"] = catalog;
+    } else if reporter.wants_rule_counts() {
+        envelope["rules"] = coverage.counts();
     }
     // The console with nothing but errors prints them alone: an empty list
     // of findings would read as "all clear".
-    let failed = !unparsed.is_empty() || !rule_errors.is_empty();
+    let failed = !unparsed.is_empty() || !rule_errors.is_empty() || !unused.is_empty();
     let reported = if console && diagnostics.is_empty() && failed {
         Ok(())
     } else {
         reporter.report(&envelope, out)
     };
     if let Err(err) = reported {
-        log_unreported(&unparsed, &rule_errors);
+        log_unreported(&unparsed, &rule_errors, &unused);
         return Err(err);
     }
+    coverage.log();
     rule_errors.log();
+    unused.log();
 
     let mut unparsed = unparsed.into_iter();
     if let Some(first) = unparsed.next() {
@@ -208,16 +234,29 @@ pub(crate) fn run(
     if let Some(err) = rule_errors.failure() {
         return Err(anyhow::Error::new(err));
     }
+    if let Some(err) = unused.failure() {
+        return Err(anyhow::Error::new(err));
+    }
     classify_exit(&diagnostics, cli.strict)
 }
 
-/// Name every file that does not parse and every rule error on stderr: no
-/// report does, and the run's error is another one.
-fn log_unreported(unparsed: &[anyhow::Error], rule_errors: &RuleErrors) {
+/// The source of each rule of `rulesets`, in the order of
+/// [`Evaluator::rules`].
+fn rule_sources(rulesets: &[RuleSet]) -> Vec<RuleSource> {
+    rulesets
+        .iter()
+        .flat_map(|set| set.rules.iter().map(|_| set.source.clone()))
+        .collect()
+}
+
+/// Name every file that does not parse, every rule error and every unused
+/// rule on stderr: no report does, and the run's error is another one.
+fn log_unreported(unparsed: &[anyhow::Error], rule_errors: &RuleErrors, unused: &UnusedRules) {
     for err in unparsed {
         tracing::error!("{err}{}", position_note(err));
     }
     rule_errors.log();
+    unused.log();
 }
 
 /// Lint `files` into `report`. A file that does not parse is kept there with
@@ -236,13 +275,15 @@ fn lint_files(
     input_format: Option<&str>,
     evaluator: &Evaluator,
     plugins: Option<&LoadedPlugins>,
-    report: &mut Report,
+    report: &mut Report<'_>,
 ) -> anyhow::Result<()> {
     let several = files.len() > 1;
     let mut missing = Vec::new();
     for file in files {
         let fmt = pick_format(file, input_format)?;
         let format_name = fmt.name().to_owned();
+        let without_document =
+            || FileReach::before_documents(evaluator.reach_before_documents(file, &format_name));
         // Use the lint-specific loader so YAML/JSON are parsed through
         // their span-aware parsers — the resulting `Document` carries a
         // populated provenance map, which `Ir::line_col_for(&Pointer)` (used
@@ -257,6 +298,7 @@ fn lint_files(
                         report.diagnostics.push(diagnostic);
                     }
                     report.unparsed.push(err);
+                    report.coverage.record_unparsed(file, without_document());
                     continue;
                 }
                 None => return Err(err),
@@ -274,6 +316,7 @@ fn lint_files(
                 match skip_out_of_range(checked_index(&doc, index, file), several)? {
                     Ok(index) => Some(index),
                     Err(reason) => {
+                        report.coverage.record(file, without_document());
                         missing.push((file, reason));
                         continue;
                     }
@@ -281,21 +324,33 @@ fn lint_files(
             }
             Some(DocSelector::All) | None => None,
         };
+        let mut reach = FileReach::default();
         match doc.stream_documents() {
             Some(parts) => {
                 for part in parts.iter().filter(|p| only.is_none_or(|i| p.index() == i)) {
-                    lint_document(
+                    reach.add_document(lint_document(
                         evaluator,
                         plugins,
                         file,
                         &part.as_ir(),
                         &format_name,
                         report,
-                    )?;
+                    )?);
                 }
             }
-            None => lint_document(evaluator, plugins, file, &doc.as_ir(), &format_name, report)?,
+            None => reach.add_document(lint_document(
+                evaluator,
+                plugins,
+                file,
+                &doc.as_ir(),
+                &format_name,
+                report,
+            )?),
         }
+        if reach.is_empty() {
+            reach = without_document();
+        }
+        report.coverage.record(file, reach);
     }
 
     if let Some(err) = every_file_lacks(&missing, files.len()) {
@@ -334,8 +389,8 @@ fn unparsed_diagnostic(file: &Utf8Path, err: &anyhow::Error) -> Option<Diagnosti
 }
 
 /// The rule catalogue entries of dq's own ids — the `lint.<kind>` ones
-/// [`unparsed_diagnostic`] reports under, and [`rule_errors::RULE_ID`] — one
-/// per id `diagnostics` holds.
+/// [`unparsed_diagnostic`] reports under, [`rule_errors::RULE_ID`] and
+/// [`rule_coverage::RULE_ID`] — one per id `diagnostics` holds.
 fn own_catalog(diagnostics: &[Diagnostic]) -> Vec<serde_json::Value> {
     let mut ids: IndexSet<&str> = IndexSet::new();
     for diagnostic in diagnostics {
@@ -353,6 +408,10 @@ fn own_catalog(diagnostics: &[Diagnostic]) -> Vec<serde_json::Value> {
                     "A rule raised a jq error and did not run on the file: its findings may be \
                      missing."
                 }
+                rule_coverage::RULE_ID => {
+                    "A rule checked no file: its format, glob or filter let none through, or it \
+                     raised on every one."
+                }
                 _ => return None,
             };
             Some(serde_json::json!({ "id": id, "description": description, "references": [] }))
@@ -361,13 +420,15 @@ fn own_catalog(diagnostics: &[Diagnostic]) -> Vec<serde_json::Value> {
 }
 
 /// What a run has found so far.
-struct Report {
+struct Report<'a> {
     /// The findings, in file and rule order.
     diagnostics: Vec<Diagnostic>,
     /// The errors of the files that do not parse, in file order.
     unparsed: Vec<anyhow::Error>,
     /// The rules that raised and did not run on a file.
     rule_errors: RuleErrors,
+    /// How many files each rule checked.
+    coverage: RuleCoverage<'a>,
     /// The report is a structured one: a file that does not parse and a rule
     /// error are results among `diagnostics`.
     structured: bool,
@@ -375,21 +436,21 @@ struct Report {
     allow_rule_errors: bool,
 }
 
-impl Report {
-    /// Evaluate the rules on one document of `file`.
+impl Report<'_> {
+    /// Evaluate the rules on one document of `file`. Returns how far each
+    /// rule got ([`dq_exec::Evaluation::reached`]).
     fn evaluate(
         &mut self,
         evaluator: &Evaluator,
         file: &Utf8Path,
         ir: &dq_core::Ir<'_>,
         format_name: &str,
-    ) {
-        if self.allow_rule_errors {
-            let mut found = evaluator.evaluate_file(file, ir, format_name);
-            self.diagnostics.append(&mut found);
-            return;
-        }
-        let mut evaluation = evaluator.evaluate_reporting(file, ir, format_name);
+    ) -> Vec<RuleReach> {
+        let mut evaluation = if self.allow_rule_errors {
+            evaluator.evaluate_logging(file, ir, format_name)
+        } else {
+            evaluator.evaluate_reporting(file, ir, format_name)
+        };
         self.diagnostics.append(&mut evaluation.diagnostics);
         for error in evaluation.rule_errors {
             let diagnostic = rule_errors::diagnostic(file, &error);
@@ -397,11 +458,13 @@ impl Report {
                 self.diagnostics.push(diagnostic);
             }
         }
+        evaluation.reached
     }
 }
 
 /// Lint one document — a whole file, or one document of a stream — with
-/// the rule engine and then every loaded plugin, into `report`.
+/// the rule engine and then every loaded plugin, into `report`. Returns how
+/// far each rule got.
 ///
 /// After the rule engine runs every `@std/*` and `--rules`-loaded rule,
 /// every plugin loaded from `--plugins <DIR>` gets a chance to contribute
@@ -414,9 +477,9 @@ fn lint_document(
     file: &Utf8Path,
     ir: &dq_core::Ir<'_>,
     format_name: &str,
-    report: &mut Report,
-) -> anyhow::Result<()> {
-    report.evaluate(evaluator, file, ir, format_name);
+    report: &mut Report<'_>,
+) -> anyhow::Result<Vec<RuleReach>> {
+    let reached = report.evaluate(evaluator, file, ir, format_name);
     if let Some(loaded) = plugins
         && let Some(runtime) = loaded.runtime.as_ref()
     {
@@ -427,7 +490,7 @@ fn lint_document(
             report.diagnostics.append(&mut plugin_diags);
         }
     }
-    Ok(())
+    Ok(reached)
 }
 
 /// Expand each input path: a glob ([`crate::glob::is_glob`]) becomes the
@@ -456,7 +519,7 @@ pub(crate) fn expand_lint_inputs(paths: &[Utf8PathBuf]) -> anyhow::Result<Vec<Ut
 }
 
 /// Build the canonical `{ "diagnostics": [...] }` envelope every lint
-/// reporter consumes.
+/// reporter consumes; [`run`] adds the `rules` a reporter asks for.
 pub(crate) fn build_envelope(diagnostics: &[Diagnostic]) -> serde_json::Value {
     let arr: Vec<serde_json::Value> = diagnostics.iter().map(Diagnostic::to_serde_json).collect();
     serde_json::json!({ "diagnostics": arr })

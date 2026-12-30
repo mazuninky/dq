@@ -1,0 +1,513 @@
+//! How many files each rule of a `lint` or `check` run checked.
+//!
+//! A typo in `match.glob` or `match.filter` keeps a rule off every file, and
+//! "no findings" reads the same as "nothing checked". So the run counts, per
+//! loaded rule, the files it checked: format, glob and filter let it through
+//! and its check ran to the end, on at least one document of the file. The
+//! counts go into the data formats ([`RuleCoverage::counts`]) and, at info
+//! level, to stderr ([`RuleCoverage::log`]).
+//!
+//! Under `--require-used` a rule that checked no file is a [`RULE_ID`] result
+//! of a structured report and a line on stderr ([`UnusedRules`]), and the
+//! run's error is [`UnusedRuleFail`] (exit 3).
+
+use std::collections::BTreeMap;
+use std::collections::hash_map::{Entry, HashMap};
+
+use camino::{Utf8Path, Utf8PathBuf};
+use dq_exec::{Diagnostic, Rule, RuleReach, RuleSource, Severity};
+
+use crate::error::{InvalidInput, UnusedRuleFail};
+
+/// The rule id a rule that checked no file is reported under.
+pub(crate) const RULE_ID: &str = "lint.unused_rule";
+
+/// Which rules must check a file: what `--require-used` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequireUsed {
+    /// None: the flag is not set.
+    Nothing,
+    /// The rules that are not of `@std`, whose namespaces always hold rules
+    /// for files a repository does not have: `dq lint`.
+    AllButStd,
+    /// Every rule: `dq check`, where the user named it.
+    All,
+}
+
+impl RequireUsed {
+    /// Refuse a run none of whose rules, from `sources`, must check a file:
+    /// `--require-used` would pass it whatever became of the user's rules.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidInput`] (exit 6) under [`Self::AllButStd`] when every rule is
+    /// of `@std`, or there is none.
+    pub(crate) fn ensure_covers_any(self, sources: &[RuleSource]) -> Result<(), InvalidInput> {
+        if self == Self::AllButStd && !sources.iter().any(|source| self.covers(source)) {
+            return Err(InvalidInput::new(
+                "--require-used: no rule outside `@std` was loaded, so none is required to check \
+                 a file; name your rules with --rules",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a rule from `source` must check a file.
+    fn covers(self, source: &RuleSource) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::AllButStd => !matches!(source, RuleSource::Std(_)),
+            Self::All => true,
+        }
+    }
+}
+
+/// How far each rule got on one file: the furthest over its documents.
+#[derive(Debug, Default)]
+pub(crate) struct FileReach(Vec<RuleReach>);
+
+impl FileReach {
+    /// A file no document of which was evaluated, with what
+    /// [`dq_exec::Evaluator::reach_before_documents`] says of it.
+    pub(crate) fn before_documents(reached: Vec<RuleReach>) -> Self {
+        Self(reached)
+    }
+
+    /// Add what the rules `reached` on one document of the file.
+    pub(crate) fn add_document(&mut self, reached: Vec<RuleReach>) {
+        if self.0.is_empty() {
+            self.0 = reached;
+            return;
+        }
+        for (furthest, reach) in self.0.iter_mut().zip(reached) {
+            *furthest = (*furthest).max(reach);
+        }
+    }
+
+    /// Whether no document was added (or there is no rule).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The files of one rule, by how far it got on them.
+#[derive(Debug)]
+struct Tally<'a> {
+    rule: &'a Rule,
+    source: RuleSource,
+    files: BTreeMap<RuleReach, usize>,
+    /// A file that does not parse passed the rule's format and glob: whether
+    /// the rule checks it is not known, and the run fails on the file.
+    unparsed: bool,
+}
+
+impl Tally<'_> {
+    /// Add a file the rule got as far on as `reach`.
+    fn count(&mut self, reach: RuleReach) {
+        *self.files.entry(reach).or_default() += 1;
+    }
+
+    /// Take back a file counted at `reach`; no entry is left at zero, as the
+    /// last entry is how far the rule got.
+    fn uncount(&mut self, reach: RuleReach) {
+        if let Some(files) = self.files.get_mut(&reach) {
+            *files -= 1;
+            if *files == 0 {
+                self.files.remove(&reach);
+            }
+        }
+    }
+
+    /// How many files the rule checked.
+    fn checked(&self) -> usize {
+        self.files.get(&RuleReach::Checked).copied().unwrap_or(0)
+    }
+
+    /// Why the rule checked no file, or `None` when it did check one or the
+    /// run already fails on the reason: a file that does not parse, a rule
+    /// error (unless `rule_errors_allowed`), a composite's own finding.
+    fn unused_reason(&self, rule_errors_allowed: bool) -> Option<String> {
+        if self.unparsed {
+            return None;
+        }
+        // The greatest reach is the gate that closed last.
+        let (reach, count) = self.files.last_key_value()?;
+        Some(match reach {
+            RuleReach::OtherFormat => format!(
+                "none of the {count} file(s) is of its format ({})",
+                self.rule.match_.format.join(", ")
+            ),
+            RuleReach::GlobMissed => format!(
+                "match.glob '{}' matched none of the {count} file(s) of its format",
+                self.rule.match_.glob.as_deref().unwrap_or_default()
+            ),
+            RuleReach::NoDocument => {
+                format!("the {count} file(s) of its format and glob hold no document to check")
+            }
+            RuleReach::FilteredOut => {
+                format!("match.filter let none of {count} file(s) through")
+            }
+            RuleReach::Raised if rule_errors_allowed => {
+                format!("it raised on all {count} file(s) it ran on")
+            }
+            RuleReach::Raised | RuleReach::ExtractFailed | RuleReach::Checked => return None,
+        })
+    }
+}
+
+/// The count of one run, a line per loaded rule, in load order.
+#[derive(Debug)]
+pub(crate) struct RuleCoverage<'a> {
+    rules: Vec<Tally<'a>>,
+    /// The files counted, without a leading `./`: one named twice (`a.yaml`,
+    /// `./a.yaml`) is linted twice and is one file. `match.glob` sees the
+    /// path as named, so a rule may get further under one name.
+    files: HashMap<Utf8PathBuf, FileReach>,
+}
+
+impl<'a> RuleCoverage<'a> {
+    /// No file yet, for `rules` with the source of each.
+    pub(crate) fn new(
+        rules: impl Iterator<Item = &'a Rule>,
+        sources: impl IntoIterator<Item = RuleSource>,
+    ) -> Self {
+        let rules = rules
+            .zip(sources)
+            .map(|(rule, source)| Tally {
+                rule,
+                source,
+                files: BTreeMap::new(),
+                unparsed: false,
+            })
+            .collect();
+        Self {
+            rules,
+            files: HashMap::new(),
+        }
+    }
+
+    /// Count `file`, which the rules got as far on as `reach` says: the
+    /// furthest over the names it is recorded under.
+    pub(crate) fn record(&mut self, file: &Utf8Path, reach: FileReach) {
+        let file = file.strip_prefix(".").unwrap_or(file);
+        match self.files.entry(file.to_owned()) {
+            Entry::Vacant(entry) => {
+                for (tally, reach) in self.rules.iter_mut().zip(&reach.0) {
+                    tally.count(*reach);
+                }
+                entry.insert(reach);
+            }
+            Entry::Occupied(mut entry) => {
+                let counted = &mut entry.get_mut().0;
+                for ((tally, counted), reach) in self.rules.iter_mut().zip(counted).zip(reach.0) {
+                    if reach > *counted {
+                        tally.uncount(*counted);
+                        tally.count(reach);
+                        *counted = reach;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Count `file`, which does not parse: `reach` is what format and glob
+    /// say of it.
+    pub(crate) fn record_unparsed(&mut self, file: &Utf8Path, reach: FileReach) {
+        for (tally, reach) in self.rules.iter_mut().zip(&reach.0) {
+            tally.unparsed |= *reach == RuleReach::NoDocument;
+        }
+        self.record(file, reach);
+    }
+
+    /// `[{ "id", "files" }]`: the files each rule checked.
+    pub(crate) fn counts(&self) -> serde_json::Value {
+        self.rules
+            .iter()
+            .map(|tally| serde_json::json!({ "id": tally.rule.id, "files": tally.checked() }))
+            .collect()
+    }
+
+    /// Name the files each rule checked on stderr, a line per rule at info
+    /// level (`-v`).
+    pub(crate) fn log(&self) {
+        for tally in &self.rules {
+            tracing::info!(
+                rule_id = %tally.rule.id,
+                files = tally.checked(),
+                "files checked by rule",
+            );
+        }
+    }
+
+    /// The rules `required` covers that checked no file, but for the ones
+    /// the run already fails on ([`Tally::unused_reason`]). `cwd` is what
+    /// the paths of the rule sources are relative to.
+    pub(crate) fn unused(
+        &self,
+        required: RequireUsed,
+        rule_errors_allowed: bool,
+        cwd: &Utf8Path,
+    ) -> UnusedRules {
+        let rules = self
+            .rules
+            .iter()
+            .filter(|tally| required.covers(&tally.source))
+            .filter_map(|tally| {
+                Some(UnusedRule {
+                    id: tally.rule.id.clone(),
+                    reason: tally.unused_reason(rule_errors_allowed)?,
+                    source: source_path(&tally.source, cwd),
+                })
+            })
+            .collect();
+        UnusedRules(rules)
+    }
+}
+
+/// The rule file or directory `source` names, as the user would from `cwd`.
+/// `None` for an inline or an `@std` rule, which is no file.
+fn source_path(source: &RuleSource, cwd: &Utf8Path) -> Option<Utf8PathBuf> {
+    match source {
+        RuleSource::Local(path) => match path.strip_prefix(cwd) {
+            // `cwd` itself: `--rules .`
+            Ok(here) if here.as_str().is_empty() => Some(Utf8PathBuf::from(".")),
+            Ok(below) => Some(below.to_owned()),
+            Err(_) => Some(path.clone()),
+        },
+        RuleSource::Std(_) | RuleSource::Inline => None,
+    }
+}
+
+/// A rule that had to check a file and checked none.
+#[derive(Debug)]
+struct UnusedRule {
+    id: String,
+    reason: String,
+    source: Option<Utf8PathBuf>,
+}
+
+/// The rules that had to check a file and checked none, in load order.
+#[derive(Debug, Default)]
+pub(crate) struct UnusedRules(Vec<UnusedRule>);
+
+impl UnusedRules {
+    /// Whether every rule that had to checked a file.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The results they are in a structured report, one per rule: on the
+    /// rule source, at its start.
+    pub(crate) fn diagnostics(&self) -> impl Iterator<Item = Diagnostic> + '_ {
+        self.0.iter().map(|unused| Diagnostic {
+            rule_id: RULE_ID.to_owned(),
+            severity: Severity::Error,
+            message: format!("rule '{}' checked no file: {}", unused.id, unused.reason),
+            file: unused.source.clone(),
+            line: 1,
+            col: 1,
+            span: None,
+            references: Vec::new(),
+            fix: None,
+        })
+    }
+
+    /// Name every one on stderr, a line each. At `error` level, so `-q`
+    /// shows them too.
+    pub(crate) fn log(&self) {
+        for unused in &self.0 {
+            tracing::error!(
+                rule_id = %unused.id,
+                source = unused.source.as_ref().map(tracing::field::display),
+                reason = %unused.reason,
+                "rule checked no file",
+            );
+        }
+    }
+
+    /// The run's error; `None` when there is no such rule.
+    pub(crate) fn failure(&self) -> Option<UnusedRuleFail> {
+        let count = self.0.len();
+        (count > 0).then_some(UnusedRuleFail { count })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dq_exec::RuleSet;
+
+    /// One rule, `t.r`, of yaml files `jobs/*.yaml` that have a `kind`.
+    fn rules() -> RuleSet {
+        let yaml = "{id: t.r, description: d, severity: error, \
+                    match: {format: yaml, glob: 'jobs/*.yaml', filter: .kind}, \
+                    check: {jq: empty, message: m}}";
+        RuleSet::from_str(yaml, RuleSource::Local("/w/rules.yml".into())).expect("rule")
+    }
+
+    /// The coverage of `set` after a file per element of `files`, each with
+    /// the reach of the rule on every document.
+    fn covered<'a>(set: &'a RuleSet, files: &[&[RuleReach]]) -> RuleCoverage<'a> {
+        let mut coverage = RuleCoverage::new(set.rules.iter(), [set.source.clone()]);
+        for (index, documents) in files.iter().enumerate() {
+            let mut reach = FileReach::default();
+            for document in *documents {
+                reach.add_document(vec![*document]);
+            }
+            coverage.record(Utf8Path::new(&format!("{index}.yaml")), reach);
+        }
+        coverage
+    }
+
+    /// The message of the one unused rule, or `None`.
+    fn message(coverage: &RuleCoverage<'_>, allowed: bool) -> Option<String> {
+        let unused = coverage.unused(RequireUsed::AllButStd, allowed, Utf8Path::new("/w"));
+        unused.diagnostics().next().map(|found| found.message)
+    }
+
+    #[test]
+    fn a_stream_is_one_file_checked_when_one_document_is() {
+        use RuleReach::{Checked, FilteredOut, Raised};
+        let set = rules();
+        let coverage = covered(
+            &set,
+            &[
+                &[Checked, FilteredOut, Checked],
+                &[Raised, Checked],
+                &[FilteredOut],
+            ],
+        );
+        assert_eq!(
+            coverage.counts(),
+            serde_json::json!([{ "id": "t.r", "files": 2 }])
+        );
+        assert_eq!(message(&coverage, false), None);
+    }
+
+    #[test]
+    fn a_file_named_twice_is_counted_once_where_the_rule_got_furthest() {
+        use RuleReach::{Checked, GlobMissed};
+        let set = rules();
+        for reached in [[Checked, GlobMissed], [GlobMissed, Checked]] {
+            let mut coverage = covered(&set, &[]);
+            for (name, reach) in ["jobs/./0.yaml", "./jobs/0.yaml"].into_iter().zip(reached) {
+                let reach = FileReach::before_documents(vec![reach]);
+                coverage.record(Utf8Path::new(name), reach);
+            }
+            assert_eq!(coverage.counts()[0]["files"], 1);
+            assert_eq!(coverage.rules[0].files, BTreeMap::from([(Checked, 1)]));
+        }
+    }
+
+    #[test]
+    fn the_message_names_the_gate_that_closed_last() {
+        use RuleReach::{FilteredOut, GlobMissed, NoDocument, OtherFormat, Raised};
+        let set = rules();
+        let cases: [(&[&[RuleReach]], &str); 5] = [
+            (
+                &[&[OtherFormat], &[OtherFormat]],
+                "none of the 2 file(s) is of its format (yaml)",
+            ),
+            (
+                &[&[GlobMissed], &[OtherFormat]],
+                "match.glob 'jobs/*.yaml' matched none of the 1 file(s) of its format",
+            ),
+            (
+                &[&[NoDocument]],
+                "the 1 file(s) of its format and glob hold no document to check",
+            ),
+            (
+                &[&[FilteredOut], &[GlobMissed], &[FilteredOut]],
+                "match.filter let none of 2 file(s) through",
+            ),
+            (
+                &[&[Raised], &[FilteredOut]],
+                "it raised on all 1 file(s) it ran on",
+            ),
+        ];
+        for (files, reason) in cases {
+            assert_eq!(
+                message(&covered(&set, files), true),
+                Some(format!("rule 't.r' checked no file: {reason}"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_the_run_already_fails_on_is_not_unused_as_well() {
+        let set = rules();
+        assert_eq!(
+            message(&covered(&set, &[&[RuleReach::Raised]]), false),
+            None
+        );
+        let extract = covered(&set, &[&[RuleReach::ExtractFailed]]);
+        assert_eq!(message(&extract, true), None);
+
+        // A file that does not parse, which the rule may be about.
+        let mut coverage = covered(&set, &[&[RuleReach::GlobMissed]]);
+        let missed = FileReach::before_documents(vec![RuleReach::GlobMissed]);
+        coverage.record_unparsed(Utf8Path::new("other.yaml"), missed);
+        assert!(message(&coverage, false).is_some());
+        let matched = FileReach::before_documents(vec![RuleReach::NoDocument]);
+        coverage.record_unparsed(Utf8Path::new("jobs/a.yaml"), matched);
+        assert_eq!(message(&coverage, false), None);
+    }
+
+    #[test]
+    fn only_check_requires_a_std_rule() {
+        let (std, local) = (RuleSource::Std("k8s"), RuleSource::Inline);
+        let covers = |required: RequireUsed| (required.covers(&std), required.covers(&local));
+        assert_eq!(covers(RequireUsed::Nothing), (false, false));
+        assert_eq!(covers(RequireUsed::AllButStd), (false, true));
+        assert_eq!(covers(RequireUsed::All), (true, true));
+    }
+
+    #[test]
+    fn a_lint_run_without_a_rule_to_require_is_refused() {
+        let std = RuleSource::Std("k8s");
+        let refused = |required: RequireUsed, sources: &[RuleSource]| {
+            required.ensure_covers_any(sources).is_err()
+        };
+        assert!(refused(RequireUsed::AllButStd, &[]));
+        assert!(refused(RequireUsed::AllButStd, std::slice::from_ref(&std)));
+        let both = [std.clone(), RuleSource::Inline];
+        assert!(!refused(RequireUsed::AllButStd, &both));
+        assert!(!refused(RequireUsed::All, std::slice::from_ref(&std)));
+        assert!(!refused(RequireUsed::Nothing, &[std]));
+    }
+
+    #[test]
+    fn the_result_is_on_the_rule_source_and_an_inline_rule_has_none() {
+        let mut set = rules();
+        let found = |set: &RuleSet| {
+            covered(set, &[&[RuleReach::FilteredOut]])
+                .unused(RequireUsed::All, false, Utf8Path::new("/w"))
+                .diagnostics()
+                .next()
+                .expect("a result")
+        };
+        let result = found(&set);
+        assert_eq!(result.rule_id, "lint.unused_rule");
+        assert_eq!(result.severity, Severity::Error);
+        assert_eq!(result.file.as_deref(), Some(Utf8Path::new("rules.yml")));
+        set.source = RuleSource::Local("/w/.".into());
+        assert_eq!(found(&set).file.as_deref(), Some(Utf8Path::new(".")));
+        set.source = RuleSource::Inline;
+        assert_eq!(found(&set).file, None);
+    }
+
+    #[test]
+    fn the_failure_counts_the_rules() {
+        assert!(UnusedRules::default().failure().is_none());
+        let set = rules();
+        let unused = covered(&set, &[&[RuleReach::GlobMissed]]).unused(
+            RequireUsed::All,
+            false,
+            Utf8Path::new("/w"),
+        );
+        assert_eq!(
+            unused.failure().map(|fail| fail.to_string()).as_deref(),
+            Some("1 rule(s) checked no file (--require-used)")
+        );
+    }
+}

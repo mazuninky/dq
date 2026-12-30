@@ -162,6 +162,11 @@ fn read_commands_print_json_with_one_final_line_break() {
     let files = [
         ("f.json", "{\"a\": 1, \"n\": {\"x\": [1, 2]}}\n"),
         ("g.json", "{\"a\": 2}\n"),
+        (
+            "rule.yml",
+            "{id: t.r, description: d, severity: error, match: {format: json}, \
+             check: {jq: empty, message: m}}\n",
+        ),
     ];
     assert_eq!(
         stdout_of(&files, &["get", "f.json", "/n", "-F", "json"]),
@@ -176,8 +181,12 @@ fn read_commands_print_json_with_one_final_line_break() {
         "[\n  {\n    \"op\": \"remove\",\n    \"path\": \"/n\"\n  },\n  {\n    \"op\": \"replace\",\n    \"path\": \"/a\",\n    \"value\": 2\n  }\n]\n"
     );
     assert_eq!(
-        stdout_of(&files, &["lint", "f.json", "-F", "json"]),
-        "{\n  \"diagnostics\": []\n}\n"
+        stdout_of(
+            &files,
+            &["lint", "--rules", "rule.yml", "f.json", "-F", "json"]
+        ),
+        "{\n  \"diagnostics\": [],\n  \"rules\": [\n    {\n      \"id\": \"t.r\",\n      \
+         \"files\": 1\n    }\n  ]\n}\n"
     );
 }
 

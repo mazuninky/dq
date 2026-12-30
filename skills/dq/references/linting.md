@@ -122,6 +122,8 @@ dq fix -i --rules @std/k8s deploy.yaml   # restrict to one ruleset
 
 `--strict` promotes `warn`-severity violations to exit 1 (an `error` finding is exit 4 either way; `info` stays exit 0). A file that does not parse is a `lint.parse` result and the run exits 3; the other files are still linted and reported. A rule whose `match.filter` or `check.jq` raises is a `lint.rule_error` result and exit 3 too, because its findings may be missing: guard the expression (`type == "object" and .kind == "Pod"`), or pass `--allow-rule-errors` to accept it as a warning.
 
+**"No findings" may mean "nothing checked".** A typo in `match.glob` or `match.filter` keeps a rule off every file. A data report (`-F json` and the like) lists the files each rule checked, `"rules": [{"id": "org.no-debug", "files": 112}]`, and `-v` prints them on stderr. `--require-used` (`lint`, `check`) makes a rule that checked no file a `lint.unused_rule` result and exit 3; `lint` does not ask it of `@std` rules, and refuses the flag (exit 6) when it loaded no others, as in a directory without `.dq/rules`. Use it where the run covers all the files, as in CI, not in a pre-commit hook that passes the changed ones. A typo inside `check.jq` is not seen this way: write a fixture.
+
 `dq validate -F sarif FILE` is the parse-only check of one file: it writes its report to **stderr**, and only when the file fails to parse (exit 4).
 
 ## User rules

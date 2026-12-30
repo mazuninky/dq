@@ -27,4 +27,10 @@ pub struct LintArgs {
     /// and so did not run: warn instead of failing the run (exit 3).
     #[arg(long)]
     pub allow_rule_errors: bool,
+
+    /// Fail the run (exit 3) when a rule not from `@std` checked no file, so
+    /// give it all the files the rules are for; refused (exit 6) when no rule
+    /// outside `@std` was loaded.
+    #[arg(long)]
+    pub require_used: bool,
 }

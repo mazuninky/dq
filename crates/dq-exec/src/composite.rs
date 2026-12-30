@@ -57,7 +57,9 @@ use dq_transform::JqEngine;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::error::{ExecError, Result};
-use crate::evaluator::{CompiledRule, Evaluation, JqCache, compile_rule_to_depth, run_on_document};
+use crate::evaluator::{
+    CompiledRule, Evaluation, JqCache, RuleReach, compile_rule_to_depth, run_on_document,
+};
 use crate::rule::Rule;
 use crate::ruleset::RuleSource;
 
@@ -181,6 +183,10 @@ pub(crate) fn compile_composite(
 /// Depth-exceeded errors at runtime emit a `composite-depth-exceeded`
 /// diagnostic and return immediately — this branch should only fire when
 /// the test override drops `max_depth` below the compile-time bound.
+///
+/// Returns how far the outer rule got: [`RuleReach::Checked`] when every item
+/// was gone through, [`RuleReach::Raised`] when the nested rule raised on
+/// one, [`RuleReach::ExtractFailed`] when there was no array of items.
 // Crate-internal entry point with the same plural-context surface as
 // the existing `evaluate_one_rule_at_depth` (rule, path, ir, depth
 // budget, output buffer). Bundling the arguments into a struct
@@ -195,7 +201,7 @@ pub(crate) fn run_composite(
     current_depth: usize,
     max_depth: usize,
     out: &mut Evaluation,
-) {
+) -> RuleReach {
     let outer_id = outer_rule.rule.id.as_str();
     if current_depth >= max_depth {
         out.diagnostics.push(error_diagnostic(
@@ -207,7 +213,7 @@ pub(crate) fn run_composite(
             ),
             "composite-depth-exceeded",
         ));
-        return;
+        return RuleReach::ExtractFailed;
     }
 
     let extract_outputs = match run_on_document(&composite.extract, ir.value()) {
@@ -225,7 +231,7 @@ pub(crate) fn run_composite(
                 format!("composite extract jq runtime error: {err}"),
                 "composite-error",
             ));
-            return;
+            return RuleReach::ExtractFailed;
         }
     };
     let array = match extract_outputs.as_slice() {
@@ -243,7 +249,7 @@ pub(crate) fn run_composite(
                 "composite extract did not return an array".to_owned(),
                 "composite-extract-not-array",
             ));
-            return;
+            return RuleReach::ExtractFailed;
         }
         [] => {
             tracing::warn!(
@@ -257,7 +263,7 @@ pub(crate) fn run_composite(
                 "composite extract produced no outputs (expected exactly one array)".to_owned(),
                 "composite-extract-not-array",
             ));
-            return;
+            return RuleReach::ExtractFailed;
         }
         [_, _, ..] => {
             let count = extract_outputs.len();
@@ -273,15 +279,16 @@ pub(crate) fn run_composite(
                 format!("composite extract produced {count} outputs (expected exactly one array)"),
                 "composite-extract-not-array",
             ));
-            return;
+            return RuleReach::ExtractFailed;
         }
     };
 
     // Items of one anchor share its position: finding it reads every line
     // of the content there.
     let mut anchors = HashMap::new();
+    let mut reach = RuleReach::Checked;
     for item in array {
-        process_extract_item(
+        let raised = process_extract_item(
             outer_rule,
             composite,
             path,
@@ -292,12 +299,17 @@ pub(crate) fn run_composite(
             max_depth,
             out,
         );
+        if raised {
+            reach = RuleReach::Raised;
+        }
     }
+    reach
 }
 
 /// Process one item from the extract result array — validate its shape,
 /// look up the format, parse `value`, and either emit a parse-failed
-/// diagnostic or recurse into the nested rule.
+/// diagnostic or recurse into the nested rule. Returns whether the nested
+/// rule raised, so that the item was not checked.
 #[allow(clippy::too_many_arguments)]
 fn process_extract_item<'i>(
     outer_rule: &CompiledRule,
@@ -309,7 +321,7 @@ fn process_extract_item<'i>(
     current_depth: usize,
     max_depth: usize,
     out: &mut Evaluation,
-) {
+) -> bool {
     let outer_id = outer_rule.rule.id.as_str();
     let map = match item {
         dq_core::Value::Map(m) => m,
@@ -326,7 +338,7 @@ fn process_extract_item<'i>(
                 "composite extract item is not an object".to_owned(),
                 "composite-extract-malformed",
             ));
-            return;
+            return false;
         }
     };
     let fields = ["value", "format", "anchor"].map(|field| string_field(map, field));
@@ -344,7 +356,7 @@ fn process_extract_item<'i>(
                 message,
                 "composite-extract-malformed",
             ));
-            return;
+            return false;
         }
     };
 
@@ -356,7 +368,7 @@ fn process_extract_item<'i>(
             format!("composite extract item names unknown format `{format_str}`"),
             "composite-extract-unknown-format",
         ));
-        return;
+        return false;
     }
     let parser = match dq_core::by_name(format_str) {
         Some(p) => p,
@@ -374,7 +386,7 @@ fn process_extract_item<'i>(
                 ),
                 "composite-extract-unknown-format",
             ));
-            return;
+            return false;
         }
     };
 
@@ -420,7 +432,7 @@ fn process_extract_item<'i>(
                 references: outer_rule.rule.references.clone(),
                 fix: None,
             });
-            return;
+            return false;
         }
     };
 
@@ -430,7 +442,7 @@ fn process_extract_item<'i>(
     let inner_format = parser.name();
 
     let mut inner_evaluation = out.empty_like();
-    crate::evaluator::evaluate_one_rule_at_depth(
+    let nested_reach = crate::evaluator::evaluate_one_rule_at_depth(
         &composite.nested,
         path,
         &inner_ir,
@@ -461,6 +473,7 @@ fn process_extract_item<'i>(
             fix: None,
         });
     }
+    nested_reach == RuleReach::Raised
 }
 
 /// Outer anchor position resolved from an `anchor` pointer string.

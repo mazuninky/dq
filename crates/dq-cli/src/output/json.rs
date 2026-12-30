@@ -32,6 +32,10 @@ impl Reporter for JsonReporter {
         dq_core::parsers::Json.write(&dq_core::Document::single(value.clone()), w)?;
         Ok(())
     }
+
+    fn wants_rule_counts(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

@@ -457,3 +457,18 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **Every read records them, not only `lint`.** It costs about 60 ms per MB, and configuration files are kilobytes. A second reader, as YAML and JSON have, would have to be kept in step, and fixtures could not check a line.
 
 **Deferred or left out.** Positions of comments; a node under an empty key, which no dq pointer can name.
+
+## 2026-12-30 — How many files a rule checked (`--require-used`)
+
+**What it did.** A lint run counts the files each rule checked, puts the counts into the data formats, and fails under `--require-used` when a rule checked none. Behaviour: [reference/lint-engine.md](reference/lint-engine.md#a-rule-that-checks-nothing).
+
+**Decisions and reasons**
+
+- **A flag, not the default** (owner). A shared rule set, and any run over a part of the files, normally has rules that match nothing. Only the caller knows that the run covers everything.
+- **`@std` rules are counted, not required, in `lint`.** A namespace holds rules for resources a repository may not have. `check` names one rule, so there it is required wherever it comes from.
+- **The flag with nothing to ask it of is an error** (exit 6, as a directory without rules). A guard started in the wrong directory finds no `.dq/rules`, and would pass.
+- **Exit 3, like a rule that raised.** Both mean "not checked", which is neither a finding (4) nor success.
+- **One reason, one result.** A rule that raised, or whose file does not parse, already fails the run; a second result would send the reader after a typo that is not there.
+- **The message names the gate that closed last**, with a number: "the glob matched none of the 112 files" and "no file of its format" call for different fixes.
+
+**Deferred or left out.** A typo inside `check.jq` cannot be told from a clean file by counting; fixtures are for that. `dq fix` has no such flag.

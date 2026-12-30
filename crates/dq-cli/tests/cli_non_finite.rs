@@ -358,13 +358,22 @@ check:
         ("s.yaml", "x: '.nan'\n"),
         ("f.yaml", "x: 1.5\n"),
     ]);
+    // The `@std` rules are loaded too: `rules` lists them all, the user rule
+    // last, with 1 for a file its filter let through.
+    let report = |diagnostics: &str, files: usize| {
+        predicate::str::starts_with(format!(
+            "{{\n  \"diagnostics\": {diagnostics},\n  \"rules\": [\n"
+        ))
+        .and(predicate::str::ends_with(format!(
+            "    {{\n      \"id\": \"x-is-nan\",\n      \"files\": {files}\n    }}\n  ]\n}}\n"
+        )))
+    };
     dq().current_dir(dir.path())
         .args(["--no-color", "-F", "json", "lint", "x.yaml"])
         .assert()
         .code(4)
-        .stdout(
-            r#"{
-  "diagnostics": [
+        .stdout(report(
+            r#"[
     {
       "path": "x.yaml",
       "line": 1,
@@ -374,16 +383,15 @@ check:
       "rule_id": "x-is-nan",
       "references": []
     }
-  ]
-}
-"#,
-        );
-    for clean in ["s.yaml", "f.yaml"] {
+  ]"#,
+            1,
+        ));
+    for (clean, files) in [("s.yaml", 0), ("f.yaml", 1)] {
         dq().current_dir(dir.path())
             .args(["--no-color", "-F", "json", "lint", clean])
             .assert()
             .success()
-            .stdout("{\n  \"diagnostics\": []\n}\n");
+            .stdout(report("[]", files));
     }
 }
 

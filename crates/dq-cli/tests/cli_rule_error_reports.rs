@@ -276,9 +276,66 @@ fn junit(cases: &[&str]) -> String {
     )
 }
 
-/// A JSON report that lists `items`.
-fn json(items: &[&str]) -> String {
-    format!("{{\n  \"diagnostics\": [\n{}\n  ]\n}}\n", items.join(",\n"))
+/// How many files each rule of the run checked, as `(id, files)`: what
+/// `rules` holds after the diagnostics in a data format.
+type Counts<'a> = &'a [(&'a str, usize)];
+
+/// [`RAISES`] raised, so it checked no file; [`FIRES`] checked `pod.yaml`.
+const BOTH_COUNTED: Counts = &[("t.raises", 0), ("t.fires", 1)];
+const RAISES_COUNTED: Counts = &[("t.raises", 0)];
+
+/// One text per rule, each made by `entry`.
+fn counted(counts: Counts, entry: impl Fn(&str, usize) -> String) -> Vec<String> {
+    counts.iter().map(|(id, files)| entry(id, *files)).collect()
+}
+
+/// A JSON report that lists `items`, and `counts`.
+fn json(items: &[&str], counts: Counts) -> String {
+    let items = match items {
+        [] => "[]".to_owned(),
+        items => format!("[\n{}\n  ]", items.join(",\n")),
+    };
+    let rules = counted(counts, |id, files| {
+        format!("    {{\n      \"id\": \"{id}\",\n      \"files\": {files}\n    }}")
+    });
+    format!(
+        "{{\n  \"diagnostics\": {items},\n  \"rules\": [\n{}\n  ]\n}}\n",
+        rules.join(",\n")
+    )
+}
+
+/// A JSONL report that lists `items`, and `counts`.
+fn jsonl(items: &[&str], counts: Counts) -> String {
+    let rules = counted(counts, |id, files| {
+        format!("{{\"id\":\"{id}\",\"files\":{files}}}")
+    });
+    format!(
+        "{{\"diagnostics\":[{}],\"rules\":[{}]}}\n",
+        items.join(","),
+        rules.join(",")
+    )
+}
+
+/// The `rules` of a YAML report.
+fn rules_yaml(counts: Counts) -> String {
+    let rules = counted(counts, |id, files| {
+        format!("- id: {id}\n  files: {files}\n")
+    });
+    format!("rules:\n{}", rules.concat())
+}
+
+/// The `rules` of a TOML report.
+fn rules_toml(counts: Counts) -> String {
+    let rules = counted(counts, |id, files| {
+        format!("\n[[rules]]\nid = \"{id}\"\nfiles = {files}\n")
+    });
+    rules.concat()
+}
+
+/// The `rules` of a TOON report.
+fn rules_toon(counts: Counts) -> String {
+    let rules = counted(counts, |id, files| format!("  {id},{files}\n"));
+    format!("rules[{}]{{id,files}}:\n{}", counts.len(), rules.concat())
 }
 
 fn printed() -> Vec<Printed> {
@@ -294,38 +351,39 @@ fn printed() -> Vec<Printed> {
         },
         Printed {
             format: "json",
-            both: json(&[FINDING_JSON, ERROR_JSON]),
-            error_only: json(&[ERROR_JSON]),
-            finding_only: json(&[FINDING_JSON]),
-            nothing: "{\n  \"diagnostics\": []\n}\n".to_owned(),
+            both: json(&[FINDING_JSON, ERROR_JSON], BOTH_COUNTED),
+            error_only: json(&[ERROR_JSON], RAISES_COUNTED),
+            finding_only: json(&[FINDING_JSON], BOTH_COUNTED),
+            nothing: json(&[], RAISES_COUNTED),
         },
         Printed {
             format: "jsonl",
-            both: format!("{{\"diagnostics\":[{FINDING_JSONL},{ERROR_JSONL}]}}\n"),
-            error_only: format!("{{\"diagnostics\":[{ERROR_JSONL}]}}\n"),
-            finding_only: format!("{{\"diagnostics\":[{FINDING_JSONL}]}}\n"),
-            nothing: "{\"diagnostics\":[]}\n".to_owned(),
+            both: jsonl(&[FINDING_JSONL, ERROR_JSONL], BOTH_COUNTED),
+            error_only: jsonl(&[ERROR_JSONL], RAISES_COUNTED),
+            finding_only: jsonl(&[FINDING_JSONL], BOTH_COUNTED),
+            nothing: jsonl(&[], RAISES_COUNTED),
         },
         Printed {
             format: "yaml",
-            both: format!("diagnostics:\n{FINDING_YAML}{ERROR_YAML}"),
-            error_only: format!("diagnostics:\n{ERROR_YAML}"),
-            finding_only: format!("diagnostics:\n{FINDING_YAML}"),
-            nothing: "diagnostics: []\n".to_owned(),
+            both: format!("diagnostics:\n{FINDING_YAML}{ERROR_YAML}") + &rules_yaml(BOTH_COUNTED),
+            error_only: format!("diagnostics:\n{ERROR_YAML}") + &rules_yaml(RAISES_COUNTED),
+            finding_only: format!("diagnostics:\n{FINDING_YAML}") + &rules_yaml(BOTH_COUNTED),
+            nothing: "diagnostics: []\n".to_owned() + &rules_yaml(RAISES_COUNTED),
         },
         Printed {
             format: "toml",
-            both: format!("{FINDING_TOML}\n{ERROR_TOML}"),
-            error_only: ERROR_TOML.to_owned(),
-            finding_only: FINDING_TOML.to_owned(),
-            nothing: "diagnostics = []\n".to_owned(),
+            both: format!("{FINDING_TOML}\n{ERROR_TOML}") + &rules_toml(BOTH_COUNTED),
+            error_only: ERROR_TOML.to_owned() + &rules_toml(RAISES_COUNTED),
+            finding_only: FINDING_TOML.to_owned() + &rules_toml(BOTH_COUNTED),
+            nothing: "diagnostics = []\n".to_owned() + &rules_toml(RAISES_COUNTED),
         },
         Printed {
             format: "toon",
-            both: format!("diagnostics[2]:\n{FINDING_TOON}{ERROR_TOON}"),
-            error_only: format!("diagnostics[1]:\n{ERROR_TOON}"),
-            finding_only: format!("diagnostics[1]:\n{FINDING_TOON}"),
-            nothing: "diagnostics: []\n".to_owned(),
+            both: format!("diagnostics[2]:\n{FINDING_TOON}{ERROR_TOON}")
+                + &rules_toon(BOTH_COUNTED),
+            error_only: format!("diagnostics[1]:\n{ERROR_TOON}") + &rules_toon(RAISES_COUNTED),
+            finding_only: format!("diagnostics[1]:\n{FINDING_TOON}") + &rules_toon(BOTH_COUNTED),
+            nothing: "diagnostics: []\n".to_owned() + &rules_toon(RAISES_COUNTED),
         },
         Printed {
             format: "sarif",

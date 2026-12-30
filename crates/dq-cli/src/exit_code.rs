@@ -18,7 +18,9 @@
 //! - 3 — `PARSE_ERROR` — source could not be parsed (includes Go-template
 //!   guard rejections from [`dq_core::Error::TemplatedFile`]). Rules share
 //!   the code: one that is invalid or does not compile, and one that raised
-//!   in `match.filter` or `check.jq` ([`crate::error::RuleErrorFail`]).
+//!   in `match.filter` or `check.jq` ([`crate::error::RuleErrorFail`]) or,
+//!   under `--require-used`, checked no file
+//!   ([`crate::error::UnusedRuleFail`]).
 //! - 4 — `VALIDATE_FAIL` — `validate` reports the document is invalid;
 //!   also `self update` refusing a downloaded archive at its checksum gate.
 //! - 5 — `IO_ERROR` — read-side IO failure (couldn't read source file).
@@ -60,7 +62,7 @@ use dq_plugin::PluginError;
 
 use crate::error::{
     BulkPartialFailure, CheckPending, DocOutOfRange, DocOutOfRangeEverywhere, InvalidInput,
-    LintFail, LintWarnStrict, RuleErrorFail, ValidateFail, WrongType,
+    LintFail, LintWarnStrict, RuleErrorFail, UnusedRuleFail, ValidateFail, WrongType,
 };
 use crate::skill::SkillError;
 
@@ -109,9 +111,11 @@ pub fn exit_code_for_error(err: &anyhow::Error) -> i32 {
     if err.downcast_ref::<LintWarnStrict>().is_some() {
         return GENERIC;
     }
-    // A rule raised and did not run: the family of a rule that does not
-    // compile.
-    if err.downcast_ref::<RuleErrorFail>().is_some() {
+    // A rule raised and did not run, or ran on no file: the family of a rule
+    // that does not compile.
+    if err.downcast_ref::<RuleErrorFail>().is_some()
+        || err.downcast_ref::<UnusedRuleFail>().is_some()
+    {
         return PARSE_ERROR;
     }
     // `dq self update` refused the downloaded archive at its checksum gate:
@@ -420,6 +424,7 @@ mod tests {
     fn maps_rule_errors_and_rules_that_never_apply() {
         let code = |err: anyhow::Error| exit_code_for_error(&err);
         assert_eq!(code(RuleErrorFail { count: 1 }.into()), PARSE_ERROR);
+        assert_eq!(code(UnusedRuleFail { count: 1 }.into()), PARSE_ERROR);
         let unknown_format = ExecError::UnknownFormat {
             rule_id: "t.r".to_owned(),
             format: "jsn".to_owned(),
