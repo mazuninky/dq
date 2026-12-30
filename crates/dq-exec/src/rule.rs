@@ -56,6 +56,82 @@ pub struct Rule {
     /// Optional override for the per-violation diagnostic location.
     #[serde(default)]
     pub loc: Option<RuleLoc>,
+    /// The findings of this rule that are accepted. `Some` of an empty list is
+    /// a rule that has the key and accepts nothing. [`crate::RuleSet`]'s
+    /// loaders refuse it in the `nested:` rule of a composite.
+    #[serde(default)]
+    pub except: Option<Vec<RuleException>>,
+}
+
+/// One entry of `except`: accepted findings, and why they are.
+///
+/// An entry covers a finding when its `path` matches the file and its `where`
+/// holds, each if given. [`crate::RuleSet`]'s loaders refuse an entry with
+/// neither, a blank one of them, and one without a `reason`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleException {
+    /// Shell-glob pattern matched against the file under check as
+    /// [`RuleMatch::glob`] is.
+    #[serde(default, deserialize_with = "text_if_present")]
+    pub path: Option<String>,
+    /// jq predicate over the violation value, as the `loc.*` expressions see
+    /// it; holds when its first output is neither `false` nor `null`. Renamed
+    /// from `where` because `where` is a Rust keyword.
+    #[serde(default, rename = "where", deserialize_with = "text_if_present")]
+    pub where_: Option<String>,
+    /// Why the finding is accepted.
+    #[serde(default, deserialize_with = "text_or_blank")]
+    pub reason: String,
+}
+
+impl RuleException {
+    /// Whether `path` names one file: it is set and has no glob
+    /// metacharacter. What `\` is depends on the platform, as in `globset`: a
+    /// separator on Windows, an escape elsewhere.
+    #[must_use]
+    pub fn names_one_file(&self) -> bool {
+        self.path.as_deref().is_some_and(|path| {
+            !path.contains(|c| {
+                matches!(c, '*' | '?' | '[' | '{') || (c == '\\' && !std::path::is_separator(c))
+            })
+        })
+    }
+
+    /// What is wrong with the entry, or `None`.
+    fn problem(&self) -> Option<&'static str> {
+        let blank = |text: &Option<String>| text.as_deref().is_some_and(|t| t.trim().is_empty());
+        if self.path.is_none() && self.where_.is_none() {
+            Some("needs a `path` or a `where`")
+        } else if blank(&self.path) {
+            Some("has a blank `path`")
+        } else if blank(&self.where_) {
+            Some("has a blank `where`")
+        } else if self.reason.trim().is_empty() {
+            Some("needs a `reason`")
+        } else {
+            None
+        }
+    }
+}
+
+/// Read a key that is there: one without a value is a blank text, which the
+/// entry is refused for. Taken for a missing key, it would leave an entry that
+/// covers more than its author meant.
+fn text_if_present<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    text_or_blank(deserializer).map(Some)
+}
+
+/// Read a text, and a null as a blank one: a plain `String` would take the
+/// spelling of the null (`~`) for the text.
+fn text_or_blank<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Autofix payload — either a whole-document jq transform (`jq`,
@@ -141,6 +217,35 @@ impl Rule {
             Check::Composite { nested, .. } => nested.check_formats(),
             _ => Ok(()),
         }
+    }
+
+    /// Check every entry of `except`, and that no `nested:` rule of a
+    /// composite has the key.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecError::InvalidExcept`] for the first problem.
+    pub(crate) fn check_except(&self) -> crate::error::Result<()> {
+        for (index, entry) in self.except.iter().flatten().enumerate() {
+            if let Some(problem) = entry.problem() {
+                return Err(ExecError::InvalidExcept {
+                    rule_id: self.id.clone(),
+                    message: format!("except #{} {problem}", index + 1),
+                });
+            }
+        }
+        let mut rule = self;
+        while let Check::Composite { nested, .. } = &rule.check {
+            if nested.except.is_some() {
+                return Err(ExecError::InvalidExcept {
+                    rule_id: nested.id.clone(),
+                    message: "a nested rule takes no `except`: write it in the outer rule"
+                        .to_owned(),
+                });
+            }
+            rule = nested;
+        }
+        Ok(())
     }
 }
 

@@ -8,13 +8,16 @@
 //! 2. matches the file's format / glob / `match.filter`,
 //! 3. has at least one violation reported by `check.jq` against the
 //!    current document value,
+//! 4. has none of these violations covered by an `except` entry, and no entry
+//!    whose `where` raised on one: a fix is written for the whole document, so
+//!    it would change what the entry accepts,
 //!
 //! …runs the appropriate fix path. **Precedence**: when both `fix.jq`
 //! and `fix.ops` are set on a rule, the OPS branch takes the call and a
 //! `tracing::warn!` line records the shadowing.
 //!
-//! A rule whose `match.filter` or `check.jq` raises is skipped for the
-//! document: [`Fixer::apply`] and [`Fixer::apply_to`] log a
+//! A rule whose `match.filter`, `check.jq` or `except` `where` raises is
+//! skipped for the document: [`Fixer::apply`] and [`Fixer::apply_to`] log a
 //! `tracing::warn!`, [`Fixer::apply_reporting`] hands the
 //! [`RuleError`] to the caller. A fix expression that raises is an error.
 //!
@@ -102,6 +105,7 @@ use dq_core::{Document, EditScript, Pointer, Segment};
 
 use crate::error::{ExecError, Result};
 use crate::evaluator::{CompiledRule, Evaluator, RuleError, RuleErrorStage, run_on_document};
+use crate::exceptions::ExceptionRun;
 
 /// Result of applying every rule's fix to one document.
 ///
@@ -210,11 +214,11 @@ impl Fixer {
         Ok(audit.into_outcome())
     }
 
-    /// [`Fixer::apply_to`], with every rule that raised in `match.filter`
-    /// or `check.jq`, and so was skipped for a document, pushed to
-    /// `rule_errors` instead of logged — also when the call fails on a
-    /// later rule. One entry per rule and document, in the order they
-    /// raised.
+    /// [`Fixer::apply_to`], with every rule that raised in `match.filter`,
+    /// `check.jq` or the `where` of an `except` entry, and so was skipped for
+    /// a document, pushed to `rule_errors` instead of logged — also when the
+    /// call fails on a later rule. One entry per rule (or `except` entry) and
+    /// document, in the order they raised.
     ///
     /// # Errors
     ///
@@ -341,13 +345,16 @@ impl Fixer {
                 return Ok(());
             }
         };
-        match run_on_document(check_engine, value) {
+        let violations = match run_on_document(check_engine, value) {
             Ok(violations) if violations.is_empty() => return Ok(()),
-            Ok(_) => {}
+            Ok(violations) => violations,
             Err(err) => {
                 audit.record_rule_error(RuleError::new(rule, RuleErrorStage::CheckJq, &err));
                 return Ok(());
             }
+        };
+        if exceptions_hold_fix(rule, path, &violations, slot, audit) {
+            return Ok(());
         }
 
         // 4. Precedence: ops wins over jq.
@@ -368,6 +375,37 @@ impl Fixer {
             Ok(())
         }
     }
+}
+
+/// Whether the `except` entries of `rule` keep its fix off the document with
+/// `violations`: one of them is covered, which is logged, or a `where` raised,
+/// which is recorded on `audit`.
+fn exceptions_hold_fix(
+    rule: &CompiledRule,
+    path: &Utf8Path,
+    violations: &[dq_core::Value],
+    slot: Slot,
+    audit: &mut Audit,
+) -> bool {
+    if rule.exceptions.is_empty() {
+        return false;
+    }
+    let mut exceptions = ExceptionRun::new(rule, Some(path));
+    let mut covered = 0_usize;
+    for violation in violations {
+        let reason = exceptions.reason_for(Some(violation), |err| audit.record_rule_error(err));
+        covered += usize::from(reason.is_some());
+    }
+    if covered > 0 {
+        tracing::warn!(
+            rule_id = %rule.rule.id,
+            path = %path,
+            covered,
+            "the rule's except covers a finding in {}; its fix is not applied there",
+            document_name(slot),
+        );
+    }
+    covered > 0 || exceptions.raised()
 }
 
 /// Which document of `doc` a fix works on: `None` for a document that is
@@ -396,13 +434,16 @@ impl Audit {
     /// this run logs.
     fn record_rule_error(&mut self, error: RuleError) {
         if self.log_rule_errors {
-            let message = match error.stage {
-                RuleErrorStage::CheckJq => {
-                    "check.jq raised a runtime error before fix; skipping rule"
-                }
-                _ => "match.filter raised a runtime error; skipping rule for fix",
+            let when = match error.stage {
+                RuleErrorStage::CheckJq => " before fix; skipping rule",
+                _ => "; skipping rule for fix",
             };
-            tracing::warn!(rule_id = %error.rule_id, error = %error.error, "{message}");
+            tracing::warn!(
+                rule_id = %error.rule_id,
+                error = %error.error,
+                "{} raised a runtime error{when}",
+                error.stage,
+            );
         }
         self.rule_errors.push(error);
     }
@@ -878,6 +919,33 @@ fix:
         assert_eq!(out.applied_rules, vec!["test.set-fixed".to_owned()]);
         assert_eq!(doc.value().to_serde_json()["fixed"], true);
         assert!(out.skipped_non_idempotent.is_empty());
+    }
+
+    #[test]
+    fn an_exception_holds_the_fix_back_when_it_covers_or_raises() {
+        for (entry, fixed, errors) in [
+            ("{path: a.yaml, reason: r}", false, 0),
+            ("{path: b.yaml, reason: r}", true, 0),
+            ("{where: '.name.x', reason: r}", false, 1),
+        ] {
+            let rule = format!(
+                "{{id: t.r, description: d, severity: warn, match: {{format: yaml}}, \
+                 check: {{jq: 'select(.fixed != true)', message: m}}, \
+                 fix: {{jq: '.fixed = true'}}, except: [{entry}]}}"
+            );
+            let fixer = Fixer::new(&evaluator_from_yaml(&rule));
+            let path = Utf8Path::new("a.yaml");
+            let mut raised = Vec::new();
+            let mut doc = parse_yaml(b"name: a\n");
+            let out = fixer
+                .apply_reporting(path, &mut doc, "yaml", None, &mut raised)
+                .expect("fix");
+            assert_eq!((out.fixed, raised.len()), (fixed, errors), "{entry}");
+            // Logging the error instead does not let the fix through.
+            let mut doc = parse_yaml(b"name: a\n");
+            let out = fixer.apply(path, &mut doc, "yaml").expect("fix");
+            assert_eq!(out.fixed, fixed, "{entry}");
+        }
     }
 
     #[test]

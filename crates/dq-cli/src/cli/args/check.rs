@@ -28,12 +28,14 @@ pub struct CheckArgs {
     pub files: Vec<Utf8PathBuf>,
 
     /// Accept rules that raise a jq error in `match.filter` or `check.jq`
-    /// and so did not run: warn instead of failing the run (exit 3).
+    /// and so did not run, or in the `where` of an `except` entry: warn
+    /// instead of failing the run (exit 3).
     #[arg(long)]
     pub allow_rule_errors: bool,
 
-    /// Fail the run (exit 3) when the rule checked no file, so give it all
-    /// the files the rules are for.
+    /// Fail the run (exit 3) when the rule checked no file, and on every
+    /// `except` entry that covers nothing, not only those for one file, so
+    /// give it all the files the rules are for.
     #[arg(long)]
     pub require_used: bool,
 }

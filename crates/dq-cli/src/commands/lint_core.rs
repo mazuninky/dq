@@ -12,13 +12,17 @@
 //!    of its own (structured reporters only — the console prints the error)
 //!    and the run goes on to the next file. So is a rule that raised and
 //!    did not run on the file: `lint.rule_error`, see
-//!    [`crate::commands::rule_errors`].
+//!    [`crate::commands::rule_errors`]. A finding the rule's `except` covers
+//!    is kept apart from the diagnostics
+//!    ([`crate::commands::rule_exceptions`]).
 //! 6. Hand the canonical `{ "diagnostics": [...] }` shape to the configured
 //!    reporter, with how many files each rule checked for a data format
-//!    ([`crate::commands::rule_coverage`]).
+//!    ([`crate::commands::rule_coverage`]), and the covered findings under
+//!    `suppressed` when a rule has `except`.
 //! 7. Compute the lint exit code:
-//!    - a file that does not parse, a rule that raised, or one that checked
-//!      no file under `--require-used` → exit 3.
+//!    - a file that does not parse, a rule that raised, one that checked
+//!      no file under `--require-used`, or an `except` entry that covers
+//!      nothing → exit 3.
 //!    - any `Severity::Error` diagnostic → [`LintFail`] (exit 4).
 //!    - any `Severity::Warn` diagnostic AND `cli.strict` → [`LintWarnStrict`]
 //!      (exit 1).
@@ -33,6 +37,7 @@ use std::io::Write;
 use camino::{Utf8Path, Utf8PathBuf};
 use dq_exec::{
     Diagnostic, Evaluator, LoaderArgs, Rule, RuleLoader, RuleReach, RuleSet, RuleSource, Severity,
+    SuppressedFinding,
 };
 use indexmap::IndexSet;
 
@@ -43,6 +48,9 @@ use crate::commands::io_helpers::{
 use crate::commands::plugin_loader::{self, LoadedPlugins};
 use crate::commands::rule_coverage::{self, FileReach, RequireUsed, RuleCoverage, UnusedRules};
 use crate::commands::rule_errors::{self, RuleErrors};
+use crate::commands::rule_exceptions::{
+    self, ExceptionCoverage, UnusedExceptions, suppressed_list,
+};
 use crate::error::{InvalidInput, LintFail, LintWarnStrict, position_note};
 use crate::output::{OutputFormat, Reporter};
 
@@ -68,7 +76,8 @@ pub(crate) struct LintRun<'a> {
     /// `--allow-rule-errors`: a rule that raises is a warning and leaves the
     /// report and the exit code alone.
     pub(crate) allow_rule_errors: bool,
-    /// `--require-used`: the rules that must check a file.
+    /// `--require-used`: the rules that must check a file, and whose every
+    /// `except` entry must cover a finding.
     pub(crate) require_used: RequireUsed,
 }
 
@@ -84,12 +93,16 @@ pub(crate) struct LintRun<'a> {
 ///   (`lint.templated_file`) result with the others, every other file still
 ///   linted, and its error is returned once the report is written (exit 3).
 /// - [`crate::error::RuleErrorFail`] (exit 3) when a rule raised in its
-///   filter or check and [`LintRun::allow_rule_errors`] is off: the report
+///   filter, its check or the `where` of an `except` entry and
+///   [`LintRun::allow_rule_errors`] is off: the report
 ///   is written first, with every other rule's findings. A file that does
 ///   not parse gives the run's error; the rule errors are still reported.
 /// - [`crate::error::UnusedRuleFail`] (exit 3) when a rule that
 ///   [`LintRun::require_used`] covers checked no file, reported the same way;
 ///   the two errors above come first.
+/// - [`crate::error::UnusedExceptionFail`] (exit 3) when an `except` entry
+///   covers nothing ([`ExceptionCoverage::unused`]), reported the same way;
+///   the three errors above come first.
 /// - [`LintFail`] (exit 4) when any error-severity diagnostic is emitted.
 /// - [`LintWarnStrict`] (exit 1) when warnings are emitted under `--strict`.
 pub(crate) fn run(
@@ -165,8 +178,10 @@ pub(crate) fn run(
     let console = matches!(cli.format, OutputFormat::Console);
     let mut report = Report {
         diagnostics: Vec::new(),
+        suppressed: Vec::new(),
         unparsed: Vec::new(),
         rule_errors: RuleErrors::default(),
+        exceptions: ExceptionCoverage::new(evaluator.rules(), sources.iter().cloned()),
         coverage: RuleCoverage::new(evaluator.rules(), sources),
         structured: !console,
         allow_rule_errors,
@@ -181,26 +196,35 @@ pub(crate) fn run(
     );
     let Report {
         mut diagnostics,
+        suppressed,
         unparsed,
         rule_errors,
         coverage,
+        exceptions,
         ..
     } = report;
     if let Err(err) = linted {
         // The run stopped before the last file: a rule that checked none so
-        // far might have checked one of the others.
-        log_unreported(&unparsed, &rule_errors, &UnusedRules::default());
+        // far might have checked one of the others, and an exception might
+        // have covered a finding there.
+        let (rules, entries) = (UnusedRules::default(), UnusedExceptions::default());
+        log_unreported(&unparsed, &rule_errors, &rules, &entries);
         return Err(err);
     }
     let unused = coverage.unused(require_used, allow_rule_errors, &cwd);
+    let unused_exceptions = exceptions.unused(require_used, allow_rule_errors, &cwd);
     if !console {
         diagnostics.extend(unused.diagnostics());
+        diagnostics.extend(unused_exceptions.diagnostics());
     }
     let mut envelope = build_envelope(&diagnostics);
+    if exceptions.declared() && reporter.wants_suppressed() {
+        envelope["suppressed"] = suppressed_list(&suppressed);
+    }
     if reporter.wants_rule_catalog() {
         let mut catalog = rule_catalog(evaluator.rules());
         if let Some(rules) = catalog.as_array_mut() {
-            rules.extend(own_catalog(&diagnostics));
+            rules.extend(own_catalog(&diagnostics, &rule_errors));
         }
         envelope["rules"] = catalog;
     } else if reporter.wants_rule_counts() {
@@ -208,19 +232,26 @@ pub(crate) fn run(
     }
     // The console with nothing but errors prints them alone: an empty list
     // of findings would read as "all clear".
-    let failed = !unparsed.is_empty() || !rule_errors.is_empty() || !unused.is_empty();
+    let failed = !unparsed.is_empty()
+        || !rule_errors.is_empty()
+        || !unused.is_empty()
+        || !unused_exceptions.is_empty();
     let reported = if console && diagnostics.is_empty() && failed {
         Ok(())
     } else {
         reporter.report(&envelope, out)
     };
     if let Err(err) = reported {
-        log_unreported(&unparsed, &rule_errors, &unused);
+        log_unreported(&unparsed, &rule_errors, &unused, &unused_exceptions);
         return Err(err);
     }
     coverage.log();
+    if exceptions.declared() {
+        tracing::info!(findings = suppressed.len(), "findings suppressed by except");
+    }
     rule_errors.log();
     unused.log();
+    unused_exceptions.log();
 
     let mut unparsed = unparsed.into_iter();
     if let Some(first) = unparsed.next() {
@@ -237,6 +268,9 @@ pub(crate) fn run(
     if let Some(err) = unused.failure() {
         return Err(anyhow::Error::new(err));
     }
+    if let Some(err) = unused_exceptions.failure() {
+        return Err(anyhow::Error::new(err));
+    }
     classify_exit(&diagnostics, cli.strict)
 }
 
@@ -249,14 +283,21 @@ fn rule_sources(rulesets: &[RuleSet]) -> Vec<RuleSource> {
         .collect()
 }
 
-/// Name every file that does not parse, every rule error and every unused
-/// rule on stderr: no report does, and the run's error is another one.
-fn log_unreported(unparsed: &[anyhow::Error], rule_errors: &RuleErrors, unused: &UnusedRules) {
+/// Name every file that does not parse, every rule error, every unused rule
+/// and every unused exception on stderr: no report does, and the run's error
+/// is another one.
+fn log_unreported(
+    unparsed: &[anyhow::Error],
+    rule_errors: &RuleErrors,
+    unused: &UnusedRules,
+    unused_exceptions: &UnusedExceptions,
+) {
     for err in unparsed {
         tracing::error!("{err}{}", position_note(err));
     }
     rule_errors.log();
     unused.log();
+    unused_exceptions.log();
 }
 
 /// Lint `files` into `report`. A file that does not parse is kept there with
@@ -298,6 +339,12 @@ fn lint_files(
                         report.diagnostics.push(diagnostic);
                     }
                     report.unparsed.push(err);
+                    if !report.exceptions.is_empty() {
+                        report.exceptions.record_unparsed(
+                            &evaluator.reach_before_documents(file, &format_name),
+                            &evaluator.exceptions_before_documents(file),
+                        );
+                    }
                     report.coverage.record_unparsed(file, without_document());
                     continue;
                 }
@@ -327,6 +374,10 @@ fn lint_files(
         let mut reach = FileReach::default();
         match doc.stream_documents() {
             Some(parts) => {
+                if only.is_some() && parts.len() > 1 && !report.exceptions.is_empty() {
+                    let uses = evaluator.exceptions_before_documents(file);
+                    report.exceptions.record_left_out(&uses);
+                }
                 for part in parts.iter().filter(|p| only.is_none_or(|i| p.index() == i)) {
                     reach.add_document(lint_document(
                         evaluator,
@@ -389,9 +440,10 @@ fn unparsed_diagnostic(file: &Utf8Path, err: &anyhow::Error) -> Option<Diagnosti
 }
 
 /// The rule catalogue entries of dq's own ids — the `lint.<kind>` ones
-/// [`unparsed_diagnostic`] reports under, [`rule_errors::RULE_ID`] and
-/// [`rule_coverage::RULE_ID`] — one per id `diagnostics` holds.
-fn own_catalog(diagnostics: &[Diagnostic]) -> Vec<serde_json::Value> {
+/// [`unparsed_diagnostic`] reports under, [`rule_errors::RULE_ID`],
+/// [`rule_coverage::RULE_ID`] and [`rule_exceptions::RULE_ID`] — one per id
+/// `diagnostics` holds. `rule_errors` are those of the run.
+fn own_catalog(diagnostics: &[Diagnostic], rule_errors: &RuleErrors) -> Vec<serde_json::Value> {
     let mut ids: IndexSet<&str> = IndexSet::new();
     for diagnostic in diagnostics {
         ids.insert(&diagnostic.rule_id);
@@ -404,13 +456,14 @@ fn own_catalog(diagnostics: &[Diagnostic]) -> Vec<serde_json::Value> {
                     "The file holds template syntax dq reads only with --allow-templates or \
                      --raw-template-strings."
                 }
-                rule_errors::RULE_ID => {
-                    "A rule raised a jq error and did not run on the file: its findings may be \
-                     missing."
-                }
+                rule_errors::RULE_ID => rule_errors.description(),
                 rule_coverage::RULE_ID => {
                     "A rule checked no file: its format, glob or filter let none through, or it \
                      raised on every one."
+                }
+                rule_exceptions::RULE_ID => {
+                    "An `except` entry of a rule covers no finding: remove it, or correct its \
+                     `path` or `where`."
                 }
                 _ => return None,
             };
@@ -423,10 +476,14 @@ fn own_catalog(diagnostics: &[Diagnostic]) -> Vec<serde_json::Value> {
 struct Report<'a> {
     /// The findings, in file and rule order.
     diagnostics: Vec<Diagnostic>,
+    /// The findings an `except` entry covers, in the same order.
+    suppressed: Vec<SuppressedFinding>,
     /// The errors of the files that do not parse, in file order.
     unparsed: Vec<anyhow::Error>,
-    /// The rules that raised and did not run on a file.
+    /// The rules that raised on a file, in a check or an exception.
     rule_errors: RuleErrors,
+    /// What the `except` entries covered.
+    exceptions: ExceptionCoverage<'a>,
     /// How many files each rule checked.
     coverage: RuleCoverage<'a>,
     /// The report is a structured one: a file that does not parse and a rule
@@ -452,6 +509,12 @@ impl Report<'_> {
             evaluator.evaluate_reporting(file, ir, format_name)
         };
         self.diagnostics.append(&mut evaluation.diagnostics);
+        self.suppressed.append(&mut evaluation.suppressed);
+        self.exceptions.record_document(
+            &evaluation.reached,
+            &evaluation.partial,
+            &evaluation.exceptions,
+        );
         for error in evaluation.rule_errors {
             let diagnostic = rule_errors::diagnostic(file, &error);
             if self.rule_errors.record(file, error) && self.structured {

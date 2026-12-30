@@ -36,6 +36,10 @@ impl Reporter for JsonReporter {
     fn wants_rule_counts(&self) -> bool {
         true
     }
+
+    fn wants_suppressed(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

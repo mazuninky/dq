@@ -472,3 +472,19 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **The message names the gate that closed last**, with a number: "the glob matched none of the 112 files" and "no file of its format" call for different fixes.
 
 **Deferred or left out.** A typo inside `check.jq` cannot be told from a clean file by counting; fixtures are for that. `dq fix` has no such flag.
+
+## 2026-12-30 — Exceptions with a reason (`except`)
+
+**What it did.** A rule lists the findings it accepts, by path, by a condition on the violation or by both, each with a reason. Behaviour: [reference/lint-engine.md](reference/lint-engine.md#exceptions).
+
+**Decisions and reasons**
+
+- **In the rule, not in the checked file.** JSON has no comments for a `dq:ignore`, and the reason would live far from the rule. A separate file of exceptions is one more thing that can go missing without a line of output.
+- **A covered finding is listed, not dropped.** The reader of a report sees what was accepted and why; only the exit code leaves it out.
+- **An entry that covers nothing is an error.** Otherwise it outlives its reason and hides the next finding in the same place. Without `--require-used` dq says so only for a plain file name when the rule saw all of the file: a pre-commit hook passes the changed files alone, and an entry for another file is not stale.
+- **Every entry is tried on every finding**, so whether an entry is used does not depend on the order of the list.
+- **A `where` that raises does not cover the finding** and exits 3. An exception that cannot be read must not accept anything.
+- **A fix is held back for the whole document**, as it is written for the whole document and cannot be told to spare one finding.
+- **SARIF carries the finding with `suppressions`**, as the format has it, although GitHub Code Scanning does not read the property and takes the finding for an open one. The standard wants the property on all results of a run or on none, so the others get an empty list, and a run without `except` none.
+
+**Deferred or left out.** `except` for an `@std` rule without a copy of it; suppressed findings in JUnit and TAP.

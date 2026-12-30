@@ -124,6 +124,17 @@ dq fix -i --rules @std/k8s deploy.yaml   # restrict to one ruleset
 
 **"No findings" may mean "nothing checked".** A typo in `match.glob` or `match.filter` keeps a rule off every file. A data report (`-F json` and the like) lists the files each rule checked, `"rules": [{"id": "org.no-debug", "files": 112}]`, and `-v` prints them on stderr. `--require-used` (`lint`, `check`) makes a rule that checked no file a `lint.unused_rule` result and exit 3; `lint` does not ask it of `@std` rules, and refuses the flag (exit 6) when it loaded no others, as in a directory without `.dq/rules`. Use it where the run covers all the files, as in CI, not in a pre-commit hook that passes the changed ones. A typo inside `check.jq` is not seen this way: write a fixture.
 
+**A finding accepted in one place goes into the rule's `except`**, not into its jq:
+
+```yaml
+except:
+  - path: jobs/edge.hcl            # a glob, as match.glob
+    where: '.task == "proxy"'      # jq over the violation; either of the two is enough
+    reason: terminates TLS on 443  # required
+```
+
+A covered finding does not fail the run and is listed under `suppressed` in a data report (`suppressions` in SARIF), with its reason. An entry that covers nothing is a `lint.unused_exception` result and exit 3: when `path` is a plain file name and the rule saw all of that file, else under `--require-used`. Remove the entry then. A `where` that raises is a `lint.rule_error` result, exit 3, and covers nothing. `dq fix` leaves a document with a covered finding alone, for that rule. `@std` rules take no `except`: copy the rule with `dq rules add` first.
+
 `dq validate -F sarif FILE` is the parse-only check of one file: it writes its report to **stderr**, and only when the file fails to parse (exit 4).
 
 ## User rules

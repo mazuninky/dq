@@ -2,10 +2,11 @@
 //!
 //! [`Evaluator::new`] takes one or more [`crate::ruleset::RuleSet`]s and
 //! compiles every rule's `match.filter`, `check.jq`, `loc.pointer`,
-//! `loc.file`, and `loc.line` jq expressions, plus its `match.glob`
-//! pattern, up-front. [`Evaluator::evaluate_file`] runs the compiled
-//! rules against a pre-parsed document IR and emits one [`Diagnostic`]
-//! per violation.
+//! `loc.file`, `loc.line` and `except` `where` jq expressions, plus its
+//! `match.glob` and `except` `path` patterns, up-front.
+//! [`Evaluator::evaluate_file`] runs the compiled rules against a pre-parsed
+//! document IR and emits one [`Diagnostic`] per violation no `except` entry
+//! covers.
 //!
 //! ## Per-rule pipeline
 //!
@@ -20,6 +21,8 @@
 //! 5. Diagnostic build: render `check.message`, resolve `loc.pointer` /
 //!    `loc.file` / `loc.line` overrides, attach severity / references /
 //!    fix payload.
+//! 6. Exceptions: a violation an `except` entry covers goes to
+//!    [`Evaluation::suppressed`] instead of the diagnostics.
 //!
 //! ## Position metadata
 //!
@@ -40,11 +43,12 @@
 //! at run time does not crash the run: a `match.filter` or `check.jq` that
 //! raises on a particular input shape skips the rule for that document,
 //! and a `loc.file` / `loc.line` that raises falls back to the file under
-//! check / the document start. Each of these is a [`RuleError`], returned
+//! check / the document start. An `except` entry whose `where` raises
+//! does not cover the finding. Each of these is a [`RuleError`], returned
 //! beside the diagnostics by [`Evaluator::evaluate`] so a caller can act
 //! on it: the fixture runner fails the case. `dq lint`, which fails the run
-//! when a rule was skipped ([`RuleErrorStage::skips_rule`]), takes those
-//! from [`Evaluator::evaluate_reporting`]; the others are logged as a
+//! when what it found may be wrong ([`RuleErrorStage::fails_run`]), takes
+//! those from [`Evaluator::evaluate_reporting`]; the others are logged as a
 //! `tracing::warn!`, as [`Evaluator::evaluate_file`]
 //! (`dq lint --allow-rule-errors`) logs them all. Fall-through cases that
 //! are normal (a `loc.pointer` with no span, a `loc.line` that returns a
@@ -62,6 +66,9 @@ use crate::composite::{
 };
 use crate::diagnostic::Diagnostic;
 use crate::error::{ExecError, Result};
+use crate::exceptions::{
+    CompiledException, ExceptionRun, ExceptionUse, SuppressedFinding, compile_exceptions,
+};
 use crate::rule::{Check, Rule};
 use crate::ruleset::{RuleSet, RuleSource};
 use crate::schema_check::{
@@ -96,6 +103,12 @@ pub enum RuleErrorStage {
     LocFile,
     /// `loc.line` raised; the diagnostic points at the document start.
     LocLine,
+    /// The `where` of an `except` entry raised; the entry does not cover the
+    /// finding.
+    ExceptWhere {
+        /// The place of the entry in the list, from 1.
+        number: usize,
+    },
 }
 
 impl RuleErrorStage {
@@ -108,18 +121,29 @@ impl RuleErrorStage {
             Self::CheckJq => "check.jq",
             Self::LocFile => "loc.file",
             Self::LocLine => "loc.line",
+            Self::ExceptWhere { .. } => "except.where",
         }
     }
 
     /// Whether the rule did not run on the document, so that its findings
     /// may be missing: `match.filter` and `check.jq`. A `loc.file` or
-    /// `loc.line` that raises only moves a finding.
+    /// `loc.line` that raises only moves a finding, and an `except.where`
+    /// comes after the check.
     #[must_use]
     pub fn skips_rule(self) -> bool {
         match self {
             Self::MatchFilter | Self::CheckJq => true,
-            Self::LocFile | Self::LocLine => false,
+            Self::LocFile | Self::LocLine | Self::ExceptWhere { .. } => false,
         }
+    }
+
+    /// Whether the findings of the document may be other than the rule's
+    /// author meant, so that a run must not pass: the rule was skipped
+    /// ([`Self::skips_rule`]), or it is not known whether an `except` entry
+    /// covers a finding.
+    #[must_use]
+    pub fn fails_run(self) -> bool {
+        self.skips_rule() || matches!(self, Self::ExceptWhere { .. })
     }
 
     /// What the evaluator did about it, worded for [`RuleError::warn`].
@@ -128,13 +152,19 @@ impl RuleErrorStage {
             Self::MatchFilter | Self::CheckJq => "skipping rule for this file",
             Self::LocFile => "falling back to file under check",
             Self::LocLine => "defaulting to line 1",
+            Self::ExceptWhere { .. } => "the entry does not cover the finding",
         }
     }
 }
 
 impl std::fmt::Display for RuleErrorStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.field())
+        f.write_str(self.field())?;
+        match self {
+            // A rule may have many entries.
+            Self::ExceptWhere { number } => write!(f, " #{number}"),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -173,7 +203,7 @@ impl RuleError {
             rule_id = %self.rule_id,
             error = %self.error,
             "{} raised a runtime error; {}",
-            self.stage.field(),
+            self.stage,
             self.stage.consequence(),
         );
     }
@@ -211,15 +241,29 @@ pub enum RuleReach {
     Checked,
 }
 
-/// What [`Evaluator::evaluate`] found in one document: the diagnostics,
-/// the rules that raised on the way (in rule order), and how far each rule
-/// got.
+/// What [`Evaluator::evaluate`] found in one document: the diagnostics and
+/// the findings accepted by an exception, the rules that raised on the way
+/// (in rule order), and how far each rule got.
 #[derive(Debug, Clone, Default)]
 pub struct Evaluation {
-    /// One per violation, in rule order.
+    /// One per violation no `except` entry covers, in rule order.
     pub diagnostics: Vec<Diagnostic>,
-    /// One per rule expression that raised. Non-empty means some rule
-    /// did not (fully) run on this document.
+    /// One per violation an `except` entry covers, in rule order.
+    pub suppressed: Vec<SuppressedFinding>,
+    /// What became of the `except` entries: for each rule, in the order of
+    /// [`Evaluator::rules`], one per entry in the order of [`Rule::except`].
+    /// The lists have the same lengths for every document, so those of a run
+    /// can be folded position by position.
+    pub exceptions: Vec<Vec<ExceptionUse>>,
+    /// For each rule, in the order of [`Evaluator::rules`], whether a part of
+    /// the document was not checked: the rule raised, or a composite one, at
+    /// any depth, got no items or had one it could not read. An `except` entry
+    /// that covered nothing may belong to that part.
+    pub partial: Vec<bool>,
+    /// One per rule expression that raised, and per `except` entry whose
+    /// `where` did. What each means for the findings depends on its
+    /// [`RuleError::stage`]: some may be missing, misplaced, or reported
+    /// though an entry was meant to cover them.
     pub rule_errors: Vec<RuleError>,
     /// How far each rule got, in the order of [`Evaluator::rules`]. A rule
     /// nested in a composite one has no entry: it is part of the outer
@@ -237,7 +281,7 @@ enum LoggedRuleErrors {
     /// None: [`Evaluator::evaluate`].
     #[default]
     None,
-    /// Those that do not skip a rule ([`RuleErrorStage::skips_rule`]):
+    /// Those that do not fail a run ([`RuleErrorStage::fails_run`]):
     /// [`Evaluator::evaluate_reporting`].
     Recovered,
     /// All: [`Evaluator::evaluate_file`] and [`Evaluator::evaluate_logging`].
@@ -263,7 +307,7 @@ impl Evaluation {
     fn record_rule_error(&mut self, error: RuleError) {
         let log = match self.logged {
             LoggedRuleErrors::None => false,
-            LoggedRuleErrors::Recovered => !error.stage.skips_rule(),
+            LoggedRuleErrors::Recovered => !error.stage.fails_run(),
             LoggedRuleErrors::All => true,
         };
         if log {
@@ -272,13 +316,32 @@ impl Evaluation {
             self.rule_errors.push(error);
         }
     }
+
+    /// Add a finding of the rule `exceptions` is of, as a diagnostic or, when
+    /// an entry covers it, as a suppressed finding. `violation` is what the
+    /// `where` of an entry sees; `None` for a finding without a value.
+    pub(crate) fn record_finding(
+        &mut self,
+        diagnostic: Diagnostic,
+        violation: Option<&dq_core::Value>,
+        exceptions: &mut ExceptionRun<'_>,
+    ) {
+        match exceptions.reason_for(violation, |error| self.record_rule_error(error)) {
+            Some(reason) => self.suppressed.push(SuppressedFinding {
+                diagnostic,
+                reason: reason.to_owned(),
+            }),
+            None => self.diagnostics.push(diagnostic),
+        }
+    }
 }
 
 /// Per-[`Evaluator::new`] cache for compiled jq filters.
 ///
 /// `Evaluator::new` walks every rule's six potential jq-bearing fields
 /// (`match.filter`, `loc.pointer`, `loc.file`, `loc.line`, `fix.jq`,
-/// `fix.ops`) plus each `check.jq` / composite `extract` and pays
+/// `fix.ops`) plus each `check.jq` / composite `extract` and each `where` of
+/// an `except` entry, and pays
 /// `JqEngine::compile` per occurrence. In real rulesets the same
 /// expression repeats — `@std/k8s` has 4 distinct `match.filter`s shared
 /// across 14 rules — so a per-`Evaluator::new` cache hashed on the
@@ -314,7 +377,11 @@ pub(crate) type JqCache = std::collections::HashMap<String, Arc<JqEngine>>;
 /// tagged with `rule_id` so the caller can surface a useful diagnostic
 /// to the user. The cache key is the raw `expr` string; see
 /// [`JqCache`] for the invariants this helper enforces.
-fn compile_or_cached(cache: &mut JqCache, expr: &str, rule_id: &str) -> Result<Arc<JqEngine>> {
+pub(crate) fn compile_or_cached(
+    cache: &mut JqCache,
+    expr: &str,
+    rule_id: &str,
+) -> Result<Arc<JqEngine>> {
     if let Some(engine) = cache.get(expr) {
         return Ok(Arc::clone(engine));
     }
@@ -326,6 +393,18 @@ fn compile_or_cached(cache: &mut JqCache, expr: &str, rule_id: &str) -> Result<A
     );
     cache.insert(expr.to_string(), Arc::clone(&engine));
     Ok(engine)
+}
+
+/// Compile a glob of a rule that is matched against the file under check. The
+/// paths have no leading `./` ([`without_current_dir`]), so the pattern's does
+/// not count either.
+pub(crate) fn compile_glob(pattern: &str, rule_id: &str) -> Result<GlobMatcher> {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    let glob = globset::Glob::new(pattern).map_err(|err| ExecError::GlobCompile {
+        rule_id: rule_id.to_owned(),
+        source: err,
+    })?;
+    Ok(glob.compile_matcher())
 }
 
 /// Pre-compiled `check` block, dispatched on at evaluate-time.
@@ -405,6 +484,10 @@ pub(crate) struct CompiledRule {
     /// fixer prefers `fix.ops` and logs a `tracing::warn!` shadowing
     /// notice. See `data-query-exec` Requirement "`Fixer` runtime".
     pub(crate) fix_ops_engine: Option<Arc<JqEngine>>,
+    /// The `except` entries, in the order of the list. Those of a rule nested
+    /// in a composite one are not looked at: the outer rule's count for the
+    /// whole check.
+    pub(crate) exceptions: Vec<CompiledException>,
 }
 
 impl CompiledRule {
@@ -444,7 +527,7 @@ impl CompiledRule {
 }
 
 /// `path` without a leading `./` (`.\` too, where that is a separator).
-fn without_current_dir(path: &str) -> &str {
+pub(crate) fn without_current_dir(path: &str) -> &str {
     path.strip_prefix('.')
         .and_then(|rest| rest.strip_prefix(std::path::is_separator))
         .unwrap_or(path)
@@ -462,6 +545,7 @@ impl std::fmt::Debug for CompiledRule {
             .field("has_loc_line", &self.loc_line_engine.is_some())
             .field("has_fix_jq", &self.fix_engine.is_some())
             .field("has_fix_ops", &self.fix_ops_engine.is_some())
+            .field("exceptions", &self.exceptions.len())
             .finish()
     }
 }
@@ -470,15 +554,16 @@ impl Evaluator {
     /// Compile every rule across the given rulesets up-front.
     ///
     /// On any compile failure (jq compile error in `match.filter`,
-    /// `check.jq`, `loc.file`, or `loc.line`; or glob parse error in
-    /// `match.glob`), returns the corresponding [`ExecError`] tagged with
+    /// `check.jq`, `loc.file`, `loc.line`, or an `except` entry's `where`; or
+    /// glob parse error in `match.glob` or an entry's `path`), returns the
+    /// corresponding [`ExecError`] tagged with
     /// the offending rule id so the CLI can point the user at the rule.
     ///
     /// # Errors
     ///
     /// - [`ExecError::RuleCompile`] when a jq expression fails to compile.
-    /// - [`ExecError::GlobCompile`] when a `match.glob` pattern fails to
-    ///   compile.
+    /// - [`ExecError::GlobCompile`] when a `match.glob` or `except` `path`
+    ///   pattern fails to compile.
     pub fn new(rulesets: Vec<RuleSet>) -> Result<Self> {
         let mut compiled = Vec::new();
         // Per-invocation jq compile cache. Lives only for the duration
@@ -550,7 +635,9 @@ impl Evaluator {
     /// A rule that raises is logged as a `tracing::warn!` (see
     /// [`RuleError::warn`]) at the moment it raises, in step with the
     /// composite-rule warnings, and otherwise ignored; [`Evaluator::evaluate`]
-    /// returns those errors instead.
+    /// returns those errors instead. The findings an `except` entry covers are
+    /// not among the diagnostics; [`Evaluator::evaluate_logging`] returns
+    /// them too.
     #[must_use]
     pub fn evaluate_file(
         &self,
@@ -563,7 +650,10 @@ impl Evaluator {
 
     /// Run every applicable rule against `ir` and log the ones that raise,
     /// as [`Evaluator::evaluate_file`] does, and return the diagnostics
-    /// together with how far each rule got ([`Evaluation::reached`]).
+    /// together with the findings an `except` entry covers
+    /// ([`Evaluation::suppressed`]), what became of the entries
+    /// ([`Evaluation::exceptions`]) and how far each rule got
+    /// ([`Evaluation::reached`]).
     #[must_use]
     pub fn evaluate_logging(
         &self,
@@ -572,7 +662,7 @@ impl Evaluator {
         format_name: &str,
     ) -> Evaluation {
         let evaluation = Evaluation::logging(LoggedRuleErrors::All);
-        self.evaluate_into(evaluation, path, ir, format_name)
+        self.evaluate_into(evaluation, path, Some(path), ir, format_name)
     }
 
     /// How far each rule gets on the file at `path` before a document of it
@@ -592,10 +682,22 @@ impl Evaluator {
             .collect()
     }
 
+    /// What [`Evaluation::exceptions`] says of the file at `path` before a
+    /// document of it is read: the entries whose `path` matches it. It is all
+    /// there is to say of a file that does not parse, or no document of which
+    /// is evaluated.
+    #[must_use]
+    pub fn exceptions_before_documents(&self, path: &Utf8Path) -> Vec<Vec<ExceptionUse>> {
+        self.rules
+            .iter()
+            .map(|rule| ExceptionRun::new(rule, Some(path)).into_uses())
+            .collect()
+    }
+
     /// Run every applicable rule against `ir`, as
     /// [`Evaluator::evaluate_file`] does, and return the diagnostics
-    /// together with every [`RuleError`] that skipped a rule
-    /// ([`RuleErrorStage::skips_rule`]). The others, which only move a
+    /// together with every [`RuleError`] a run must not pass with
+    /// ([`RuleErrorStage::fails_run`]). The others, which only move a
     /// finding, are logged as `evaluate_file` logs them.
     #[must_use]
     pub fn evaluate_reporting(
@@ -605,7 +707,7 @@ impl Evaluator {
         format_name: &str,
     ) -> Evaluation {
         let evaluation = Evaluation::logging(LoggedRuleErrors::Recovered);
-        self.evaluate_into(evaluation, path, ir, format_name)
+        self.evaluate_into(evaluation, path, Some(path), ir, format_name)
     }
 
     /// Run every applicable rule against `ir`, as
@@ -614,13 +716,28 @@ impl Evaluator {
     /// on this document. Nothing is logged.
     #[must_use]
     pub fn evaluate(&self, path: &Utf8Path, ir: &dq_core::Ir<'_>, format_name: &str) -> Evaluation {
-        self.evaluate_into(Evaluation::default(), path, ir, format_name)
+        self.evaluate_into(Evaluation::default(), path, Some(path), ir, format_name)
     }
 
+    /// [`Evaluator::evaluate`] for a document of no file, which no `except`
+    /// entry with a `path` matches. `path` stands in for the file everywhere
+    /// else.
+    pub(crate) fn evaluate_unnamed(
+        &self,
+        path: &Utf8Path,
+        ir: &dq_core::Ir<'_>,
+        format_name: &str,
+    ) -> Evaluation {
+        self.evaluate_into(Evaluation::default(), path, None, ir, format_name)
+    }
+
+    /// Run every rule into `evaluation`. `except_path` is what the `path` of an
+    /// `except` entry is matched against.
     fn evaluate_into(
         &self,
         mut evaluation: Evaluation,
         path: &Utf8Path,
+        except_path: Option<&Utf8Path>,
         ir: &dq_core::Ir<'_>,
         format_name: &str,
     ) -> Evaluation {
@@ -630,6 +747,7 @@ impl Evaluator {
         // helpers [`dq_core::Ir::line_col_for`] for `loc.pointer`
         // resolution.
         for rule in &self.rules {
+            let mut exceptions = ExceptionRun::new(rule, except_path);
             let reach = evaluate_one_rule_at_depth(
                 rule,
                 path,
@@ -637,9 +755,15 @@ impl Evaluator {
                 format_name,
                 0,
                 self.max_extract_depth,
+                &mut exceptions,
                 &mut evaluation,
             );
+            evaluation.partial.push(
+                exceptions.partial()
+                    || matches!(reach, RuleReach::Raised | RuleReach::ExtractFailed),
+            );
             evaluation.reached.push(reach);
+            evaluation.exceptions.push(exceptions.into_uses());
         }
         evaluation
     }
@@ -699,16 +823,7 @@ pub(crate) fn compile_rule_to_depth(
     };
     let check = compile_check(&rule, source, current_depth, max_depth, cache)?;
     let glob_matcher = match rule.match_.glob.as_deref() {
-        Some(pattern) => {
-            // The paths it is matched against have no leading `./` either
-            // (see `CompiledRule::glob_admits`).
-            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-            let glob = globset::Glob::new(pattern).map_err(|err| ExecError::GlobCompile {
-                rule_id: rule.id.clone(),
-                source: err,
-            })?;
-            Some(glob.compile_matcher())
-        }
+        Some(pattern) => Some(compile_glob(pattern, &rule.id)?),
         None => None,
     };
     let (loc_pointer_engine, loc_file_engine, loc_line_engine) = match rule.loc.as_ref() {
@@ -741,6 +856,7 @@ pub(crate) fn compile_rule_to_depth(
         Some(expr) => Some(compile_or_cached(cache, expr, &rule.id)?),
         None => None,
     };
+    let exceptions = compile_exceptions(&rule, cache)?;
 
     Ok(CompiledRule {
         rule,
@@ -752,6 +868,7 @@ pub(crate) fn compile_rule_to_depth(
         loc_line_engine,
         fix_engine,
         fix_ops_engine,
+        exceptions,
     })
 }
 
@@ -838,7 +955,8 @@ fn compile_check(
 }
 
 /// Run the per-rule pipeline against `(path, ir, format_name)` and
-/// push any resulting diagnostics and rule errors into `out`. Returns how far
+/// push any resulting findings and rule errors into `out`. `exceptions` are
+/// those of the top-level rule, also for a nested one. Returns how far
 /// the rule got; the caller keeps it, as only a top-level rule has an entry
 /// in [`Evaluation::reached`]. `current_depth` /
 /// `max_depth` carry the composite-recursion budget so a `Composite`
@@ -857,6 +975,7 @@ pub(crate) fn evaluate_one_rule_at_depth(
     format_name: &str,
     current_depth: usize,
     max_depth: usize,
+    exceptions: &mut ExceptionRun<'_>,
     out: &mut Evaluation,
 ) -> RuleReach {
     // 1. Format match. 2. Glob match.
@@ -891,17 +1010,24 @@ pub(crate) fn evaluate_one_rule_at_depth(
             };
             for violation in &violations {
                 let diagnostic = build_jq_diagnostic(rule, path, ir, violation, message, out);
-                out.diagnostics.push(diagnostic);
+                out.record_finding(diagnostic, Some(violation), exceptions);
             }
             RuleReach::Checked
         }
         CompiledCheck::Schema(compiled) => {
-            run_schema_check(rule, compiled, path, ir, out);
+            run_schema_check(rule, compiled, path, ir, exceptions, out);
             RuleReach::Checked
         }
-        CompiledCheck::Composite(compiled) => {
-            run_composite(rule, compiled, path, ir, current_depth, max_depth, out)
-        }
+        CompiledCheck::Composite(compiled) => run_composite(
+            rule,
+            compiled,
+            path,
+            ir,
+            current_depth,
+            max_depth,
+            exceptions,
+            out,
+        ),
     }
 }
 
@@ -954,7 +1080,7 @@ fn build_jq_diagnostic(
     }
 }
 
-/// Run a JSON Schema check and append one diagnostic per validation
+/// Run a JSON Schema check and append one finding per validation
 /// error.
 ///
 /// Each error's `instance_path` is parsed as an RFC 6901 [`Pointer`];
@@ -969,7 +1095,8 @@ fn build_jq_diagnostic(
 /// helpers that the jq path uses. The `violation` argument passed to
 /// those helpers is the document's value at the schema error's
 /// `instance_path` (or `Null` when the pointer is unresolvable), so any
-/// jq expressions in the `loc.*` fields run against meaningful context.
+/// jq expressions in the `loc.*` fields run against meaningful context. An
+/// `except` entry's `where` sees the same value.
 ///
 /// The validator reads `ir.value()` through [`crate::schema_value`]: a
 /// NaN, an infinity and a big number are numbers to it, and its messages
@@ -979,6 +1106,7 @@ fn run_schema_check(
     compiled: &CompiledSchemaCheck,
     path: &Utf8Path,
     ir: &dq_core::Ir<'_>,
+    exceptions: &mut ExceptionRun<'_>,
     out: &mut Evaluation,
 ) {
     let value = ir.value();
@@ -1057,7 +1185,7 @@ fn run_schema_check(
         // dq's own keywords get theirs from `EvaluationPaths`.
         let keyword = evaluation_path.as_str();
         let message = schema_message(compiled.message_prefix.as_deref(), keyword, &error_text);
-        out.diagnostics.push(Diagnostic {
+        let diagnostic = Diagnostic {
             rule_id: rule.rule.id.clone(),
             severity: rule.rule.severity,
             message,
@@ -1067,7 +1195,8 @@ fn run_schema_check(
             span: None,
             references: rule.rule.references.clone(),
             fix: rule.rule.fix.clone(),
-        });
+        };
+        out.record_finding(diagnostic, Some(&violation), exceptions);
     }
 }
 

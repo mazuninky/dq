@@ -285,6 +285,17 @@ pub trait Reporter {
     fn wants_rule_counts(&self) -> bool {
         false
     }
+
+    /// Whether the envelope of `lint` and `check` should carry, next to
+    /// `diagnostics`, the findings an `except` entry of their rule covers:
+    /// `"suppressed": [{ ..., "reason" }]`, each with the fields of a
+    /// diagnostic. The key is there when a loaded rule has `except`.
+    ///
+    /// `true` for the reporters that print the envelope as data, and for
+    /// SARIF, which marks such a result with `suppressions`.
+    fn wants_suppressed(&self) -> bool {
+        false
+    }
 }
 
 /// The file a diagnostic is about; `None` when it is about no file (an inline

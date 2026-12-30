@@ -8,7 +8,12 @@
 //! producers don't diverge. Next to `diagnostics` the envelope may carry
 //! the rule catalogue the reporter asks for through
 //! [`Reporter::wants_rule_catalog`]: `"rules": [{ "id", "description",
-//! "references" }]`.
+//! "references" }]`, and, for [`Reporter::wants_suppressed`], the findings an
+//! `except` entry covers: `"suppressed"`, diagnostics with a `reason`. Each is
+//! a result after the others, with `"suppressions": [{ "kind": "external",
+//! "justification": reason }]`: `external`, as the exception is in the rule
+//! and not in the file. The other results then have an empty `suppressions`:
+//! the standard wants the property on every result or on none (§3.27.23).
 //!
 //! Anything else (a top-level array, a scalar, an object missing the
 //! `diagnostics` field) errors with [`crate::error::InvalidInput`] so the
@@ -93,11 +98,9 @@ impl Reporter for SarifReporter {
                      selecting `-F sarif` is only valid for `validate` and the lint commands",
                 ))
             })?;
-        let catalog = value
-            .get("rules")
-            .and_then(|v| v.as_array())
-            .map_or(&[][..], Vec::as_slice);
-        let sarif = build_sarif(diagnostics, catalog);
+        let list = |key: &str| value.get(key).and_then(|v| v.as_array()).map(Vec::as_slice);
+        let catalog = list("rules").unwrap_or_default();
+        let sarif = build_sarif(diagnostics, list("suppressed"), catalog);
         serde_json::to_writer_pretty(&mut *w, &sarif)?;
         w.write_all(b"\n")?;
         Ok(())
@@ -106,10 +109,16 @@ impl Reporter for SarifReporter {
     fn wants_rule_catalog(&self) -> bool {
         true
     }
+
+    fn wants_suppressed(&self) -> bool {
+        true
+    }
 }
 
 /// Build a SARIF 2.1.0 `serde_json::Value` from a slice of diagnostic
 /// values, each shaped as `{ path, line, col, message, severity, rule_id }`,
+/// the `suppressed` ones, which have a `reason` too (`None` when no rule of
+/// the run has `except`: no result gets `suppressions`),
 /// and the rule catalogue `[{ id, description, references }]` the
 /// `tool.driver.rules` descriptors are drawn from (see the module docs).
 ///
@@ -118,14 +127,19 @@ impl Reporter for SarifReporter {
 #[must_use]
 pub fn build_sarif(
     diagnostics: &[serde_json::Value],
+    suppressed: Option<&[serde_json::Value]>,
     catalog: &[serde_json::Value],
 ) -> serde_json::Value {
     // The rule ids the results name, in order of first use; a rule's
     // position here is its `ruleIndex`.
     let mut rule_ids: IndexSet<&str> = IndexSet::new();
+    let uncovered = suppressed.map(|_| serde_json::json!([]));
+    let covered = suppressed.unwrap_or_default().iter();
     let results: Vec<serde_json::Value> = diagnostics
         .iter()
-        .map(|d| {
+        .map(|d| (d, uncovered.clone()))
+        .chain(covered.map(|d| (d, Some(suppressions(d)))))
+        .map(|(d, suppressions)| {
             let mut result = serde_json::Map::new();
             if let Some(id) = d.get("rule_id").and_then(|s| s.as_str()) {
                 let (index, _) = rule_ids.insert_full(id);
@@ -133,6 +147,9 @@ pub fn build_sarif(
                 result.insert("ruleIndex".to_owned(), serde_json::Value::from(index));
             }
             result.extend(diagnostic_to_result(d));
+            if let Some(suppressions) = suppressions {
+                result.insert("suppressions".to_owned(), suppressions);
+            }
             serde_json::Value::Object(result)
         })
         .collect();
@@ -191,6 +208,12 @@ fn rule_descriptor(id: &str, catalog: &[serde_json::Value]) -> serde_json::Value
         descriptor.insert("helpUri".to_owned(), serde_json::Value::from(uri));
     }
     serde_json::Value::Object(descriptor)
+}
+
+/// The `suppressions` of the result for the covered finding `d`.
+fn suppressions(d: &serde_json::Value) -> serde_json::Value {
+    let reason = d.get("reason").and_then(|s| s.as_str()).unwrap_or_default();
+    serde_json::json!([{ "kind": "external", "justification": reason }])
 }
 
 /// A SARIF `multiformatMessageString` holding plain `text`.
@@ -323,6 +346,27 @@ mod tests {
         assert!(
             err.downcast_ref::<InvalidInput>().is_some(),
             "expected InvalidInput marker, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_suppressed_finding_is_a_result_with_its_justification() {
+        let found = |path: &str| {
+            serde_json::json!({ "path": path, "line": 2, "col": 3, "message": "m",
+                                "severity": "error", "rule_id": "t.r" })
+        };
+        let mut covered = found("a.yaml");
+        covered["reason"] = "accepted".into();
+        let log = sarif_for(serde_json::json!({
+            "diagnostics": [found("b.yaml")], "suppressed": [covered],
+        }));
+        let results = &log["runs"][0]["results"];
+        assert_eq!(results.as_array().map(Vec::len), Some(2));
+        assert_eq!(results[0]["suppressions"], serde_json::json!([]));
+        assert_eq!(results[1]["ruleIndex"], 0);
+        assert_eq!(
+            results[1]["suppressions"],
+            serde_json::json!([{ "kind": "external", "justification": "accepted" }])
         );
     }
 

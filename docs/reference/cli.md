@@ -209,7 +209,9 @@ reporter expects an object with a `diagnostics` array…"). SARIF maps severity
 `physicalLocation` from `path` / `line` / `col`; a diagnostic without a `path`
 (an unused inline rule) has no location. `lint` and `check` add `rules`, the files
 each rule checked, to the data formats only
-([lint-engine.md](lint-engine.md#a-rule-that-checks-nothing)).
+([lint-engine.md](lint-engine.md#a-rule-that-checks-nothing)), and `suppressed`, the
+findings a rule's `except` covers, to those and, as results with `suppressions`,
+to SARIF ([lint-engine.md](lint-engine.md#exceptions)).
 
 Every SARIF result names its rule: `ruleId` is the diagnostic's `rule_id`
 and `ruleIndex` its position in `tool.driver.rules`. GitHub Code Scanning
@@ -322,7 +324,7 @@ defined as named constants in `crates/dq-cli/src/exit_code.rs`.
 | 0 | `SUCCESS` | Done. |
 | 1 | `GENERIC` | Unclassified failure; `exists` answering "no"; `--check` with changes pending; `lint --strict` with warnings; a failed `patch` `test` op; a jq runtime error; a value the output format cannot hold (NaN or infinity in JSON or HCL, a number HCL/TOON cannot represent); `keys` / `values` / `len` on a node of the wrong type; a composite-rule extract error. |
 | 2 | `NOT_FOUND` | A JSON Pointer that does not resolve; a `--doc N` the file does not have (or no file of the run has); **any clap usage error** (unknown flag, conflicting flags, invalid value, `--doc` on a command that cannot honour it, `--input-format` on a command that reads no data file, stdin without `--input-format`, a `-F` a write command cannot keep the file in, `-i` or `--check` on stdin, `-` for more than one input). |
-| 3 | `PARSE_ERROR` | The input does not parse; a templated file without an escape hatch; a jq compile error; an invalid rule file (bad YAML, unknown field, bad `check`, unknown or no `match.format`, schema compile failure, unsafe `schema_file`); a rule whose `match.filter` or `check.jq` raised in `lint` / `check` / `fix`, unless `--allow-rule-errors`; a rule that checked no file, under `lint` / `check --require-used`; a failing `fix` script; a plugin with the wrong ABI major or a malformed fix. |
+| 3 | `PARSE_ERROR` | The input does not parse; a templated file without an escape hatch; a jq compile error; an invalid rule file (bad YAML, unknown field, bad `check`, unknown or no `match.format`, schema compile failure, unsafe `schema_file`); a rule whose `match.filter`, `check.jq` or `except.where` raised in `lint` / `check` / `fix`, unless `--allow-rule-errors`; a rule that checked no file, under `lint` / `check --require-used`; an `except` entry that covers nothing; a failing `fix` script; a plugin with the wrong ABI major or a malformed fix. |
 | 4 | `VALIDATE_FAIL` | `validate` found a parse error; `lint` / `check` found an error-severity diagnostic; a plugin trapped, ran out of fuel or memory, or failed to load; `self update` refused a downloaded archive at its SHA-256 check. |
 | 5 | `IO_ERROR` | Read-side I/O (missing file, unreadable file, a glob root that does not exist or a glob that matched nothing); network errors in `self check` / `self update` (incl. downloading `dq-checksums.txt`). |
 | 6 | `INVALID_INPUT` | A flag combination a handler refuses; write flags on a read command; unsupported format or file extension; a reporter that does not fit the command; unknown rule id or `@std` namespace; a `--rules` directory without rules; `lint --require-used` with no rule but `@std` ones; `./.dq/rules` that is no directory; a `rules add` source that overlaps its destination; bad fixture file; `--plugins` without the `plugins` feature; `dq merge` on a stream; `convert -i` onto a file that exists (without `--overwrite` or `--backup`), onto a source or another target of the run, or of a link to its own target; `self update` into a path the user cannot write. |

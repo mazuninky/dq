@@ -35,7 +35,7 @@ pub enum ExecError {
         hint: String,
     },
 
-    /// A rule's `match.filter` or `check.jq` could not be compiled by the
+    /// A jq expression of a rule could not be compiled by the
     /// jq engine. The `rule_id` lets the reporter point the user at the
     /// offending rule without re-parsing the source YAML.
     #[error("rule {rule_id} failed to compile: {source}")]
@@ -99,6 +99,16 @@ pub enum ExecError {
         did_you_mean: Vec<String>,
     },
 
+    /// An `except` entry of a rule cannot be one — it says neither what it
+    /// covers nor why — or a `nested:` rule has the key.
+    #[error("rule {rule_id}: {message}")]
+    InvalidExcept {
+        /// The `id:` field of the offending rule.
+        rule_id: String,
+        /// The entry, by its place in the list, and what is wrong with it.
+        message: String,
+    },
+
     /// I/O failure reading a rule file or directory entry. Distinct from
     /// `dq_core::Error::Io` because the failing artifact is a *rule*
     /// source — the exit-code mapper can route this differently.
@@ -122,8 +132,8 @@ pub enum ExecError {
         message: String,
     },
 
-    /// A rule's `match.glob` pattern failed to compile in the `globset`
-    /// crate. The `rule_id` lets the reporter point the user at the
+    /// A rule's `match.glob` or an `except` entry's `path` failed to compile
+    /// in the `globset` crate. The `rule_id` lets the reporter point the user at the
     /// offending rule without re-parsing the source YAML; `source` carries
     /// the underlying parse error from `globset`.
     #[error("rule {rule_id} has invalid glob pattern: {source}")]
@@ -295,6 +305,7 @@ impl ExecError {
             Self::NotADirectory { .. } => "not_a_directory",
             Self::NoFormat { .. } => "no_format",
             Self::UnknownFormat { .. } => "unknown_format",
+            Self::InvalidExcept { .. } => "invalid_except",
             Self::Io { .. } => "io",
             Self::TestFixture { .. } => "test_fixture",
             Self::GlobCompile { .. } => "glob_compile",

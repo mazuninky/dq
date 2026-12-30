@@ -83,6 +83,9 @@ impl RuleSet {
     /// - [`ExecError::NoFormat`] for an empty `match.format`, and
     ///   [`ExecError::UnknownFormat`] for a name in it dq has no format of,
     ///   in a rule or in a rule nested in it.
+    /// - [`ExecError::InvalidExcept`] for an `except` entry that has no
+    ///   `reason`, or neither `path` nor `where`, and for `except` in a
+    ///   nested rule.
     pub fn from_str(yaml: &str, source: RuleSource) -> Result<Self> {
         let mut rules = Vec::new();
         // A document's deserializer can be read only once, so one that is no
@@ -114,6 +117,7 @@ impl RuleSet {
             // Before the failure, which is of a later rule.
             for rule in &rules[first..] {
                 rule.check_formats()?;
+                rule.check_except()?;
             }
             if let Some(err) = failure {
                 let rule_id = recover_rule_id(yaml, document, item);
@@ -828,6 +832,62 @@ check:
             match RuleSet::from_str(yaml, RuleSource::Inline) {
                 Err(ExecError::NoFormat { rule_id }) => assert_eq!(rule_id, "a.one"),
                 other => panic!("expected NoFormat, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn from_str_refuses_an_invalid_exception_under_the_rule_id() {
+        for (entries, problem) in [
+            ("[{reason: r}]", "except #1 needs a `path` or a `where`"),
+            (
+                "[{path: a, reason: r}, {path: a}]",
+                "except #2 needs a `reason`",
+            ),
+            ("[{path: a, reason: ' '}]", "except #1 needs a `reason`"),
+            ("[{path: a, reason: ~}]", "except #1 needs a `reason`"),
+            ("[{path: a, reason: null}]", "except #1 needs a `reason`"),
+            ("[{path: a, reason: }]", "except #1 needs a `reason`"),
+            (
+                "[{path: , where: 'true', reason: r}]",
+                "except #1 has a blank `path`",
+            ),
+            (
+                "[{path: a, where: ' ', reason: r}]",
+                "except #1 has a blank `where`",
+            ),
+        ] {
+            let yaml = format!("{RULE_A}except: {entries}\n");
+            match RuleSet::from_str(&yaml, RuleSource::Inline) {
+                Err(ExecError::InvalidExcept { rule_id, message }) => {
+                    assert_eq!((rule_id.as_str(), message.as_str()), ("a.one", problem));
+                }
+                other => panic!("{entries}: expected InvalidExcept, got {other:?}"),
+            }
+        }
+        let unknown = format!("{RULE_A}except: [{{path: a, reason: r, wherre: x}}]\n");
+        let err = RuleSet::from_str(&unknown, RuleSource::Inline).expect_err("unknown field");
+        assert!(err.to_string().contains("wherre"), "{err}");
+    }
+
+    #[test]
+    fn from_str_refuses_except_in_a_nested_rule_at_any_depth() {
+        let within = |inner: &str, id: &str| {
+            let nested: String = inner.lines().map(|l| format!("    {l}\n")).collect();
+            format!(
+                "id: {id}\ndescription: d\nseverity: error\nmatch:\n  format: yaml\ncheck:\n  \
+                 extract: '[]'\n  message: m\n  nested:\n{nested}"
+            )
+        };
+        let once = within(&format!("{RULE_A}except: []\n"), "a.outer");
+        let twice = within(&once, "a.outermost");
+        for yaml in [once, twice] {
+            match RuleSet::from_str(&yaml, RuleSource::Inline) {
+                Err(ExecError::InvalidExcept { rule_id, message }) => {
+                    assert_eq!(rule_id, "a.one");
+                    assert!(message.contains("nested"), "{message}");
+                }
+                other => panic!("expected InvalidExcept, got {other:?}"),
             }
         }
     }
