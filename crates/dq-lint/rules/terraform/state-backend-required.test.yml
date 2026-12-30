@@ -1,15 +1,29 @@
 tests:
   - name: terraform block without backend fires
+    path: main.tf
     input: |
       terraform {
         required_version = ">= 1.6"
+      }
+      provider "aws" {
+        region = "us-east-1"
       }
     expected:
       violations:
         - rule: terraform.state-backend-required
           message_contains: "no backend"
+          path: main.tf
           line: 1
+  - name: terraform block without backend or provider is a module and is silent
+    path: main.tf
+    input: |
+      terraform {
+        required_version = ">= 1.6"
+      }
+    expected:
+      violations: []
   - name: terraform block with s3 backend passes
+    path: main.tf
     input: |
       terraform {
         required_version = ">= 1.6"
@@ -19,16 +33,24 @@ tests:
           region = "us-east-1"
         }
       }
+      provider "aws" {
+        region = "us-east-1"
+      }
     expected:
       violations: []
   - name: file with no terraform block at all is silent
+    path: main.tf
     input: |
+      provider "aws" {
+        region = "us-east-1"
+      }
       resource "aws_instance" "x" {
         ami = "ami-1"
       }
     expected:
       violations: []
   - name: terraform block with remote backend passes
+    path: main.tf
     input: |
       terraform {
         backend "remote" {
@@ -38,9 +60,13 @@ tests:
           }
         }
       }
+      provider "aws" {
+        region = "us-east-1"
+      }
     expected:
       violations: []
   - name: top-level attributes in place of blocks are skipped
+    path: main.tf
     input: |
       resource = "x"
       variable = 1
@@ -50,8 +76,52 @@ tests:
       provider = "x"
     expected:
       violations: []
-  - name: two terraform blocks without a backend fire
+  - name: terraform written as an attribute is no block
+    path: main.tf
     input: |
+      terraform = "x"
+      provider "aws" {
+        region = "us-east-1"
+      }
+    expected:
+      violations: []
+  - name: provider written as an attribute is no block
+    path: main.tf
+    input: |
+      provider = "x"
+      terraform {
+        required_version = ">= 1.6"
+      }
+    expected:
+      violations: []
+  - name: two terraform blocks without a backend fire
+    path: main.tf
+    input: |
+      terraform {
+        required_version = ">= 1.6"
+      }
+      terraform {
+        required_providers {
+          aws = {
+            source = "hashicorp/aws"
+          }
+        }
+      }
+      provider "aws" {
+        region = "us-east-1"
+      }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          path: main.tf
+          line: 1
+  - name: the finding is at the first terraform block and not at the top of the file
+    path: main.tf
+    input: |
+      provider "aws" {
+        region = "us-east-1"
+      }
       terraform {
         required_version = ">= 1.6"
       }
@@ -66,8 +136,10 @@ tests:
       violations:
         - rule: terraform.state-backend-required
           message_contains: "no backend"
-          line: 1
+          path: main.tf
+          line: 4
   - name: a backend in the first of two terraform blocks passes
+    path: main.tf
     input: |
       terraform {
         backend "s3" {
@@ -77,18 +149,42 @@ tests:
       terraform {
         required_version = ">= 1.6"
       }
+      provider "aws" {
+        region = "us-east-1"
+      }
+    expected:
+      violations: []
+  - name: a backend in the second of two terraform blocks passes
+    path: main.tf
+    input: |
+      terraform {
+        required_version = ">= 1.6"
+      }
+      terraform {
+        backend "s3" {
+          bucket = "tfstate"
+        }
+      }
+      provider "aws" {
+        region = "us-east-1"
+      }
     expected:
       violations: []
   - name: terraform block with a cloud block passes
+    path: main.tf
     input: |
       terraform {
         cloud {
           organization = "x"
         }
       }
+      provider "aws" {
+        region = "us-east-1"
+      }
     expected:
       violations: []
   - name: a cloud block in the second of two terraform blocks passes
+    path: main.tf
     input: |
       terraform {
         required_version = ">= 1.6"
@@ -98,19 +194,62 @@ tests:
           organization = "x"
         }
       }
+      provider "aws" {
+        region = "us-east-1"
+      }
     expected:
       violations: []
   - name: cloud written as an attribute fires
+    path: main.tf
     input: |
       terraform {
         cloud = "x"
+      }
+      provider "aws" {
+        region = "us-east-1"
       }
     expected:
       violations:
         - rule: terraform.state-backend-required
           message_contains: "no backend"
+          path: main.tf
+          line: 1
+  - name: backend written as an attribute fires
+    path: main.tf
+    input: |
+      terraform {
+        backend = "x"
+      }
+      provider "aws" {
+        region = "us-east-1"
+      }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          path: main.tf
           line: 1
   - name: terraform block with required_providers only fires
+    path: main.tf
+    input: |
+      terraform {
+        required_providers {
+          aws = {
+            source = "hashicorp/aws"
+          }
+        }
+      }
+      provider "aws" {
+        region = "us-east-1"
+      }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          path: main.tf
+          line: 1
+  - name: required_providers is no provider block
+    path: main.tf
     input: |
       terraform {
         required_providers {
@@ -120,7 +259,314 @@ tests:
         }
       }
     expected:
+      violations: []
+  - name: a backend in another file of the directory passes
+    files:
+      - path: backend.tf
+        input: |
+          terraform {
+            backend "s3" {
+              bucket = "tfstate"
+            }
+          }
+      - path: main.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+    expected:
+      violations: []
+  - name: a cloud block in another file of the directory passes
+    files:
+      - path: main.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+      - path: versions.tf
+        input: |
+          terraform {
+            cloud {
+              organization = "x"
+            }
+          }
+    expected:
+      violations: []
+  - name: a provider in another file of the directory makes it a root module
+    files:
+      - path: main.tf
+        input: |
+          resource "aws_instance" "x" {
+            ami = "ami-1"
+          }
+          terraform {
+            required_version = ">= 1.6"
+          }
+      - path: a_providers.tf
+        input: |
+          provider "aws" {
+            region = "us-east-1"
+          }
+    expected:
       violations:
         - rule: terraform.state-backend-required
           message_contains: "no backend"
+          path: main.tf
+          line: 4
+  - name: without a backend anywhere the first file by path has the one finding
+    files:
+      - path: versions.tf
+        input: |
+          terraform {
+            required_providers {
+              aws = {
+                source = "hashicorp/aws"
+              }
+            }
+          }
+      - path: main.tf
+        input: |
+          provider "aws" {
+            region = "us-east-1"
+          }
+          terraform {
+            required_version = ">= 1.6"
+          }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          path: main.tf
+          line: 4
+  - name: every directory is checked on its own
+    files:
+      - path: prod/main.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+      - path: prod/backend.tf
+        input: |
+          terraform {
+            backend "s3" {
+              bucket = "tfstate"
+            }
+          }
+      - path: stage/main.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+      - path: stage/versions.tf
+        input: |
+          terraform {
+            required_providers {
+              aws = {
+                source = "hashicorp/aws"
+              }
+            }
+          }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          path: stage/main.tf
           line: 1
+  - name: a module in a subdirectory of a root with a backend is silent
+    files:
+      - path: main.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+      - path: backend.tf
+        input: |
+          terraform {
+            backend "s3" {
+              bucket = "tfstate"
+            }
+          }
+      - path: modules/vpc/versions.tf
+        input: |
+          terraform {
+            required_providers {
+              aws = {
+                source = "hashicorp/aws"
+              }
+            }
+          }
+    expected:
+      violations: []
+  - name: a provider in the parent does not make a subdirectory a root module
+    files:
+      - path: main.tf
+        input: |
+          terraform {
+            backend "s3" {
+              bucket = "tfstate"
+            }
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+      - path: modules/vpc/versions.tf
+        input: |
+          terraform {
+            required_providers {
+              aws = {
+                source = "hashicorp/aws"
+              }
+            }
+          }
+    expected:
+      violations: []
+  - name: a backend in a subdirectory does not serve the parent
+    files:
+      - path: main.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+      - path: prod/main.tf
+        input: |
+          terraform {
+            backend "s3" {
+              bucket = "tfstate"
+            }
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          path: main.tf
+          line: 1
+  - name: an HCL file without Terraform content beside them changes nothing
+    files:
+      - path: app.hcl
+        input: |
+          job "web" {
+            type = "service"
+          }
+      - path: main.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+      - path: providers.tf
+        input: |
+          provider "aws" {
+            region = "us-east-1"
+          }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          path: main.tf
+          line: 1
+  - name: an HCL file without Terraform content beside a backend is silent
+    files:
+      - path: app.hcl
+        input: |
+          job "web" {
+            type = "service"
+          }
+      - path: main.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+      - path: versions.tf
+        input: |
+          terraform {
+            backend "s3" {
+              bucket = "tfstate"
+            }
+          }
+    expected:
+      violations: []
+  - name: directories under one parent are checked on their own
+    files:
+      - path: envs/dev/main.tf
+        input: |
+          terraform {
+            backend "s3" {
+              bucket = "tfstate"
+            }
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+      - path: envs/prod/main.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+    expected:
+      violations:
+        - rule: terraform.state-backend-required
+          message_contains: "no backend"
+          path: envs/prod/main.tf
+          line: 1
+  - name: a provider in the dependency lock file does not make a module a root
+    files:
+      - path: versions.tf
+        input: |
+          terraform {
+            required_version = ">= 1.6"
+          }
+      - path: .terraform.lock.hcl
+        input: |
+          provider "registry.terraform.io/hashicorp/aws" {
+            version = "5.0.0"
+          }
+    expected:
+      violations: []
+  - name: a Terragrunt file beside a root with a backend is silent
+    files:
+      - path: root/main.tf
+        input: |
+          terraform {
+            backend "s3" {
+              bucket = "tfstate"
+            }
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+      - path: live/terragrunt.hcl
+        input: |
+          terraform {
+            source = "../root"
+          }
+          provider "aws" {
+            region = "us-east-1"
+          }
+    expected:
+      violations: []

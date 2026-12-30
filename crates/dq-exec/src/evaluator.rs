@@ -24,6 +24,9 @@
 //! 6. Exceptions: a violation an `except` entry covers goes to
 //!    [`Evaluation::suppressed`] instead of the diagnostics.
 //!
+//! A rule over several files ([`Check::Collect`]) is left out: one document
+//! is only a part of what it checks. [`Evaluator::run_facts`] runs those.
+//!
 //! ## Position metadata
 //!
 //! Phase 2 of `add-ir-foundation` switched the evaluator to take a
@@ -69,6 +72,7 @@ use crate::error::{ExecError, Result};
 use crate::exceptions::{
     CompiledException, ExceptionRun, ExceptionUse, SuppressedFinding, compile_exceptions,
 };
+use crate::over_files::{CompiledCollect, RunFacts, compile_collect};
 use crate::rule::{Check, Rule};
 use crate::ruleset::{RuleSet, RuleSource};
 use crate::schema_check::{
@@ -109,6 +113,22 @@ pub enum RuleErrorStage {
         /// The place of the entry in the list, from 1.
         number: usize,
     },
+    /// The `match.filter` of a source of a rule over several files raised;
+    /// the rule does not run. The error names the source.
+    CollectFilter {
+        /// The place of the source under `collect`, from 1.
+        number: usize,
+    },
+    /// The `jq` of a source of a rule over several files raised; the rule
+    /// does not run. The error names the source.
+    CollectJq {
+        /// The place of the source under `collect`, from 1.
+        number: usize,
+    },
+    /// The `check.jq` of a rule over several files raised, or gave a violation
+    /// that is at no place of a file of the run. The error is about no one
+    /// file, and the rule reports nothing.
+    CollectedCheck,
 }
 
 impl RuleErrorStage {
@@ -122,17 +142,25 @@ impl RuleErrorStage {
             Self::LocFile => "loc.file",
             Self::LocLine => "loc.line",
             Self::ExceptWhere { .. } => "except.where",
+            Self::CollectFilter { .. } => "collect.match.filter",
+            Self::CollectJq { .. } => "collect.jq",
+            Self::CollectedCheck => "check.jq",
         }
     }
 
     /// Whether the rule did not run on the document, so that its findings
-    /// may be missing: `match.filter` and `check.jq`. A `loc.file` or
+    /// may be missing: `match.filter` and `check.jq`, and every expression
+    /// of a rule over several files, which then runs on none. A `loc.file` or
     /// `loc.line` that raises only moves a finding, and an `except.where`
     /// comes after the check.
     #[must_use]
     pub fn skips_rule(self) -> bool {
         match self {
-            Self::MatchFilter | Self::CheckJq => true,
+            Self::MatchFilter
+            | Self::CheckJq
+            | Self::CollectFilter { .. }
+            | Self::CollectJq { .. }
+            | Self::CollectedCheck => true,
             Self::LocFile | Self::LocLine | Self::ExceptWhere { .. } => false,
         }
     }
@@ -153,6 +181,9 @@ impl RuleErrorStage {
             Self::LocFile => "falling back to file under check",
             Self::LocLine => "defaulting to line 1",
             Self::ExceptWhere { .. } => "the entry does not cover the finding",
+            Self::CollectFilter { .. } | Self::CollectJq { .. } | Self::CollectedCheck => {
+                "the rule reports nothing"
+            }
         }
     }
 }
@@ -161,8 +192,10 @@ impl std::fmt::Display for RuleErrorStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.field())?;
         match self {
-            // A rule may have many entries.
-            Self::ExceptWhere { number } => write!(f, " #{number}"),
+            // A rule may have many entries, and many sources.
+            Self::ExceptWhere { number }
+            | Self::CollectFilter { number }
+            | Self::CollectJq { number } => write!(f, " #{number}"),
             _ => Ok(()),
         }
     }
@@ -222,6 +255,10 @@ impl std::fmt::Display for RuleError {
 /// of the files is what kept a rule that checked nothing from checking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleReach {
+    /// The rule is one over several files, which no document alone can say
+    /// anything of: [`crate::RunFacts::evaluate`] does. A source of such a
+    /// rule reaches one of the variants below.
+    OverFiles,
     /// The document's format is not in `match.format`.
     OtherFormat,
     /// `match.glob` does not match the file.
@@ -435,6 +472,8 @@ pub(crate) enum CompiledCheck {
     /// inner rule plus the compiled `extract` jq filter; the runtime
     /// arm dispatches into [`crate::composite::run_composite`].
     Composite(Box<CompiledCompositeCheck>),
+    /// A check over several files, run by [`RunFacts`].
+    Collect(CompiledCollect),
 }
 
 impl std::fmt::Debug for CompiledCheck {
@@ -452,6 +491,7 @@ impl std::fmt::Debug for CompiledCheck {
                 .debug_struct("Composite")
                 .field("message_prefix", &c.message_prefix)
                 .finish_non_exhaustive(),
+            Self::Collect(c) => f.debug_tuple("Collect").field(c).finish(),
         }
     }
 }
@@ -505,9 +545,11 @@ impl CompiledRule {
 
     /// The gate that keeps the rule off the file at `path` whatever is in
     /// it — `match.format`, then `match.glob` — or `None` when both let it
-    /// through.
+    /// through. A rule over several files stops here, whatever the file is.
     fn closed_to_file(&self, path: &Utf8Path, format_name: &str) -> Option<RuleReach> {
-        if !self.rule.match_.format.iter().any(|f| f == format_name) {
+        if matches!(self.check, CompiledCheck::Collect(_)) {
+            Some(RuleReach::OverFiles)
+        } else if !self.rule.match_.format.iter().any(|f| f == format_name) {
             Some(RuleReach::OtherFormat)
         } else if !self.glob_admits(path) {
             Some(RuleReach::GlobMissed)
@@ -638,6 +680,10 @@ impl Evaluator {
     /// returns those errors instead. The findings an `except` entry covers are
     /// not among the diagnostics; [`Evaluator::evaluate_logging`] returns
     /// them too.
+    ///
+    /// A rule over several files ([`Check::Collect`]) does not run here, nor
+    /// in any other call for one document: `ir` is only a part of what it
+    /// checks. [`Evaluator::run_facts`] is how it runs.
     #[must_use]
     pub fn evaluate_file(
         &self,
@@ -663,6 +709,13 @@ impl Evaluator {
     ) -> Evaluation {
         let evaluation = Evaluation::logging(LoggedRuleErrors::All);
         self.evaluate_into(evaluation, path, Some(path), ir, format_name)
+    }
+
+    /// Start a run of the rules over several files, which none of the calls
+    /// for one document runs ([`RuleReach::OverFiles`]): give the returned
+    /// value every file of the run, then ask it for the findings.
+    pub fn run_facts(&self) -> RunFacts<'_> {
+        RunFacts::new(&self.rules)
     }
 
     /// How far each rule gets on the file at `path` before a document of it
@@ -951,6 +1004,14 @@ fn compile_check(
             )?;
             Ok(CompiledCheck::Composite(Box::new(compiled)))
         }
+        Check::Collect {
+            sources,
+            jq,
+            message,
+        } => {
+            let compiled = compile_collect(&rule.id, sources, jq, message, cache)?;
+            Ok(CompiledCheck::Collect(compiled))
+        }
     }
 }
 
@@ -1028,6 +1089,8 @@ pub(crate) fn evaluate_one_rule_at_depth(
             exceptions,
             out,
         ),
+        // `closed_to_file` has returned already.
+        CompiledCheck::Collect(_) => RuleReach::OverFiles,
     }
 }
 
@@ -1286,68 +1349,11 @@ fn resolve_loc_position(
     errors: &mut Evaluation,
 ) -> (u32, u32) {
     // Step 1: loc.pointer.
-    if let Some(engine) = rule.loc_pointer_engine.as_ref() {
-        match engine.run_value(violation) {
-            Ok(out) => {
-                if let Some(first) = out.first() {
-                    if let dq_core::Value::String(s) = first
-                        && !s.is_empty()
-                    {
-                        match Pointer::parse(s) {
-                            Ok(pointer) => match ir.line_col_for(&pointer) {
-                                Some((line, col)) => {
-                                    tracing::trace!(
-                                        rule_id = %rule.rule.id,
-                                        pointer = %s,
-                                        line,
-                                        col,
-                                        "loc.pointer resolved span via Ir::line_col_for",
-                                    );
-                                    return (line, col);
-                                }
-                                None => {
-                                    tracing::trace!(
-                                        rule_id = %rule.rule.id,
-                                        pointer = %s,
-                                        "loc.pointer parsed but no span on Ir; falling through",
-                                    );
-                                }
-                            },
-                            Err(err) => {
-                                tracing::trace!(
-                                    rule_id = %rule.rule.id,
-                                    pointer = %s,
-                                    error = %err,
-                                    "loc.pointer output failed to parse; falling through",
-                                );
-                            }
-                        }
-                    } else {
-                        tracing::trace!(
-                            rule_id = %rule.rule.id,
-                            "loc.pointer first output was not a non-empty string; falling through",
-                        );
-                    }
-                } else {
-                    tracing::trace!(
-                        rule_id = %rule.rule.id,
-                        "loc.pointer produced empty output stream; falling through",
-                    );
-                }
-            }
-            Err(err) => {
-                // Runtime errors here are normal fall-through territory
-                // (the violation may not have the field the expression
-                // expects). Logged at `trace!` rather than `warn!` to
-                // avoid noise; the legacy `loc.line` warning policy is
-                // preserved below for backward compatibility.
-                tracing::trace!(
-                    rule_id = %rule.rule.id,
-                    error = %err,
-                    "loc.pointer raised a runtime error; falling through",
-                );
-            }
-        }
+    if let Some(engine) = rule.loc_pointer_engine.as_ref()
+        && let Some(position) =
+            pointer_position(engine, &rule.rule.id, "loc.pointer", ir, violation)
+    {
+        return position;
     }
 
     // Step 2: loc.line (M8 legacy path).
@@ -1375,6 +1381,79 @@ fn resolve_loc_position(
     // Step 3: default — the top of the file, or of the document for one
     // document of a stream.
     ir.origin_line_col()
+}
+
+/// The `(line, col)` of the place in `ir` that `engine`, the expression
+/// `field` of the rule `rule_id`, points to from `value`. `None` when it
+/// raises, gives no pointer, or gives one without a position, each with a
+/// `trace` line.
+pub(crate) fn pointer_position(
+    engine: &JqEngine,
+    rule_id: &str,
+    field: &str,
+    ir: &dq_core::Ir<'_>,
+    value: &dq_core::Value,
+) -> Option<(u32, u32)> {
+    let out = match engine.run_value(value) {
+        Ok(out) => out,
+        Err(err) => {
+            // Runtime errors here are normal fall-through territory (the
+            // value may not have the field the expression expects). Logged
+            // at `trace!` rather than `warn!` to avoid noise; the legacy
+            // `loc.line` warns for backward compatibility.
+            tracing::trace!(
+                rule_id = %rule_id,
+                error = %err,
+                "{field} raised a runtime error; falling through",
+            );
+            return None;
+        }
+    };
+    let text = match out.first() {
+        Some(dq_core::Value::String(text)) if !text.is_empty() => text,
+        Some(_) => {
+            tracing::trace!(
+                rule_id = %rule_id,
+                "{field} first output was not a non-empty string; falling through",
+            );
+            return None;
+        }
+        None => {
+            tracing::trace!(
+                rule_id = %rule_id,
+                "{field} produced empty output stream; falling through",
+            );
+            return None;
+        }
+    };
+    let pointer = match Pointer::parse(text) {
+        Ok(pointer) => pointer,
+        Err(err) => {
+            tracing::trace!(
+                rule_id = %rule_id,
+                pointer = %text,
+                error = %err,
+                "{field} output failed to parse; falling through",
+            );
+            return None;
+        }
+    };
+    let position = ir.line_col_for(&pointer);
+    match position {
+        Some((line, col)) => tracing::trace!(
+            rule_id = %rule_id,
+            pointer = %text,
+            line,
+            col,
+            "{field} resolved span via Ir::line_col_for",
+        ),
+        None => tracing::trace!(
+            rule_id = %rule_id,
+            pointer = %text,
+            "{field} parsed but no span on Ir; falling through",
+        ),
+    }
+    position
 }
 
 #[cfg(test)]

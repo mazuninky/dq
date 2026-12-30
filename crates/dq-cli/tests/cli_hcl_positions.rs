@@ -233,8 +233,35 @@ fn state_backend_required_points_at_the_first_terraform_block() {
 }
 terraform {
 }
+provider "aws" {}
 "#,
     );
+}
+
+/// Without `--rules`: the backend may be in any file of the directory that
+/// the run was given.
+#[test]
+fn state_backend_required_looks_for_the_backend_in_every_file_of_the_directory() {
+    let files = [
+        (
+            "main.tf",
+            "provider \"aws\" {}\nterraform {\n  required_version = \"1\"\n}\n",
+        ),
+        ("backend.tf", "terraform {\n  backend \"s3\" {}\n}\n"),
+    ];
+    let id = "terraform.state-backend-required";
+    let lint = |args: &[&str]| {
+        let (code, mut found) = run(&files, args);
+        // The other rules bound to HCL files have findings of their own.
+        found.retain(|f| f.rule == id);
+        (code, found)
+    };
+
+    assert_eq!(
+        lint(&["lint", "main.tf"]),
+        (0, findings("main.tf", id, &[(2, 1)])),
+    );
+    assert_eq!(lint(&["lint", "main.tf", "backend.tf"]), (0, vec![]));
 }
 
 #[test]

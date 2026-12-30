@@ -25,6 +25,9 @@ pub(crate) mod exceptions;
 pub mod fixer;
 /// `--rules` resolution and implicit auto-binding — `RuleLoader::resolve`.
 pub mod loader;
+/// Rules over several files — `RunFacts` gathers their facts file by file and
+/// runs their checks once.
+pub mod over_files;
 /// Parsed rule schema — `Rule`, `RuleMatch`, [`Check`], `RuleLoc`.
 pub mod rule;
 /// The files of a rule directory — the walk, and rule or fixture by name.
@@ -48,8 +51,12 @@ pub use evaluator::{Evaluation, Evaluator, RuleError, RuleErrorStage, RuleReach}
 pub use exceptions::{ExceptionUse, SuppressedFinding};
 pub use fixer::{FixOutcome, Fixer};
 pub use loader::{LoaderArgs, RuleLoader};
-pub use rule::{Check, Rule, RuleCheck, RuleException, RuleFix, RuleLoc, RuleMatch, SchemaNotes};
+pub use over_files::{FileFacts, MissingFacts, RunError, RunEvaluation, RunFacts, RunOutcome};
+pub use rule::{
+    Check, CollectSource, Rule, RuleCheck, RuleException, RuleFix, RuleLoc, RuleMatch, SchemaNotes,
+};
 pub use ruleset::{RuleSet, RuleSource};
 pub use test_runner::{
-    ExpectedOutcome, ExpectedViolation, RuleTestCase, RuleTestFile, RuleTester, TestOutcome,
+    ExpectedOutcome, ExpectedViolation, RuleTestCase, RuleTestFile, RuleTestInput, RuleTester,
+    TestOutcome,
 };

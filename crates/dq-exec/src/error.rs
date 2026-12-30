@@ -109,6 +109,18 @@ pub enum ExecError {
         message: String,
     },
 
+    /// A rule with `check.collect` cannot be one: `collect` has no `jq` beside
+    /// it or no source, the rule has a key that only a rule on one document
+    /// takes, or it is a `nested:` rule.
+    #[error("rule {rule_id}: {message}")]
+    InvalidCollect {
+        /// The `id:` field of the offending rule; of the outermost one for a
+        /// `nested:` rule.
+        rule_id: String,
+        /// What is wrong with it.
+        message: &'static str,
+    },
+
     /// I/O failure reading a rule file or directory entry. Distinct from
     /// `dq_core::Error::Io` because the failing artifact is a *rule*
     /// source — the exit-code mapper can route this differently.
@@ -167,7 +179,7 @@ pub enum ExecError {
 
     /// M11 Phase 3: rule `check` block contains more than one of the
     /// mutually-exclusive variants (`jq`, `schema`, `schema_file`,
-    /// `extract`+`nested`). `present_fields` lists the offending field
+    /// `extract`+`nested`, `collect`+`jq`). `present_fields` lists the offending field
     /// names so the CLI can render an actionable error.
     #[error("rule {rule_id} check has mutually exclusive fields: {}", present_fields.join(", "))]
     CheckMutuallyExclusive {
@@ -177,10 +189,13 @@ pub enum ExecError {
         present_fields: Vec<String>,
     },
 
-    /// M11 Phase 3: rule `check` block declares none of the four
-    /// variants. The block must contain at least one of `jq`, `schema`,
-    /// `schema_file`, or `extract`+`nested`.
-    #[error("rule {rule_id} check is empty (need one of jq, schema, schema_file, extract+nested)")]
+    /// M11 Phase 3: rule `check` block declares none of the
+    /// variants. The block must contain one of `jq`, `schema`,
+    /// `schema_file`, `extract`+`nested`, or `collect`+`jq`.
+    #[error(
+        "rule {rule_id} check is empty (need one of jq, schema, schema_file, extract+nested, \
+         collect+jq)"
+    )]
     CheckMissing {
         /// The `id:` field of the offending rule.
         rule_id: String,
@@ -306,6 +321,7 @@ impl ExecError {
             Self::NoFormat { .. } => "no_format",
             Self::UnknownFormat { .. } => "unknown_format",
             Self::InvalidExcept { .. } => "invalid_except",
+            Self::InvalidCollect { .. } => "invalid_collect",
             Self::Io { .. } => "io",
             Self::TestFixture { .. } => "test_fixture",
             Self::GlobCompile { .. } => "glob_compile",

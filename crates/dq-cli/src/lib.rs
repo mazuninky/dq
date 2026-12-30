@@ -472,6 +472,7 @@ fn terminal_message(err: &(dyn std::error::Error + 'static)) -> String {
             X::RuleCompile { rule_id, .. }
             | X::NoFormat { rule_id }
             | X::InvalidExcept { rule_id, .. }
+            | X::InvalidCollect { rule_id, .. }
             | X::GlobCompile { rule_id, .. }
             | X::FixApply { rule_id, .. }
             | X::CheckMutuallyExclusive { rule_id, .. }

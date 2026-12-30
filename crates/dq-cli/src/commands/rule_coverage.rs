@@ -7,6 +7,9 @@
 //! counts go into the data formats ([`RuleCoverage::counts`]) and, at info
 //! level, to stderr ([`RuleCoverage::log`]).
 //!
+//! A rule over several files says itself, after the last file, how many it
+//! checked, or why it did not run ([`RuleCoverage::record_run`]).
+//!
 //! Under `--require-used` a rule that checked no file is a [`RULE_ID`] result
 //! of a structured report and a line on stderr ([`UnusedRules`]), and the
 //! run's error is [`UnusedRuleFail`] (exit 3).
@@ -15,7 +18,10 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::{Entry, HashMap};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use dq_exec::{Diagnostic, Rule, RuleReach, RuleSource, Severity};
+use dq_exec::{
+    Check, Diagnostic, MissingFacts, Rule, RuleMatch, RuleReach, RuleSource, RunOutcome, Severity,
+};
+use indexmap::IndexMap;
 
 use crate::error::{InvalidInput, UnusedRuleFail};
 
@@ -99,6 +105,9 @@ struct Tally<'a> {
     /// A file that does not parse passed the rule's format and glob: whether
     /// the rule checks it is not known, and the run fails on the file.
     unparsed: bool,
+    /// What became of a rule over several files, once the last file is read.
+    /// Its `files` say nothing of it.
+    over_files: Option<RunOutcome>,
 }
 
 impl Tally<'_> {
@@ -120,39 +129,137 @@ impl Tally<'_> {
 
     /// How many files the rule checked.
     fn checked(&self) -> usize {
-        self.files.get(&RuleReach::Checked).copied().unwrap_or(0)
+        match &self.over_files {
+            Some(RunOutcome::Checked { files }) => *files,
+            Some(RunOutcome::Raised | RunOutcome::NotRun(_)) => 0,
+            None => self.files.get(&RuleReach::Checked).copied().unwrap_or(0),
+        }
+    }
+
+    /// Why the source `name` of a rule over several files got no document:
+    /// `reach` is the gate that closed last, on `count` files.
+    fn source_reason(&self, name: &str, reach: RuleReach, count: usize) -> Option<String> {
+        let Check::Collect { sources, .. } = &self.rule.check else {
+            return None;
+        };
+        let reason = gate_reason(&sources.get(name)?.match_, reach, count)?;
+        Some(format!("source '{name}': {reason}"))
+    }
+
+    /// The sources of a rule over several files that got no document, and
+    /// why; empty when each has one, or the rule is of another kind.
+    fn sources_without_file(&self) -> Vec<String> {
+        let Some(RunOutcome::NotRun(missing)) = &self.over_files else {
+            return Vec::new();
+        };
+        let reasons = missing.iter().filter_map(|missing| match missing {
+            MissingFacts::NoFile {
+                source,
+                reach,
+                files,
+            } => self.source_reason(source, *reach, *files),
+            _ => None,
+        });
+        reasons.collect()
+    }
+
+    /// The files that kept a rule over several files from running, each once,
+    /// with what is wrong with it. A file a source raised on is left out
+    /// unless `rule_errors_allowed`: the error line of the run names it. One
+    /// that does not parse is left out unless the run has `several` files: the
+    /// parse error of a lone file says it all.
+    fn files_not_gathered(
+        &self,
+        rule_errors_allowed: bool,
+        several: bool,
+    ) -> IndexMap<&Utf8Path, &'static str> {
+        let mut files = IndexMap::new();
+        if let Some(RunOutcome::NotRun(missing)) = &self.over_files {
+            for missing in missing {
+                let (file, wrong) = match missing {
+                    MissingFacts::NoFile { .. } => continue,
+                    MissingFacts::Unparsed { file, .. } if several => (file, "does not parse"),
+                    MissingFacts::Unparsed { .. } => continue,
+                    MissingFacts::Raised { file, .. } if rule_errors_allowed => {
+                        (file, "made it raise")
+                    }
+                    MissingFacts::Raised { .. } => continue,
+                    MissingFacts::NotAdded { file, .. } => (file, "was not read"),
+                };
+                files.entry(file.as_path()).or_insert(wrong);
+            }
+        }
+        files
+    }
+
+    /// [`Self::unused_reason`] for a rule over several files with `outcome`.
+    fn run_unused_reason(&self, outcome: &RunOutcome, rule_errors_allowed: bool) -> Option<String> {
+        let missing = match outcome {
+            RunOutcome::Checked { .. } => return None,
+            RunOutcome::Raised => {
+                return rule_errors_allowed.then(|| "its check.jq raised".to_owned());
+            }
+            RunOutcome::NotRun(missing) => missing,
+        };
+        let mut reasons = self.sources_without_file();
+        for missing in missing {
+            reasons.extend(match missing {
+                MissingFacts::Raised { source, file } if rule_errors_allowed => {
+                    Some(format!("source '{source}': it raised on '{file}'"))
+                }
+                MissingFacts::NotAdded { source, file } => {
+                    Some(format!("source '{source}': '{file}' was not read"))
+                }
+                MissingFacts::Raised { .. }
+                | MissingFacts::Unparsed { .. }
+                | MissingFacts::NoFile { .. } => None,
+            });
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
     /// Why the rule checked no file, or `None` when it did check one or the
     /// run already fails on the reason: a file that does not parse, a rule
     /// error (unless `rule_errors_allowed`), a composite's own finding.
     fn unused_reason(&self, rule_errors_allowed: bool) -> Option<String> {
+        if let Some(outcome) = &self.over_files {
+            return self.run_unused_reason(outcome, rule_errors_allowed);
+        }
         if self.unparsed {
             return None;
         }
         // The greatest reach is the gate that closed last.
         let (reach, count) = self.files.last_key_value()?;
-        Some(match reach {
-            RuleReach::OtherFormat => format!(
-                "none of the {count} file(s) is of its format ({})",
-                self.rule.match_.format.join(", ")
-            ),
-            RuleReach::GlobMissed => format!(
-                "match.glob '{}' matched none of the {count} file(s) of its format",
-                self.rule.match_.glob.as_deref().unwrap_or_default()
-            ),
-            RuleReach::NoDocument => {
-                format!("the {count} file(s) of its format and glob hold no document to check")
-            }
-            RuleReach::FilteredOut => {
-                format!("match.filter let none of {count} file(s) through")
-            }
-            RuleReach::Raised if rule_errors_allowed => {
-                format!("it raised on all {count} file(s) it ran on")
-            }
-            RuleReach::Raised | RuleReach::ExtractFailed | RuleReach::Checked => return None,
-        })
+        if *reach == RuleReach::Raised && rule_errors_allowed {
+            return Some(format!("it raised on all {count} file(s) it ran on"));
+        }
+        gate_reason(&self.rule.match_, *reach, *count)
     }
+}
+
+/// What to say of `match_`, a gate of which closed on `count` files; `None`
+/// when `reach` is past them.
+fn gate_reason(match_: &RuleMatch, reach: RuleReach, count: usize) -> Option<String> {
+    Some(match reach {
+        RuleReach::OtherFormat => format!(
+            "none of the {count} file(s) is of its format ({})",
+            match_.format.join(", ")
+        ),
+        RuleReach::GlobMissed => format!(
+            "match.glob '{}' matched none of the {count} file(s) of its format",
+            match_.glob.as_deref().unwrap_or_default()
+        ),
+        RuleReach::NoDocument => {
+            format!("the {count} file(s) of its format and glob hold no document to check")
+        }
+        RuleReach::FilteredOut => {
+            format!("match.filter let none of {count} file(s) through")
+        }
+        RuleReach::OverFiles
+        | RuleReach::Raised
+        | RuleReach::ExtractFailed
+        | RuleReach::Checked => return None,
+    })
 }
 
 /// The count of one run, a line per loaded rule, in load order.
@@ -178,6 +285,7 @@ impl<'a> RuleCoverage<'a> {
                 source,
                 files: BTreeMap::new(),
                 unparsed: false,
+                over_files: None,
             })
             .collect();
         Self {
@@ -219,6 +327,17 @@ impl<'a> RuleCoverage<'a> {
         self.record(file, reach);
     }
 
+    /// Add the `outcome` of the rule over several files that is the
+    /// `rule`th of the run.
+    pub(crate) fn record_run(&mut self, rule: usize, outcome: RunOutcome) {
+        self.rules[rule].over_files = Some(outcome);
+    }
+
+    /// Where the `rule`th rule of the run is from ([`source_path`]).
+    pub(crate) fn source_path(&self, rule: usize, cwd: &Utf8Path) -> Option<Utf8PathBuf> {
+        source_path(&self.rules[rule].source, cwd)
+    }
+
     /// `[{ "id", "files" }]`: the files each rule checked.
     pub(crate) fn counts(&self) -> serde_json::Value {
         self.rules
@@ -236,6 +355,29 @@ impl<'a> RuleCoverage<'a> {
                 files = tally.checked(),
                 "files checked by rule",
             );
+        }
+    }
+
+    /// Say on stderr why each rule over several files that did not run did
+    /// not. That no file is there for a source may well be right: a line at
+    /// info level (`-v`). A file the rule needed and did not get may hide a
+    /// finding: a line each at warn level, but for one the run reports as an
+    /// error.
+    pub(crate) fn log_not_run(&self, rule_errors_allowed: bool) {
+        for tally in &self.rules {
+            let rule_id = &tally.rule.id;
+            let reasons = tally.sources_without_file();
+            if !reasons.is_empty() {
+                tracing::info!(rule_id = %rule_id, reason = %reasons.join("; "), "rule did not run");
+            }
+            for (file, wrong) in tally.files_not_gathered(rule_errors_allowed, self.files.len() > 1)
+            {
+                tracing::warn!(
+                    rule_id = %rule_id,
+                    file = %file,
+                    "rule over several files did not run: a file it needs {wrong}",
+                );
+            }
         }
     }
 
@@ -451,6 +593,58 @@ mod tests {
         let matched = FileReach::before_documents(vec![RuleReach::NoDocument]);
         coverage.record_unparsed(Utf8Path::new("jobs/a.yaml"), matched);
         assert_eq!(message(&coverage, false), None);
+    }
+
+    /// The rule `t.r` over several files, whose sources `a` and `b` read yaml
+    /// files, `b` those of `jobs/`.
+    fn rule_over_files() -> RuleSet {
+        let yaml = "{id: t.r, description: d, severity: error, check: {collect: \
+                    {a: {match: {format: yaml}, jq: .}, \
+                    b: {match: {format: yaml, glob: 'jobs/*'}, jq: .}}, jq: empty, message: m}}";
+        RuleSet::from_str(yaml, RuleSource::Local("/w/rules.yml".into())).expect("rule")
+    }
+
+    #[test]
+    fn a_rule_over_several_files_says_itself_what_it_checked() {
+        let set = rule_over_files();
+        let no_file = MissingFacts::NoFile {
+            source: "b".to_owned(),
+            reach: RuleReach::GlobMissed,
+            files: 12,
+        };
+        let (source, file) = ("a".to_owned(), Utf8PathBuf::from("x.yaml"));
+        let unparsed = MissingFacts::Unparsed {
+            source: source.clone(),
+            file: file.clone(),
+        };
+        let raised = MissingFacts::Raised { source, file };
+        let glob = "source 'b': match.glob 'jobs/*' matched none of the 12 file(s) of its format";
+        let not_run = |missing: &[&MissingFacts]| {
+            RunOutcome::NotRun(missing.iter().map(|one| (*one).clone()).collect())
+        };
+        // The files checked, then the reason without and with
+        // `--allow-rule-errors`.
+        for (outcome, files, reason, allowed) in [
+            (RunOutcome::Checked { files: 3 }, 3, None, None),
+            (RunOutcome::Raised, 0, None, Some("its check.jq raised")),
+            (not_run(&[&no_file]), 0, Some(glob), Some(glob)),
+            (not_run(&[&unparsed]), 0, None, None),
+            (not_run(&[&unparsed, &no_file]), 0, Some(glob), Some(glob)),
+            (
+                not_run(&[&raised]),
+                0,
+                None,
+                Some("source 'a': it raised on 'x.yaml'"),
+            ),
+        ] {
+            let mut coverage = covered(&set, &[&[RuleReach::OverFiles]]);
+            coverage.record_run(0, outcome.clone());
+            assert_eq!(coverage.counts()[0]["files"], files, "{outcome:?}");
+            for (reason, flag) in [(reason, false), (allowed, true)] {
+                let expected = reason.map(|why| format!("rule 't.r' checked no file: {why}"));
+                assert_eq!(message(&coverage, flag), expected, "{outcome:?} {flag}");
+            }
+        }
     }
 
     #[test]

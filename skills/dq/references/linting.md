@@ -66,7 +66,7 @@ references:
   - https://kubernetes.io/docs/concepts/containers/images/#image-names
 ```
 
-The `check:` field is a `oneOf` over four kinds:
+The `check:` field is a `oneOf` over five kinds:
 
 1. **`jq`** — embedded jq (jaq dialect). **Every value it emits is one violation** — `true`, `false` and `null` included — so emit only the failures (`select(...)`) and nothing when the file passes. An array is one violation; emit its items (`.[]`) for one each. `loc.pointer` turns an emitted value into the location.
 2. **`schema`** — inline JSON Schema 2020-12. Every `$ref` is internal (HTTP / file `$ref` rejected at compile time).
@@ -76,6 +76,26 @@ The `check:` field is a `oneOf` over four kinds:
    - Each item is reparsed as the inner `format` and run through a `nested:` rule (referenced by id).
    - Recursion bounded at depth 4. Inner-format parse failures emit `<outer-id>.parse-failed`.
    - Inline-position spans for nested diagnostics live in `Provenance::Original.inline_offset`.
+5. **`collect` + `jq`** — a rule over several files (a name taken twice, a reference that leads nowhere, a directory that lacks something); it has no `match`, `loc` or `fix` at the top:
+
+   ```yaml
+   check:
+     collect:
+       jobs:   { match: { format: hcl, glob: 'jobs/**' }, jq: '.job // {} | keys[]' }
+       routes:
+         match: { format: yaml, glob: routes.yml }
+         jq: '.routes // [] | to_entries[] | {idx: .key, job: .value.job}'
+         pointer: '"/routes/\(.idx)/job"'   # where the fact stands
+     jq: |
+       [.jobs[].value] as $known
+       | .routes[] | select(.value.job as $job | $known | index([$job]) | not)
+     message: "route leads to '{{ .value.job }}', which no job file defines"
+   ```
+
+   - The `jq` gets one array per source, of `{file, dir, line, col, value}`; a violation is reported at its `file`, `line`, `col`, so pass an item on. `group_by(.dir)` gives a check per directory.
+   - It runs only when every source got a file and none of those failed to parse or raised; `--require-used` makes a source without a file an error.
+   - Run it over all the files, not over the changed ones a pre-commit hook passes (`pass_filenames: false`).
+   - A fixture case gives `files: [{path, input}]` in place of `input`.
 
 Reference composite rule: `@std/markdown/code-blocks-yaml-valid`. The `@std/jsonschema/*` rules are schema rules (`schema` / `schema_file`).
 

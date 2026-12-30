@@ -345,14 +345,14 @@ How error kinds map (from `exit_code_for_error`):
 - `dq_exec::ExecError`: `parse`, `rule_compile`, `glob_compile`,
   `check_mutually_exclusive`, `check_missing`, `composite_incomplete`,
   `schema_compile`, `schema_file_absolute_path`,
-  `schema_file_escapes_rule_dir`, `unknown_format`, `no_format`, `fix_apply` →
-  3; `unknown_rule`, `no_rules`, `not_a_directory`, `test_fixture` → 6; `io` →
+  `schema_file_escapes_rule_dir`, `unknown_format`, `no_format`,
+  `invalid_except`, `invalid_collect`, `fix_apply` → 3; `unknown_rule`, `no_rules`, `not_a_directory`, `test_fixture` → 6; `io` →
   5; `composite_extract_not_array`,
   `composite_extract_malformed`, `composite_extract_unknown_format`,
   `composite_depth_exceeded` → 1.
 - `dq_plugin::PluginError`: see [../plugin-abi.md](../plugin-abi.md).
-- CLI markers: lint error findings → 4, rule errors → 3, `--strict` warnings →
-  1, `--check` pending → 1, bulk partial failure → 7, `--doc` out of range → 2.
+- CLI markers: lint error findings → 4; rule errors, unused rules, unused
+  exceptions → 3; `--strict` warnings → 1, `--check` pending → 1, bulk partial failure → 7, `--doc` out of range → 2.
 
 ## Completions and man pages
 

@@ -59,7 +59,7 @@ id: org.no-debug-images          # required; <namespace>.<kebab-name> by convent
 description: |                   # required; shown by `dq explain`
   Debug and nightly images must not reach the cluster.
 severity: error                  # required; error | warn | info
-match:                           # required
+match:                           # required, but for a rule over several files
   format: yaml                   # required; a format name or a list: [yaml, json]
   filter: '.kind == "Pod"'       # optional jq; the rule applies when the first output is truthy
   glob: 'k8s/**/*.yaml'          # optional; matched against the path as the run names it
@@ -102,6 +102,10 @@ every rule in declaration order:
 5. **Diagnostic**: render the message, resolve the position, attach
    severity, references and fix payload.
 
+A rule over [several files](rule-checks.md#several-files-collect--jq) gathers its
+facts during this pass and is checked once, after the last file; its findings come
+after those of the other rules.
+
 The result is deterministic: rule declaration order, then the order of the
 violation stream (for composite rules: extract item order, then the nested
 rule's own order).
@@ -136,6 +140,10 @@ A failed file outranks a rule error in `fix --continue-on-error` (exit 7). A
 check or the document start: it stays a warning. `dq test` fails a case whose
 rule raises. In the library, `Evaluator::evaluate` returns the errors beside the
 diagnostics.
+
+In a rule over [several files](rule-checks.md#several-files-collect--jq) a source that
+raises is reported so, on its file, and the rule does not run at all. Its final
+`check.jq` is about no single file: that result is placed at the rule file.
 
 An [`except`](#exceptions) `where` that raises is reported the same way under
 `except.where #N`, and accepted by the same flag, but the rule did run: only the
@@ -384,13 +392,29 @@ tests:
     expected: { violations: [] }
 ```
 
+`files` takes the place of `input`, `path` and `format` for a rule over
+[several files](rule-checks.md#several-files-collect--jq). An ordinary rule checks each
+of them on its own. An expected violation may name the `path` it is in:
+
+```yaml
+tests:
+  - name: a route to a job that is not there
+    files:
+      - { path: jobs/api.hcl, input: 'job "api" {}' }
+      - { path: routes.yml, input: 'routes: [{ job: web }]' }
+    expected:
+      violations: [{ rule: org.route-has-job, path: routes.yml }]
+```
+
 The input is read as `format`; without it, as the format the name of `path`
 implies; else as the first of the rule's `match.format`. A case that would pass
 without testing anything is an error (`ERROR`):
 
 - it has no `path`, and a rule that takes its format has a `match.glob`, its own
   or a nested rule's;
-- it has a `path`, and no rule of the file takes its format.
+- it has a `path`, and no rule of the file takes its format;
+- it has neither `path` nor `files`, and a rule of the file is one over several files;
+- a source of such a rule got none of the case's `files`.
 
 The summary line reads `summary: N passed, F failed, E errored,
 T total`. `dq test @std/<ns>` runs the fixtures embedded in the binary for one

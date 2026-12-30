@@ -337,7 +337,8 @@ impl Fixer {
         let check_engine = match &rule.check {
             crate::evaluator::CompiledCheck::Jq { engine, .. } => engine,
             crate::evaluator::CompiledCheck::Schema { .. }
-            | crate::evaluator::CompiledCheck::Composite(_) => {
+            | crate::evaluator::CompiledCheck::Composite(_)
+            | crate::evaluator::CompiledCheck::Collect(_) => {
                 tracing::warn!(
                     rule_id = %rule.rule.id,
                     "fix on non-jq check is not supported yet; skipping rule",

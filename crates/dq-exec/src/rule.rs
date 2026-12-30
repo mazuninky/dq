@@ -15,7 +15,12 @@
 //! crisp error pointing at the offending fields rather than the opaque
 //! "no untagged variant matched" message `serde(untagged)` would emit.
 
+use std::fmt;
+
 use camino::Utf8PathBuf;
+use indexmap::{IndexMap, IndexSet};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::diagnostic::Severity;
@@ -29,8 +34,7 @@ pub use crate::schema_value::SchemaNotes;
 ///
 /// M10 typed the `fix` field as [`RuleFix`] — a whole-document jq
 /// transformation. See `docs/reference/lint-engine.md`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct Rule {
     /// Stable identifier — `<namespace>.<rule-name>` by convention. Used
     /// as the lookup key by `dq explain` and the diagnostic's `rule_id`.
@@ -42,25 +46,146 @@ pub struct Rule {
     /// Applicability filter — format match, optional jq pre-filter,
     /// optional path glob. Renamed from `match` to `match_` because
     /// `match` is a Rust keyword.
-    #[serde(rename = "match")]
+    ///
+    /// A rule over several files ([`Check::Collect`]) is written without
+    /// one: here it has the formats of all its sources and neither glob nor
+    /// filter, so it says which formats the rule reads, not which files.
+    /// Each [`CollectSource::match_`] says that.
     pub match_: RuleMatch,
     /// The violation finder — variant-specific; see [`Check`].
     pub check: Check,
     /// M10 autofix payload. When present, [`crate::Fixer`] runs the
     /// `fix.jq` transform against the whole document.
-    #[serde(default)]
     pub fix: Option<RuleFix>,
     /// External references (URLs, RFC numbers) shown by `dq explain`.
-    #[serde(default)]
     pub references: Vec<String>,
     /// Optional override for the per-violation diagnostic location.
-    #[serde(default)]
     pub loc: Option<RuleLoc>,
     /// The findings of this rule that are accepted. `Some` of an empty list is
     /// a rule that has the key and accepts nothing. [`crate::RuleSet`]'s
     /// loaders refuse it in the `nested:` rule of a composite.
-    #[serde(default)]
     pub except: Option<Vec<RuleException>>,
+}
+
+/// Wire-shape for [`Rule`]: which of `match`, `loc` and `fix` a rule takes
+/// depends on its `check`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRule {
+    id: String,
+    description: String,
+    severity: Severity,
+    #[serde(default, rename = "match", deserialize_with = "present")]
+    match_: Option<RuleMatch>,
+    #[serde(default, deserialize_with = "present")]
+    check: Option<Check>,
+    #[serde(default)]
+    fix: Option<RuleFix>,
+    #[serde(default)]
+    references: Vec<String>,
+    #[serde(default)]
+    loc: Option<RuleLoc>,
+    #[serde(default)]
+    except: Option<Vec<RuleException>>,
+}
+
+impl RawRule {
+    /// The rule, once `match`, `loc` and `fix` are known to go with `check`.
+    fn into_rule<E: serde::de::Error>(self) -> Result<Rule, E> {
+        let Some(check) = self.check else {
+            // Of two missing keys the first is named.
+            let missing = if self.match_.is_none() {
+                "match"
+            } else {
+                "check"
+            };
+            return Err(E::missing_field(missing));
+        };
+        let match_ = match (&check, self.match_) {
+            (Check::Collect { .. }, Some(_)) => return Err(CollectProblem::Match.to_error()),
+            (Check::Collect { .. }, None) if self.loc.is_some() => {
+                return Err(CollectProblem::Loc.to_error());
+            }
+            (Check::Collect { .. }, None) if self.fix.is_some() => {
+                return Err(CollectProblem::Fix.to_error());
+            }
+            (Check::Collect { sources, .. }, None) => formats_of(sources),
+            (_, Some(match_)) => match_,
+            (_, None) => return Err(E::missing_field("match")),
+        };
+        Ok(Rule {
+            id: self.id,
+            description: self.description,
+            severity: self.severity,
+            match_,
+            check,
+            fix: self.fix,
+            references: self.references,
+            loc: self.loc,
+            except: self.except,
+        })
+    }
+}
+
+/// [`Rule::match_`] of a rule with `sources`.
+fn formats_of(sources: &IndexMap<String, CollectSource>) -> RuleMatch {
+    let formats: IndexSet<&String> = sources.values().flat_map(|s| &s.match_.format).collect();
+    RuleMatch {
+        format: formats.into_iter().cloned().collect(),
+        filter: None,
+        glob: None,
+    }
+}
+
+/// Reads a rule out of a mapping, so that an error of [`RawRule::into_rule`]
+/// has the place of the mapping, as one of its fields has.
+struct RuleVisitor {
+    /// The rule is the `nested:` one of a composite.
+    nested: bool,
+}
+
+impl<'de> Visitor<'de> for RuleVisitor {
+    type Value = Rule;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("struct Rule")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Rule, A::Error> {
+        let raw = RawRule::deserialize(MapAccessDeserializer::new(map))?;
+        if self.nested && matches!(raw.check, Some(Check::Collect { .. })) {
+            return Err(CollectProblem::Nested.to_error());
+        }
+        raw.into_rule()
+    }
+}
+
+impl<'de> Deserialize<'de> for Rule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(RuleVisitor { nested: false })
+    }
+}
+
+/// The `nested:` rule of a composite.
+#[derive(Debug)]
+struct NestedRule(Rule);
+
+impl<'de> Deserialize<'de> for NestedRule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_map(RuleVisitor { nested: true })
+            .map(Self)
+    }
+}
+
+/// Read a key that is there as a value of its type: a null is one only if the
+/// type takes it, not a missing key.
+pub(crate) fn present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// One entry of `except`: accepted findings, and why they are.
@@ -189,9 +314,19 @@ struct RawRuleFix {
 }
 
 impl Rule {
+    /// Every `match` the rule is written with: its own or, for one over
+    /// several files, that of each source, in their order. Those of a
+    /// `nested:` rule are not among them.
+    pub(crate) fn matches(&self) -> Vec<&RuleMatch> {
+        match &self.check {
+            Check::Collect { sources, .. } => sources.values().map(|s| &s.match_).collect(),
+            _ => vec![&self.match_],
+        }
+    }
+
     /// Check that `match.format` lists a format and that every name in it
-    /// is one dq reads — in this rule and in the `nested:` rules of a
-    /// composite. A rule without a format, or with a name that is none,
+    /// is one dq reads — in this rule, in the sources of one over several
+    /// files and in the `nested:` rules of a composite. A rule without a format, or with a name that is none,
     /// would never apply to a file.
     ///
     /// # Errors
@@ -199,18 +334,20 @@ impl Rule {
     /// [`ExecError::NoFormat`], or [`ExecError::UnknownFormat`] for the
     /// first unknown name; the outer rule's before a nested one's.
     pub(crate) fn check_formats(&self) -> crate::error::Result<()> {
-        if self.match_.format.is_empty() {
-            return Err(ExecError::NoFormat {
-                rule_id: self.id.clone(),
-            });
-        }
-        for format in &self.match_.format {
-            if dq_core::by_name(format).is_none() {
-                return Err(ExecError::UnknownFormat {
+        for match_ in self.matches() {
+            if match_.format.is_empty() {
+                return Err(ExecError::NoFormat {
                     rule_id: self.id.clone(),
-                    format: format.clone(),
-                    did_you_mean: dq_core::pointer::did_you_mean(format, &format_names()),
                 });
+            }
+            for format in &match_.format {
+                if dq_core::by_name(format).is_none() {
+                    return Err(ExecError::UnknownFormat {
+                        rule_id: self.id.clone(),
+                        format: format.clone(),
+                        did_you_mean: dq_core::pointer::did_you_mean(format, &format_names()),
+                    });
+                }
             }
         }
         match &self.check {
@@ -299,10 +436,74 @@ pub struct RuleMatch {
     pub glob: Option<String>,
 }
 
+impl RuleMatch {
+    /// Whether `format` lists the format named `name`.
+    pub(crate) fn takes_format(&self, name: &str) -> bool {
+        self.format.iter().any(|format| format == name)
+    }
+}
+
+/// One source of a rule over several files: which documents it reads, and the
+/// facts it takes from each.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectSource {
+    /// The documents the source reads, as the `match` of an ordinary rule
+    /// says which it checks. Renamed from `match` as [`Rule::match_`] is.
+    #[serde(rename = "match")]
+    pub match_: RuleMatch,
+    /// jq expression over the document; every output is one fact.
+    #[serde(deserialize_with = "source_jq")]
+    pub jq: String,
+    /// jq expression over a fact that gives the JSON Pointer of its place in
+    /// the document. Without it, or when it gives none that has a position,
+    /// the fact stands at the start of the document.
+    #[serde(default)]
+    pub pointer: Option<String>,
+}
+
+/// Read the `jq` of a source: one without a value is missing, as it is in a
+/// `check`.
+fn source_jq<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Option::deserialize(deserializer)?.ok_or_else(|| D::Error::missing_field("jq"))
+}
+
+/// Read `collect`, whose names must differ: of two sources under one name the
+/// first would be dropped without a word.
+fn collect_sources<'de, D>(
+    deserializer: D,
+) -> Result<Option<IndexMap<String, CollectSource>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Sources;
+
+    impl<'de> Visitor<'de> for Sources {
+        type Value = IndexMap<String, CollectSource>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of sources")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut sources = IndexMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                if sources.contains_key(&name) {
+                    return Err(A::Error::custom(format!("duplicate source `{name}`")));
+                }
+                sources.insert(name, map.next_value()?);
+            }
+            Ok(sources)
+        }
+    }
+
+    deserializer.deserialize_map(Sources).map(Some)
+}
+
 /// The violation finder.
 ///
 /// Phase 3 of `add-validation-and-extended-formats` turned this into a
-/// four-variant enum. Existing `check: { jq: ..., message: ... }` rules
+/// four-variant enum; a rule over several files is the fifth. Existing `check: { jq: ..., message: ... }` rules
 /// continue to parse — they land in [`Check::Jq`]. The `Schema` /
 /// `SchemaFile` variants drive JSON Schema 2020-12 validation; the
 /// `Composite` variant is the parser-side stub for cross-format checks
@@ -310,7 +511,7 @@ pub struct RuleMatch {
 ///
 /// The custom [`Deserialize`] impl below enforces mutual exclusion at
 /// parse time: exactly one of `jq` / `schema` / `schema_file` /
-/// `extract+nested` MUST be present. Rule authors that mix variants get
+/// `extract+nested` / `collect+jq` MUST be present. Rule authors that mix variants get
 /// a [`CheckParseError`] tagged with the offending field names; the
 /// loader (`RuleSet::from_str`) maps that to a structured
 /// [`crate::error::ExecError`] in a follow-up pass once it has the rule
@@ -384,6 +585,82 @@ pub enum Check {
         /// as [`Check::Jq::message`].
         message: String,
     },
+    /// A check over several files: every source gathers facts from each
+    /// document it matches, and `jq` runs once over all of them. Such a rule
+    /// has no `match`, `loc` or `fix`, and is no `nested` rule.
+    /// [`crate::RunFacts`] runs it.
+    Collect {
+        /// The sources by name, in the order of the rule; at least one.
+        sources: IndexMap<String, CollectSource>,
+        /// jq expression over an object with an array of facts per source,
+        /// each `{file, dir, line, col, value}`. Every output is a violation
+        /// and stands at its own `file`, `line` and `col`.
+        jq: String,
+        /// Message template — same `{{ .field }}` semantics as
+        /// [`Check::Jq::message`].
+        message: String,
+    },
+}
+
+/// Why a rule with `check.collect` cannot be one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CollectProblem {
+    /// No `jq` beside it.
+    NoJq,
+    /// It names no source.
+    NoSource,
+    /// The rule has a `match`.
+    Match,
+    /// The rule has a `loc`.
+    Loc,
+    /// The rule has a `fix`.
+    Fix,
+    /// The rule is the `nested:` one of a composite.
+    Nested,
+}
+
+impl CollectProblem {
+    const ALL: [Self; 6] = [
+        Self::NoJq,
+        Self::NoSource,
+        Self::Match,
+        Self::Loc,
+        Self::Fix,
+        Self::Nested,
+    ];
+
+    /// The name of the problem in a [`CheckParseError`] sentinel.
+    fn code(self) -> &'static str {
+        match self {
+            Self::NoJq => "jq",
+            Self::NoSource => "source",
+            Self::Match => "match",
+            Self::Loc => "loc",
+            Self::Fix => "fix",
+            Self::Nested => "nested",
+        }
+    }
+
+    /// What the rule author reads.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::NoJq => "check.collect needs a `jq` beside it, which checks what was collected",
+            Self::NoSource => "check.collect names no source",
+            Self::Match => {
+                "a rule with check.collect takes no `match`: every source has one of its own"
+            }
+            Self::Loc => {
+                "a rule with check.collect takes no `loc`: a violation stands at its `file`, \
+                 `line` and `col`"
+            }
+            Self::Fix => "a rule with check.collect takes no `fix`: it is about several files",
+            Self::Nested => "a nested rule takes no check.collect: it sees one document",
+        }
+    }
+
+    fn to_error<E: serde::de::Error>(self) -> E {
+        E::custom(CheckParseError::Collect(self).to_sentinel())
+    }
 }
 
 /// Parser-side error variants emitted by `Deserialize for Check`.
@@ -396,12 +673,14 @@ pub enum Check {
 /// structured information without a fragile string-parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CheckParseError {
-    /// More than one of the four mutually-exclusive variants is set.
+    /// More than one of the mutually-exclusive variants is set.
     MutuallyExclusive { present_fields: Vec<String> },
-    /// None of the four variants is set.
+    /// None of the variants is set.
     Missing,
     /// `extract` is set but `nested` is not (or vice versa).
     CompositeIncomplete { missing_field: String },
+    /// `collect` is set in a rule that cannot have it as it is.
+    Collect(CollectProblem),
 }
 
 impl CheckParseError {
@@ -429,6 +708,9 @@ impl CheckParseError {
                     missing_field
                 )
             }
+            Self::Collect(problem) => {
+                format!("{}collect:{}", Self::SENTINEL_PREFIX, problem.code())
+            }
         }
     }
 
@@ -453,6 +735,10 @@ impl CheckParseError {
             "composite_incomplete" => Some(Self::CompositeIncomplete {
                 missing_field: rest.to_owned(),
             }),
+            "collect" => CollectProblem::ALL
+                .into_iter()
+                .find(|problem| problem.code() == rest)
+                .map(Self::Collect),
             _ => None,
         }
     }
@@ -465,6 +751,8 @@ impl CheckParseError {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCheck {
+    #[serde(default, deserialize_with = "collect_sources")]
+    collect: Option<IndexMap<String, CollectSource>>,
     #[serde(default)]
     jq: Option<String>,
     #[serde(default)]
@@ -474,7 +762,7 @@ struct RawCheck {
     #[serde(default)]
     extract: Option<String>,
     #[serde(default)]
-    nested: Option<Box<Rule>>,
+    nested: Option<NestedRule>,
     #[serde(default)]
     message: Option<String>,
 }
@@ -506,7 +794,10 @@ impl<'de> Deserialize<'de> for Check {
         // Count the discriminators that ARE set. `extract+nested`
         // counts once.
         let mut present_fields: Vec<String> = Vec::new();
-        if raw.jq.is_some() {
+        if raw.collect.is_some() {
+            // `jq` is paired with `collect`, as `nested` is with `extract`.
+            present_fields.push("collect".to_owned());
+        } else if raw.jq.is_some() {
             present_fields.push("jq".to_owned());
         }
         if raw.schema.is_some() {
@@ -536,6 +827,22 @@ impl<'de> Deserialize<'de> for Check {
 /// Build the appropriate [`Check`] variant from a [`RawCheck`] that
 /// has already passed the "exactly one discriminator" gate.
 fn build_one_variant<E: serde::de::Error>(raw: RawCheck) -> Result<Check, E> {
+    if let Some(sources) = raw.collect {
+        let Some(jq) = raw.jq else {
+            return Err(CollectProblem::NoJq.to_error());
+        };
+        if sources.is_empty() {
+            return Err(CollectProblem::NoSource.to_error());
+        }
+        let message = raw
+            .message
+            .ok_or_else(|| serde::de::Error::custom("check.collect requires `message`"))?;
+        return Ok(Check::Collect {
+            sources,
+            jq,
+            message,
+        });
+    }
     if let Some(jq) = raw.jq {
         let message = raw
             .message
@@ -561,7 +868,7 @@ fn build_one_variant<E: serde::de::Error>(raw: RawCheck) -> Result<Check, E> {
             .ok_or_else(|| serde::de::Error::custom("check.extract+nested requires `message`"))?;
         return Ok(Check::Composite {
             extract,
-            nested,
+            nested: Box::new(nested.0),
             message,
         });
     }
@@ -624,8 +931,7 @@ fn deserialize_format_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Er
 where
     D: Deserializer<'de>,
 {
-    use serde::de::{self, SeqAccess, Visitor};
-    use std::fmt;
+    use serde::de::{self, SeqAccess};
 
     struct FormatVisitor;
 
@@ -1292,6 +1598,12 @@ loc:
     fn check_parse_error_sentinel_round_trip() {
         let inputs = [
             CheckParseError::Missing,
+            CheckParseError::Collect(CollectProblem::NoJq),
+            CheckParseError::Collect(CollectProblem::NoSource),
+            CheckParseError::Collect(CollectProblem::Match),
+            CheckParseError::Collect(CollectProblem::Loc),
+            CheckParseError::Collect(CollectProblem::Fix),
+            CheckParseError::Collect(CollectProblem::Nested),
             CheckParseError::MutuallyExclusive {
                 present_fields: vec!["jq".to_owned(), "schema".to_owned()],
             },
