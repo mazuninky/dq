@@ -8,6 +8,8 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+## [2026.53.1] - 2026-12-30
+
 ### Added
 
 - A case of a rule fixture (`*.test.yml`) takes `path`, the path its input is
@@ -35,7 +37,6 @@ breaking changes are listed first under Changed.
   and exit 3: for a plain file name when the rule saw all of that file, else under
   `--require-used`. A `where` that raises exits 3. `dq fix` does not apply the
   rule's fix to a document with a covered finding.
-
 - A rule over several files: `check.collect` gathers facts from every document its
   sources match, and `check.jq` runs once over all of them, each fact with its
   `file`, `dir`, `line` and `col`. For a name taken twice, a reference that leads
@@ -76,6 +77,12 @@ breaking changes are listed first under Changed.
   at the `.tf` files of a directory, not at one file: a backend in another file
   counts, and a module without a `provider` block, which is a reusable one, is not
   reported.
+
+### Security
+
+- serde_json 1.0.154 → 1.0.157: RUSTSEC-2026-0649, -0650, -0659.
+- wasmtime 50.0.2 → 50.0.5, in builds with the `plugins` feature:
+  RUSTSEC-2026-0633 to -0644, -0646 to -0648, -0691 to -0693.
 
 ## [2026.48.1] - 2026-11-23
 
