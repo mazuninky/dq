@@ -183,7 +183,7 @@ dq rules list                            # all available rulesets
 dq rules add @std/k8s                    # materialise @std/k8s under .dq/rules/k8s/
 ```
 
-A rule's `check:` is a `oneOf` over four kinds:
+A rule's `check:` is a `oneOf` over five kinds:
 
 - `jq` — embedded jq expression; **every value it emits is one violation**, `true`, `false` and `null` included, so it emits only the failures (`select(...)`) and nothing when the file passes. An array is one violation; emit its items (`.[]`) for one each. The message template reads fields of the violation (`{{ .name }}`).
 - `schema` — inline JSON Schema 2020-12.
@@ -191,6 +191,7 @@ A rule's `check:` is a `oneOf` over four kinds:
 
 A schema reads the document's own numbers. A NaN or an infinity (`.nan`, `-.inf`, TOML `nan`) is a `number`, never a `string` or an `integer`; an infinity is past every bound on its side, and a NaN fails every bound (`minimum`, `maximum`, the exclusive ones); neither is a multiple of anything. The bounds, `multipleOf`, `integer`, `enum` and `const` read a big number by its exact value, the schema's own as well as the document's, in a YAML rule as in a `schema_file`: `18446744073709551617` is past `maximum: 18446744073709551616`, `0.1` is not `const: 0.10000000000000000001`, `18446744073709551616` is an integer and `1e-400` is not; `x` is a `multipleOf` `d` when `x / d` is an integer, so `0.3` is a multiple of `0.1`, only `0` is one of `1e400`, and `multipleOf: 1e-400` compiles. A YAML schema may list `.inf` or `-.inf` in `enum` or `const`, where it matches the infinity of its sign; as a bound it does not compile. Two NaNs equal nothing — though `uniqueItems` counts them as one item. Messages spell these values as the document does: `.nan is not of type "string"`.
 - `extract` + `nested` — composite cross-format rule. The outer jq returns `[{value, format, anchor}]`; each item is reparsed as the inner format and run through a `nested:` rule. Recursion bounded at depth 4. Inner-format parse failures emit `<outer>.parse-failed`.
+- `collect` + `jq` — a rule over several files. Each source gathers facts from the documents it matches; the `jq` runs once over all of them, for a name taken twice, a reference that leads nowhere, a directory that lacks something.
 
 A reference composite rule ships out of the box: `@std/markdown/code-blocks-yaml-valid`. The `@std/jsonschema/{kubernetes-crd-shape, helm-values-against-schema, openapi-3.1-shape}` rules are schema rules (`schema` / `schema_file`). Every rule field is in [docs/reference/lint-engine.md](docs/reference/lint-engine.md), the check kinds in [docs/reference/rule-checks.md](docs/reference/rule-checks.md).
 

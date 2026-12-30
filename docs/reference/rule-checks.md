@@ -1,6 +1,6 @@
-# Check kinds: jq, JSON Schema, composite
+# Check kinds: jq, JSON Schema, composite, several files
 
-A rule's `check:` holds exactly one of four kinds. The shape is decided when
+A rule's `check:` holds exactly one of five kinds. The shape is decided when
 the rule loads:
 
 | Kind | Fields | Message |
@@ -9,6 +9,7 @@ the rule loads:
 | inline schema | `schema`, optional `message` prefix | generated from the validator |
 | schema file | `schema_file`, optional `message` prefix | generated from the validator |
 | composite | `extract`, `nested`, `message` (required) | `<outer message>: <inner message>` |
+| several files | `collect`, `jq`, `message` (required) | the template, per violation |
 
 Load-time errors (exit 3): more than one kind → `check_mutually_exclusive`
 (naming the fields present); none → `check_missing`; `extract` without
@@ -196,3 +197,88 @@ The one composite rule shipped today is `@std/markdown/code-blocks-yaml-valid`
 (README also calls the `@std/jsonschema` rules composite; they are schema
 rules — see [std-rules.md](std-rules.md)). Plugins do not see inline offsets
 (the plugin ABI does not carry them).
+
+## Several files (`collect` + `jq`)
+
+The other kinds see one document. This one compares files: a name taken twice, a
+reference that leads nowhere, a directory that lacks something. It works in two
+steps: every source under `collect` gathers facts from each document it matches,
+and `jq` runs once, after the last file, over all the facts.
+
+```yaml
+id: org.route-has-job
+description: Every route leads to a job that exists.
+severity: error
+check:
+  collect:
+    jobs:
+      match: { format: hcl, glob: 'jobs/**' }
+      jq: '.job // {} | keys[]'
+      pointer: '"/job/" + .'
+    routes:
+      match: { format: yaml, glob: routes.yml }
+      jq: '.routes // [] | to_entries[] | {idx: .key, job: .value.job}'
+      pointer: '"/routes/\(.idx)/job"'
+  jq: |
+    [.jobs[].value] as $known
+    | .routes[] | select(.value.job as $job | $known | index([$job]) | not)
+  message: "route leads to '{{ .value.job }}', which no job file defines"
+```
+
+### Sources
+
+A source has its own `match` (`format`, and optionally `glob` and `filter`, as at
+the top of an ordinary rule) and a `jq`; every value it emits is one fact.
+`pointer` is jq over the fact and says where it stands, as `loc.pointer` does for a
+violation; without it, the start of the document. The rule itself has no `match`,
+`loc` or `fix`.
+
+### The check
+
+Its input is an object with an array for every source. An item is
+
+| Field | What |
+|---|---|
+| `file` | the path, without a leading `./` |
+| `dir` | its directory, `.` for a bare name: `group_by(.dir)` gives a check per directory |
+| `line`, `col` | where the fact stands |
+| `value` | the fact |
+
+The items are sorted by path, then in the order of the documents and of the
+source's output, so the findings do not depend on the order in which the files were
+named. A file named twice, as `a.yaml` and `./a.yaml`, counts once; under an absolute
+path or through `..` it is another file, so name the files one way.
+
+Every value the `jq` emits is a violation, reported at its `file`, `line` and
+`col`: pass an item on, with fields added if the message needs them. One without
+`line` is at 1:1, and a `col` on a line where no fact stands is taken for column 1.
+One that is no object, that has no `file` of this run, or whose place is past the end
+of the file is a [rule error](lint-engine.md#a-rule-that-raises), and the rule then
+reports none of its findings. Where dq has no text to count lines in (an empty file, an
+ignore list, frontmatter) the place is not checked.
+
+### When it does not run
+
+The rule never reports from a part of what it needs:
+
+- **A source got no file**: format, glob and filter let no document through. The
+  rule counts as having checked no file, which is an error under
+  [`--require-used`](lint-engine.md#a-rule-that-checks-nothing). Where "none" is a
+  fair answer, test for it in `jq`, not in `filter`.
+- **A file a source matches does not parse, or the source raises on it.** The run
+  exits 3 for that reason already; where it has other files too, stderr also says
+  that the rule did not run. Under `--allow-rule-errors` it does not run either.
+
+dq cannot know of a file the run was not given. **Run such a rule over all the
+files**: in pre-commit, `pass_filenames: false` and the globs in the command.
+
+### With the rest
+
+`except` takes the finding's file and the violation value. `--doc N` asks for a part,
+and the rule is checked on that part: facts come from document N alone, and a file
+without it gives none, so a name defined elsewhere counts as missing. `dq fix`
+ignores the rule. Without `--rules` it is bound by
+the formats of all its sources. `collect` cannot be nested in a composite rule. A
+fixture gives it several files, see
+[lint-engine.md](lint-engine.md#fixture-tests-dq-test). In the library,
+`Evaluator::evaluate_file` sees one document and does not run it.

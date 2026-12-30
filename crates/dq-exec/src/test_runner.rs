@@ -11,7 +11,7 @@
 //! violation must match at least one actual diagnostic, and every actual
 //! diagnostic must be matched by some expected entry. Order does not
 //! matter; flexibility comes from `message_contains` /
-//! `message_equals` / `line` filters in the expected entries.
+//! `message_equals` / `line` / `path` filters in the expected entries.
 //!
 //! ## Format-input parsing scope
 //!
@@ -24,6 +24,7 @@
 //! `dq_core::by_name` registry, since adding a format here is a one-word
 //! change.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -32,7 +33,8 @@ use serde::Deserialize;
 use crate::diagnostic::Diagnostic;
 use crate::error::Result;
 use crate::evaluator::{Evaluation, Evaluator};
-use crate::rule::{Check, Rule};
+use crate::over_files::{MissingFacts, RunOutcome, file_key};
+use crate::rule::{Check, Rule, present};
 use crate::rule_dir;
 use crate::ruleset::{RuleSet, RuleSource};
 
@@ -46,11 +48,14 @@ pub struct RuleTestFile {
 
 /// One test case within a [`RuleTestFile`].
 ///
+/// A case has an `input`, or `files` in place of `input`, `path` and `format`.
+///
 /// A case that cannot test the rule is a [`TestOutcome::Error`]: it has a
-/// `path` and a format no rule takes, or it has no `path` and a rule that takes
-/// its format has a `match.glob`.
+/// `path` and a format no rule takes; it has neither `path` nor `files`, and a
+/// rule that takes its format has a `match.glob` or is over several files; or
+/// a source of a rule over several files got none of its files.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawTestCase")]
 pub struct RuleTestCase {
     /// Human-readable test name — surfaces in the runner's pass/fail
     /// output.
@@ -59,17 +64,84 @@ pub struct RuleTestCase {
     /// against it and diagnostics carry it. Nothing is read there. It is
     /// relative and has no `..`. `None` is the path of the fixture file,
     /// which the `path` of an `except` entry does not match.
-    #[serde(default, deserialize_with = "path_or_empty")]
     pub path: Option<Utf8PathBuf>,
-    /// Raw input text, parsed according to `format`.
+    /// Raw input text, parsed according to `format`. Empty for a case with
+    /// `files`.
     pub input: String,
+    /// The files of a case that has several, in place of `path`, `input` and
+    /// `format`. A rule over several files reads them all; any other checks
+    /// each of them on its own.
+    pub files: Option<Vec<RuleTestInput>>,
     /// Optional explicit format override. When `None`, the runner uses
     /// the format the name of `path` implies ([`dq_core::detect`]), else the
     /// first format declared in the rule's `match.format` list.
-    #[serde(default)]
     pub format: Option<String>,
     /// What the runner expects to see — see [`ExpectedOutcome`].
     pub expected: ExpectedOutcome,
+}
+
+/// Wire-shape for [`RuleTestCase`], where an `input` that is not there and an
+/// empty one differ.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTestCase {
+    name: String,
+    #[serde(default, deserialize_with = "path_or_empty")]
+    path: Option<Utf8PathBuf>,
+    #[serde(default, deserialize_with = "present")]
+    input: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    files: Option<Vec<RuleTestInput>>,
+    #[serde(default)]
+    format: Option<String>,
+    expected: ExpectedOutcome,
+}
+
+impl TryFrom<RawTestCase> for RuleTestCase {
+    /// What the author of the fixture reads.
+    type Error = String;
+
+    fn try_from(raw: RawTestCase) -> std::result::Result<Self, String> {
+        let name = &raw.name;
+        if raw.files.is_some() {
+            for (key, there) in [
+                ("input", raw.input.is_some()),
+                ("path", raw.path.is_some()),
+                ("format", raw.format.is_some()),
+            ] {
+                if there {
+                    return Err(format!(
+                        "case '{name}' has `files` and `{key}`: a file of `files` has its own"
+                    ));
+                }
+            }
+        } else if raw.input.is_none() {
+            return Err(format!("case '{name}' has neither `input` nor `files`"));
+        }
+        Ok(Self {
+            name: raw.name,
+            path: raw.path,
+            input: raw.input.unwrap_or_default(),
+            files: raw.files,
+            format: raw.format,
+            expected: raw.expected,
+        })
+    }
+}
+
+/// One of the `files` of a [`RuleTestCase`]. Its fields are as those of a case
+/// with one `input`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleTestInput {
+    /// The path the file is evaluated under; no two of a case name one file.
+    #[serde(deserialize_with = "path_text")]
+    pub path: Utf8PathBuf,
+    /// Raw input text, parsed according to `format`.
+    pub input: String,
+    /// Optional explicit format override.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Read a `path:` that is there: one without a value is an empty path, which
@@ -78,8 +150,16 @@ fn path_or_empty<'de, D>(deserializer: D) -> std::result::Result<Option<Utf8Path
 where
     D: serde::Deserializer<'de>,
 {
+    path_text(deserializer).map(Some)
+}
+
+/// Read a path; one without a value is empty.
+fn path_text<'de, D>(deserializer: D) -> std::result::Result<Utf8PathBuf, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
     let path = Option::<Utf8PathBuf>::deserialize(deserializer)?;
-    Ok(Some(path.unwrap_or_default()))
+    Ok(path.unwrap_or_default())
 }
 
 /// Expected diagnostics for a test case.
@@ -108,6 +188,9 @@ pub struct ExpectedViolation {
     /// Optional line-number assertion.
     #[serde(default)]
     pub line: Option<u32>,
+    /// Optional assertion on the file the diagnostic is in.
+    #[serde(default, deserialize_with = "path_or_empty")]
+    pub path: Option<Utf8PathBuf>,
 }
 
 /// One test outcome, emitted by [`RuleTester::run_dir`] per test case.
@@ -321,54 +404,164 @@ fn run_case(
     rules: &[Rule],
     case: RuleTestCase,
 ) -> TestOutcome {
-    let read = case_format(&case, rules).and_then(|format| {
-        // First, so a case no rule can apply to does not fail on a reader
-        // that no rule asked for.
-        check_case_tests_rules(&case, &format, rules)?;
-        let doc = parse_input(&case.input, &format)?;
-        Ok((doc, format))
-    });
-    let (doc, format) = match read {
-        Ok(read) => read,
-        Err(msg) => {
-            return TestOutcome::Error {
-                fixture: fixture.to_path_buf(),
-                name: case.name,
-                error: msg,
-            };
-        }
-    };
-    // The document as the format's reader produced it, positions included:
-    // where the reader records them (Dockerfile), a `loc.pointer` resolves
-    // to the `line:col` `dq lint` reports, so a fixture's `line:` holds;
-    // elsewhere (the span-less YAML and JSON readers) it falls through to
-    // `(1, 1)`.
-    // A case without a `path` runs under the fixture's, which the `path` of an
-    // `except` entry is not about.
-    let actual = match case.path.as_deref() {
-        Some(path) => evaluator.evaluate(path, &doc.as_ir(), &format),
-        None => evaluator.evaluate_unnamed(fixture, &doc.as_ir(), &format),
-    };
-    compare(
-        fixture.to_path_buf(),
-        case.name,
-        &case.expected.violations,
-        &actual,
-    )
+    let found =
+        case_files(&case, rules).and_then(|files| evaluate_files(fixture, evaluator, &files));
+    match found {
+        Ok(actual) => compare(
+            fixture.to_path_buf(),
+            case.name,
+            &case.expected.violations,
+            &actual,
+            case.files.is_some(),
+        ),
+        Err(error) => TestOutcome::Error {
+            fixture: fixture.to_path_buf(),
+            name: case.name,
+            error,
+        },
+    }
 }
 
-/// The format to read the input of `case` in.
+/// One input of a case.
+struct CaseFile<'a> {
+    /// `None` is the path of the fixture file.
+    path: Option<&'a Utf8Path>,
+    format: String,
+    input: &'a str,
+    /// A rule takes the format. The input is not read otherwise: only a rule
+    /// over several files has such a file, which it can but name.
+    taken: bool,
+}
+
+/// What every rule finds in `files`, the ordinary ones file by file.
+///
+/// # Errors
+///
+/// An input that does not parse, and a rule over several files a source of
+/// which got none of them.
+fn evaluate_files(
+    fixture: &Utf8Path,
+    evaluator: &Evaluator,
+    files: &[CaseFile<'_>],
+) -> std::result::Result<Evaluation, String> {
+    let mut all = Evaluation::default();
+    let mut facts = evaluator.run_facts();
+    for file in files {
+        let mut gathered = facts.file(file.path.unwrap_or(fixture), &file.format);
+        // Not every reader keeps the text, which says what lines there are.
+        gathered.set_text(file.input.as_bytes());
+        if file.taken {
+            let doc = parse_input(file.input, &file.format).map_err(|err| match file.path {
+                Some(path) if files.len() > 1 => format!("{path}: {err}"),
+                _ => err,
+            })?;
+            // The document as the format's reader produced it, positions
+            // included: where the reader records them (Dockerfile), a
+            // `loc.pointer` resolves to the `line:col` `dq lint` reports, so a
+            // fixture's `line:` holds; elsewhere (the span-less YAML and JSON
+            // readers) it falls through to `(1, 1)`.
+            // A case without a `path` runs under the fixture's, which the
+            // `path` of an `except` entry is not about.
+            let mut one = match file.path {
+                Some(path) => evaluator.evaluate(path, &doc.as_ir(), &file.format),
+                None => evaluator.evaluate_unnamed(fixture, &doc.as_ir(), &file.format),
+            };
+            all.diagnostics.append(&mut one.diagnostics);
+            all.rule_errors.append(&mut one.rule_errors);
+            all.rule_errors
+                .append(&mut gathered.add_document(&doc.as_ir()));
+        }
+        facts.add(gathered);
+    }
+    for mut over_files in facts.evaluate() {
+        if let RunOutcome::NotRun(missing) = &over_files.outcome {
+            for missing in missing {
+                if let MissingFacts::NoFile { source, .. } = missing {
+                    let id = evaluator.rules().nth(over_files.rule).map(|rule| &rule.id);
+                    return Err(format!(
+                        "the case tests nothing: source '{source}' of rule {} got none of its \
+                         files",
+                        id.map_or("-", String::as_str)
+                    ));
+                }
+            }
+        }
+        all.diagnostics.append(&mut over_files.diagnostics);
+        let errors = over_files.rule_errors.into_iter();
+        all.rule_errors.extend(errors.map(|raised| raised.error));
+    }
+    Ok(all)
+}
+
+/// The inputs of `case`, each with the format to read it in.
+///
+/// # Errors
+///
+/// Empty `files`; a path that cannot be one, or is there twice; and a case
+/// that cannot test `rules` ([`check_case_tests_rules`]).
+fn case_files<'a>(
+    case: &'a RuleTestCase,
+    rules: &[Rule],
+) -> std::result::Result<Vec<CaseFile<'a>>, String> {
+    let Some(files) = &case.files else {
+        let path = case.path.as_deref();
+        let format = input_format(path, case.format.as_deref(), rules)?;
+        // Before the input is read, so a case no rule can apply to does not
+        // fail on a reader that no rule asked for.
+        check_case_tests_rules(path, &format, rules)?;
+        return Ok(vec![CaseFile {
+            path,
+            format,
+            input: &case.input,
+            taken: true,
+        }]);
+    };
+    if files.is_empty() {
+        return Err("`files` of the case holds no file".to_owned());
+    }
+    let several = rules.iter().any(is_over_files);
+    let mut known: BTreeMap<String, &Utf8Path> = BTreeMap::new();
+    let mut inputs = Vec::new();
+    for file in files {
+        let path = file.path.as_path();
+        let format = input_format(Some(path), file.format.as_deref(), rules)?;
+        if let Some(first) = known.insert(file_key(path), path) {
+            return Err(format!(
+                "two of `files` are one file: '{first}' and '{path}'"
+            ));
+        }
+        // A rule over several files may name a file it does not read.
+        if !several {
+            check_case_tests_rules(Some(path), &format, rules)
+                .map_err(|err| format!("{path}: {err}"))?;
+        }
+        inputs.push(CaseFile {
+            path: Some(path),
+            taken: rules.iter().any(|rule| takes(rule, &format)),
+            format,
+            input: &file.input,
+        });
+    }
+    Ok(inputs)
+}
+
+/// The format to read an input at `path` in, `format` being the one it is
+/// given.
 ///
 /// # Errors
 ///
 /// Those of [`check_case_path`].
-fn case_format(case: &RuleTestCase, rules: &[Rule]) -> std::result::Result<String, String> {
-    if let Some(path) = &case.path {
+fn input_format(
+    path: Option<&Utf8Path>,
+    format: Option<&str>,
+    rules: &[Rule],
+) -> std::result::Result<String, String> {
+    if let Some(path) = path {
         check_case_path(path)?;
     }
-    let implied = case.path.as_deref().and_then(dq_core::detect);
-    Ok(match (&case.format, implied) {
-        (Some(format), _) => format.clone(),
+    let implied = path.and_then(dq_core::detect);
+    Ok(match (format, implied) {
+        (Some(format), _) => format.to_owned(),
         (None, Some(implied)) => implied.name().to_owned(),
         (None, None) => rules
             .first()
@@ -378,22 +571,31 @@ fn case_format(case: &RuleTestCase, rules: &[Rule]) -> std::result::Result<Strin
     })
 }
 
-/// Refuse a `case` read as `format` that cannot test `rules`: it has a `path`
-/// and no rule takes the format, or it has none and a rule that takes the
-/// format has a `match.glob` to match one against.
+/// Whether `rule`, or a source of it, reads files of the format `format`.
+fn takes(rule: &Rule, format: &str) -> bool {
+    rule.match_.takes_format(format)
+}
+
+fn is_over_files(rule: &Rule) -> bool {
+    matches!(rule.check, Check::Collect { .. })
+}
+
+/// Refuse an input at `path`, read as `format`, that cannot test `rules`: it
+/// has a path and no rule takes the format, or it has none and a rule that
+/// takes the format has a `match.glob` to match one against, or is over
+/// several files.
 ///
-/// Without a `path` the format is one of the first rule or one the case
+/// Without a path the format is one of the first rule or one the case
 /// names; naming one no rule takes is how a fixture shows that
 /// `match.format` leaves such a file alone, glob or not: the format is
 /// matched before the glob.
 fn check_case_tests_rules(
-    case: &RuleTestCase,
+    path: Option<&Utf8Path>,
     format: &str,
     rules: &[Rule],
 ) -> std::result::Result<(), String> {
-    let takes = |rule: &Rule| rule.match_.format.iter().any(|name| name == format);
-    if case.path.is_some() {
-        if rules.iter().any(takes) {
+    if path.is_some() {
+        if rules.iter().any(|rule| takes(rule, format)) {
             return Ok(());
         }
         let mut names: Vec<&str> = Vec::new();
@@ -407,7 +609,14 @@ fn check_case_tests_rules(
             names.join(", ")
         ));
     }
-    match rules.iter().filter(|rule| takes(rule)).find_map(glob_of) {
+    if let Some(rule) = rules.iter().find(|rule| is_over_files(rule)) {
+        return Err(format!(
+            "the case needs `files` or a `path`: rule {} compares files by their names",
+            rule.id
+        ));
+    }
+    let mut taking = rules.iter().filter(|rule| takes(rule, format));
+    match taking.find_map(glob_of) {
         Some((id, glob)) => Err(format!(
             "the case needs a `path`: rule {id} has match.glob '{glob}', which would be matched \
              against the name of the fixture file"
@@ -484,11 +693,14 @@ fn parse_input(input: &str, format: &str) -> std::result::Result<dq_core::Docume
     Ok(doc)
 }
 
+/// Compare what a case expects with what the rules found. The report names the
+/// file of a finding when the case has `several_files`.
 fn compare(
     fixture: Utf8PathBuf,
     name: String,
     expected: &[ExpectedViolation],
     evaluation: &Evaluation,
+    several_files: bool,
 ) -> TestOutcome {
     let actual = &evaluation.diagnostics;
     let mut actual_matched = vec![false; actual.len()];
@@ -513,7 +725,7 @@ fn compare(
         .iter()
         .enumerate()
         .filter(|(i, _)| !actual_matched[*i])
-        .map(|(_, d)| describe_actual(d))
+        .map(|(_, d)| describe_actual(d, several_files))
         .collect();
 
     let raised: Vec<String> = evaluation
@@ -555,6 +767,11 @@ fn matches_expected(exp: &ExpectedViolation, diag: &Diagnostic) -> bool {
     {
         return false;
     }
+    if let Some(path) = exp.path.as_deref()
+        && diag.file.as_deref().map(file_key) != Some(file_key(path))
+    {
+        return false;
+    }
     true
 }
 
@@ -569,12 +786,19 @@ fn describe_expected(exp: &ExpectedViolation) -> String {
     if let Some(l) = exp.line {
         parts.push(format!("line={l}"));
     }
+    if let Some(path) = &exp.path {
+        parts.push(format!("path={path}"));
+    }
     parts.join(" ")
 }
 
-fn describe_actual(diag: &Diagnostic) -> String {
+fn describe_actual(diag: &Diagnostic, with_path: bool) -> String {
+    let path = match &diag.file {
+        Some(path) if with_path => format!(" path={path}"),
+        _ => String::new(),
+    };
     format!(
-        "rule={} message={:?} line={}",
+        "rule={} message={:?} line={}{path}",
         diag.rule_id, diag.message, diag.line
     )
 }
@@ -949,6 +1173,107 @@ tests:
                 "pass".to_owned(),
             ]
         );
+    }
+
+    /// Every `used` that is not among the `named`.
+    const RULE_OVER_FILES: &str = r#"
+id: t.over
+description: d
+severity: error
+check:
+  collect:
+    named: {match: {format: yaml}, jq: '.names[]?'}
+    used: {match: {format: json, glob: 'x/*'}, jq: .use, pointer: '"/use"'}
+  jq: '[.named[].value] as $names | .used[] | select(.value as $v | $names | index([$v]) | not)'
+  message: 'no {{ .value }}'
+"#;
+
+    #[test]
+    fn a_rule_over_several_files_reads_all_the_files_of_a_case() {
+        let files = "files: [{path: a.yaml, input: 'names: [n]'}, \
+                     {path: x/b.json, input: \"{\\n\\\"use\\\": \\\"m\\\"}\"}, \
+                     {path: c.toml, input: '= not read'}]";
+        let at = |place: &str| {
+            format!(
+                "  - {{name: c, {files}, expected: {{violations: [{{rule: t.over{place}}}]}}}}\n"
+            )
+        };
+        let one = "{path: x/b.json, input: '{\"use\": 1}'}";
+        let cases = [
+            at(", path: ./x/b.json, message_equals: no m"),
+            at(", path: a.yaml"),
+            format!("  - {{name: c, files: [{one}], expected: {{}}}}\n"),
+            "  - {name: c, path: a.yaml, input: '{}', expected: {}}\n".to_owned(),
+            "  - {name: c, input: '{}', expected: {}}\n".to_owned(),
+        ];
+        let missing = |source: &str| {
+            format!(
+                "the case tests nothing: source '{source}' of rule t.over got none of its files"
+            )
+        };
+        assert_eq!(
+            outcomes_of(RULE_OVER_FILES, &cases.concat()),
+            [
+                "pass".to_owned(),
+                "fail".to_owned(),
+                missing("named"),
+                missing("used"),
+                "the case needs `files` or a `path`: rule t.over compares files by their names"
+                    .to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ordinary_rule_checks_each_of_the_files_of_a_case() {
+        let case = |files: &str, expected: &str| {
+            format!("  - {{name: c, files: [{files}], expected: {{violations: [{expected}]}}}}\n")
+        };
+        let bad = |path: &str| format!("{{path: {path}, input: 'name: \"\"'}}");
+        let found = "{rule: test.name-not-empty, path: b.yaml}";
+        let cases = [
+            case(
+                &format!("{{path: a.yaml, input: '{{}}'}}, {}", bad("b.yaml")),
+                found,
+            ),
+            case(&format!("{}, {}", bad("a.yaml"), bad("b.yaml")), found),
+            case(&format!("{}, {}", bad("a.yaml"), bad("./a.yaml")), ""),
+            case(&format!("{}, {}", bad("a.yaml"), bad("b.json")), ""),
+            case("", ""),
+            case(
+                "{path: a.yaml, input: '['}, {path: b.yaml, input: '{}'}",
+                "",
+            ),
+        ];
+        let outcomes = outcomes_of(RULE_NAME_NOT_EMPTY, &cases.concat());
+        assert_eq!(outcomes[..2], ["pass", "fail"]);
+        for (outcome, needle) in outcomes[2..].iter().zip([
+            "'a.yaml' and './a.yaml'",
+            "b.json: the case tests nothing",
+            "holds no file",
+            "a.yaml: ",
+        ]) {
+            assert!(outcome.contains(needle), "no {needle:?}: {outcome}");
+        }
+        assert_eq!(outcomes.len(), 6);
+    }
+
+    #[test]
+    fn a_case_has_either_an_input_or_files() {
+        for (keys, needle) in [
+            ("", "case 'c' has neither `input` nor `files`"),
+            ("files: [], input: a", "case 'c' has `files` and `input`"),
+            ("files: [], path: a", "case 'c' has `files` and `path`"),
+            (
+                "files: [], format: yaml",
+                "case 'c' has `files` and `format`",
+            ),
+        ] {
+            let case = format!("  - {{name: c, expected: {{}}, {keys}}}\n");
+            let outcomes = outcomes_of(RULE_NAME_NOT_EMPTY, &case);
+            assert_eq!(outcomes.len(), 1);
+            assert!(outcomes[0].contains(needle), "{keys}: {outcomes:?}");
+        }
     }
 
     #[test]

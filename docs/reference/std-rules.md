@@ -99,7 +99,8 @@ GCP firewalls], `output-no-sensitive-without-flag` [error; by the output's name;
 a name that ends in `accessor_id`, `arn`, `key_id` or another word for an
 identifier is exempt, `secret_id` is not],
 `tag-required` [warn; `resource "aws_*"` blocks need `tags`],
-`provider-pinned` [warn], `state-backend-required` [warn; `backend` or `cloud`],
+`provider-pinned` [warn], `state-backend-required` [warn; the `.tf` files of a
+directory with a `provider` block need a `backend` or `cloud` block in one of them],
 `module-pin-version` [warn; remote module sources need `version`, local
 `./` / `../` are exempt], `variable-has-description` [info]. A finding
 is placed at the argument that is wrong, or at the block when one is missing.
@@ -124,9 +125,9 @@ expanded.
 - `github-actions.action-pinned-by-sha` looks at steps only: a reusable workflow
   called by a tag (`jobs.<id>.uses`) is not reported.
 - `github-actions` rules do not look at steps inside a `parallel` group.
-- `terraform.state-backend-required` looks at one file: it also reports a
-  reusable module, which has no backend by design, and a root module whose
-  backend is in another file.
+- `terraform.state-backend-required` looks at the files of the run: give it a whole
+  directory, or a backend in a file left out is missed. A root module without a
+  `provider` block is taken for a reusable one and not reported.
 - The rule counts originally targeted for the first release (k8s 18,
   dockerfile 8, npm 8, github-actions 6) were not reached. Named but never
   written: k8s `missing-security-context`, `default-capabilities`,

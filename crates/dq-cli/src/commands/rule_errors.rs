@@ -22,19 +22,50 @@ use crate::error::RuleErrorFail;
 /// The rule id a rule error is reported under.
 pub(crate) const RULE_ID: &str = "lint.rule_error";
 
+/// What a rule error is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Place {
+    /// The file it was raised on.
+    File(Utf8PathBuf),
+    /// No one file: the last step of a rule over several files, from this
+    /// rule source ([`crate::commands::rule_coverage::source_path`]).
+    Rule(Option<Utf8PathBuf>),
+}
+
+impl Place {
+    fn file(&self) -> Option<&Utf8Path> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Rule(_) => None,
+        }
+    }
+
+    fn source(&self) -> Option<&Utf8Path> {
+        match self {
+            Self::File(_) => None,
+            Self::Rule(source) => source.as_deref(),
+        }
+    }
+}
+
 /// The rule errors of one run, in the order they were recorded. One per
 /// file, rule, field and error text, however many documents of a stream
 /// raised it.
 #[derive(Debug, Default)]
 pub(crate) struct RuleErrors {
-    errors: IndexSet<(Utf8PathBuf, RuleError)>,
+    errors: IndexSet<(Place, RuleError)>,
 }
 
 impl RuleErrors {
     /// Record that `error` was raised on `file`; `false` when the run
     /// already holds it.
     pub(crate) fn record(&mut self, file: &Utf8Path, error: RuleError) -> bool {
-        self.errors.insert((file.to_owned(), error))
+        self.record_at(Place::File(file.to_owned()), error)
+    }
+
+    /// [`Self::record`] for an error that may be about no file.
+    pub(crate) fn record_at(&mut self, place: Place, error: RuleError) -> bool {
+        self.errors.insert((place, error))
     }
 
     /// Whether no rule raised.
@@ -68,10 +99,11 @@ impl RuleErrors {
 
     /// A line per error, with what `consequence` says its stage led to.
     fn log_as(&self, consequence: impl Fn(RuleErrorStage) -> &'static str) {
-        for (file, error) in &self.errors {
+        for (place, error) in &self.errors {
             tracing::error!(
                 rule_id = %error.rule_id,
-                file = %file,
+                file = place.file().map(tracing::field::display),
+                source = place.source().map(tracing::field::display),
                 field = %error.stage,
                 error = %error.error,
                 "{}",
@@ -89,6 +121,8 @@ impl RuleErrors {
         {
             "A jq expression of a rule raised an error: findings of the rule may be missing, or \
              reported though an exception was meant to cover them."
+        } else if self.errors.iter().any(|(_, error)| over_files(error.stage)) {
+            "A rule raised a jq error and did not run: its findings may be missing."
         } else {
             "A rule raised a jq error and did not run on the file: its findings may be missing."
         }
@@ -113,9 +147,21 @@ fn in_exception(stage: RuleErrorStage) -> bool {
     matches!(stage, RuleErrorStage::ExceptWhere { .. })
 }
 
-/// The result `error` is in a structured report: on `file`, at its start —
-/// the error is the rule's, not a place in the file.
-pub(crate) fn diagnostic(file: &Utf8Path, error: &RuleError) -> Diagnostic {
+/// Whether the error keeps a rule over several files from running at all,
+/// not only on the file it was raised on.
+fn over_files(stage: RuleErrorStage) -> bool {
+    matches!(
+        stage,
+        RuleErrorStage::CollectFilter { .. }
+            | RuleErrorStage::CollectJq { .. }
+            | RuleErrorStage::CollectedCheck
+    )
+}
+
+/// The result `error` is in a structured report: on the file or the rule
+/// source of `place`, at its start — the error is the rule's, not a place in
+/// the file.
+pub(crate) fn diagnostic(place: &Place, error: &RuleError) -> Diagnostic {
     let what = if in_exception(error.stage) {
         format!(
             "an exception of rule '{}' raised on a finding",
@@ -128,7 +174,7 @@ pub(crate) fn diagnostic(file: &Utf8Path, error: &RuleError) -> Diagnostic {
         rule_id: RULE_ID.to_owned(),
         severity: Severity::Error,
         message: format!("{what}: {}: {}", error.stage, error.error),
-        file: Some(file.to_owned()),
+        file: place.file().or(place.source()).map(Utf8Path::to_owned),
         line: 1,
         col: 1,
         span: None,
@@ -169,7 +215,7 @@ mod tests {
     #[test]
     fn the_diagnostic_names_the_rule_the_field_and_the_error() {
         let found = diagnostic(
-            Utf8Path::new("a.yaml"),
+            &Place::File("a.yaml".into()),
             &raised("t.r", RuleErrorStage::MatchFilter),
         );
         assert_eq!(
@@ -182,11 +228,29 @@ mod tests {
     }
 
     #[test]
+    fn the_last_step_of_a_rule_over_several_files_is_placed_at_the_rule() {
+        let error = raised("t.r", RuleErrorStage::CollectedCheck);
+        for source in [Some(Utf8PathBuf::from("r.yml")), None] {
+            let place = Place::Rule(source.clone());
+            let found = diagnostic(&place, &error);
+            assert_eq!(found.file, source);
+            assert_eq!(
+                found.message,
+                "rule 't.r' did not run: check.jq: jq runtime error: boom"
+            );
+            let mut errors = RuleErrors::default();
+            assert!(errors.record_at(place.clone(), error.clone()));
+            assert!(!errors.record_at(place, error.clone()));
+            assert!(!errors.description().contains("on the file"));
+        }
+    }
+
+    #[test]
     fn an_exception_that_raised_is_not_a_rule_that_did_not_run() {
         let file = Utf8Path::new("a.yaml");
         let error = raised("t.r", RuleErrorStage::ExceptWhere { number: 2 });
         assert_eq!(
-            diagnostic(file, &error).message,
+            diagnostic(&Place::File(file.to_owned()), &error).message,
             "an exception of rule 't.r' raised on a finding: except.where #2: \
              jq runtime error: boom"
         );

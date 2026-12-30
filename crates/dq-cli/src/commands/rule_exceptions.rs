@@ -149,6 +149,17 @@ impl<'a> ExceptionCoverage<'a> {
         }
     }
 
+    /// Add the run of the `index`th rule, one over several files, whose check
+    /// ran to the end: `uses` is its [`dq_exec::RunEvaluation::exceptions`].
+    pub(crate) fn record_run(&mut self, index: usize, uses: &[ExceptionUse]) {
+        for rule in self.rules.iter_mut().filter(|rule| rule.index == index) {
+            rule.checked = true;
+            for (entry, in_run) in rule.entries.iter_mut().zip(uses) {
+                entry.add_document(true, false, *in_run);
+            }
+        }
+    }
+
     /// `--doc N` leaves out a document of a file, of which `uses` is what
     /// [`dq_exec::Evaluator::exceptions_before_documents`] says.
     pub(crate) fn record_left_out(&mut self, uses: &[Vec<ExceptionUse>]) {
@@ -405,6 +416,23 @@ mod tests {
         let mut skipped = coverage(&set);
         skipped.record_document(&[RuleReach::FilteredOut], &[false], &[vec![MATCHED]]);
         assert!(unused(&skipped, RequireUsed::All, false).is_empty());
+    }
+
+    #[test]
+    fn a_rule_over_several_files_has_its_entries_told_by_its_run() {
+        let set = rules(ONE_FILE);
+        for (use_, told) in [
+            (MATCHED, true),
+            (COVERED, false),
+            (ExceptionUse::default(), false),
+        ] {
+            let mut coverage = coverage(&set);
+            coverage.record_document(&[RuleReach::OverFiles], &[false], &[vec![MATCHED]]);
+            assert!(unused(&coverage, RequireUsed::All, false).is_empty());
+            coverage.record_run(0, &[use_]);
+            let found = unused(&coverage, RequireUsed::Nothing, false);
+            assert_eq!(!found.is_empty(), told, "{use_:?}");
+        }
     }
 
     #[test]

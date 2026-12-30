@@ -36,6 +36,13 @@ breaking changes are listed first under Changed.
   `--require-used`. A `where` that raises exits 3. `dq fix` does not apply the
   rule's fix to a document with a covered finding.
 
+- A rule over several files: `check.collect` gathers facts from every document its
+  sources match, and `check.jq` runs once over all of them, each fact with its
+  `file`, `dir`, `line` and `col`. For a name taken twice, a reference that leads
+  nowhere, a directory that lacks something. It does not run when a source got no
+  file, or when one of its files does not parse. A fixture case takes
+  `files: [{path, input}]`, and an expected violation a `path`.
+
 ### Changed
 
 - **A fixture case without `path` is an error when a rule that takes its format
@@ -65,7 +72,10 @@ breaking changes are listed first under Changed.
   after an identifier: `…_accessor_id`, `…_accessor`, `…_arn`, `…_fingerprint`,
   `…_key_id`, `…_key_name`, `…_secret_name`, or after a public key:
   `…_public_key`, `…_public_key_openssh`, `…_public_key_pem`.
-- `terraform.state-backend-required` takes a `cloud` block as remote state.
+- `terraform.state-backend-required` takes a `cloud` block as remote state, and looks
+  at the `.tf` files of a directory, not at one file: a backend in another file
+  counts, and a module without a `provider` block, which is a reusable one, is not
+  reported.
 
 ## [2026.48.1] - 2026-11-23
 

@@ -488,3 +488,19 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **SARIF carries the finding with `suppressions`**, as the format has it, although GitHub Code Scanning does not read the property and takes the finding for an open one. The standard wants the property on all results of a run or on none, so the others get an empty list, and a run without `except` none.
 
 **Deferred or left out.** `except` for an `@std` rule without a copy of it; suppressed findings in JUnit and TAP.
+
+## 2026-12-30 — Rules over several files (`collect`)
+
+**What it did.** A rule may gather facts from every file and be checked once over all of them. `terraform.state-backend-required` is the first such rule. Behaviour: [reference/rule-checks.md](reference/rule-checks.md#several-files-collect--jq).
+
+**Decisions and reasons**
+
+- **Facts, not documents.** The input of the check is what each source's `jq` emitted, with its place. One array of all documents would keep every document in memory, lose the positions, and make every rule tell the files apart by shape.
+- **An item carries `file` and `dir`**, so a check per directory is `group_by(.dir)` and needs no key of its own.
+- **Never from a part.** A rule that lacks a source, or a file of one, says that it did not run. A "leads nowhere" drawn from half of the facts is worse than no answer, so `--allow-rule-errors` does not change it.
+- **dq does not read files nobody named.** Completing the set by the globs of the sources would check files outside the run and make the counts of `--require-used` meaningless. The caller gives all the files.
+- **Items are sorted by path**, so "the second of two" does not depend on the shell, and a file named twice is one file: otherwise every name in it would be taken twice.
+- **A finding must name a file of the run.** Anything else the check emits is a rule error, and none of its findings is reported, as when a check raises.
+- **A Terraform module without a `provider` block is a reusable one.** Terraform's documentation says that a module called by others must not contain any. A root module without the block is missed; the opposite mistake would report every reusable module.
+
+**Deferred or left out.** `fix` and `loc` for such a rule; `collect` in a composite's nested rule; one file under an absolute and a relative path.

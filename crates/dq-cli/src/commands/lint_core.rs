@@ -14,7 +14,9 @@
 //!    did not run on the file: `lint.rule_error`, see
 //!    [`crate::commands::rule_errors`]. A finding the rule's `except` covers
 //!    is kept apart from the diagnostics
-//!    ([`crate::commands::rule_exceptions`]).
+//!    ([`crate::commands::rule_exceptions`]). A rule over several files
+//!    gathers its facts from the same documents and is checked once, after
+//!    the last file: its findings come after all the others.
 //! 6. Hand the canonical `{ "diagnostics": [...] }` shape to the configured
 //!    reporter, with how many files each rule checked for a data format
 //!    ([`crate::commands::rule_coverage`]), and the covered findings under
@@ -36,8 +38,8 @@ use std::io::Write;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use dq_exec::{
-    Diagnostic, Evaluator, LoaderArgs, Rule, RuleLoader, RuleReach, RuleSet, RuleSource, Severity,
-    SuppressedFinding,
+    Diagnostic, Evaluator, FileFacts, LoaderArgs, Rule, RuleError, RuleLoader, RuleReach, RuleSet,
+    RuleSource, RunEvaluation, RunOutcome, Severity, SuppressedFinding,
 };
 use indexmap::IndexSet;
 
@@ -47,7 +49,7 @@ use crate::commands::io_helpers::{
 };
 use crate::commands::plugin_loader::{self, LoadedPlugins};
 use crate::commands::rule_coverage::{self, FileReach, RequireUsed, RuleCoverage, UnusedRules};
-use crate::commands::rule_errors::{self, RuleErrors};
+use crate::commands::rule_errors::{self, Place, RuleErrors};
 use crate::commands::rule_exceptions::{
     self, ExceptionCoverage, UnusedExceptions, suppressed_list,
 };
@@ -185,6 +187,7 @@ pub(crate) fn run(
         coverage: RuleCoverage::new(evaluator.rules(), sources),
         structured: !console,
         allow_rule_errors,
+        cwd: &cwd,
     };
     let linted = lint_files(
         cli,
@@ -242,10 +245,12 @@ pub(crate) fn run(
         reporter.report(&envelope, out)
     };
     if let Err(err) = reported {
+        coverage.log_not_run(allow_rule_errors);
         log_unreported(&unparsed, &rule_errors, &unused, &unused_exceptions);
         return Err(err);
     }
     coverage.log();
+    coverage.log_not_run(allow_rule_errors);
     if exceptions.declared() {
         tracing::info!(findings = suppressed.len(), "findings suppressed by except");
     }
@@ -309,7 +314,8 @@ fn log_unreported(
 ///
 /// What ends the run: a file that does not load for another reason, a plugin
 /// that fails, a `--doc N` no file holds. `report` keeps what was found
-/// before.
+/// before; the rules over several files are not checked then, as they have
+/// seen a part of the files.
 fn lint_files(
     cli: &Cli,
     files: &[Utf8PathBuf],
@@ -320,9 +326,11 @@ fn lint_files(
 ) -> anyhow::Result<()> {
     let several = files.len() > 1;
     let mut missing = Vec::new();
+    let mut facts = evaluator.run_facts();
     for file in files {
         let fmt = pick_format(file, input_format)?;
         let format_name = fmt.name().to_owned();
+        let mut gathered = (!facts.is_idle()).then(|| facts.file(file, &format_name));
         let without_document =
             || FileReach::before_documents(evaluator.reach_before_documents(file, &format_name));
         // Use the lint-specific loader so YAML/JSON are parsed through
@@ -346,6 +354,10 @@ fn lint_files(
                         );
                     }
                     report.coverage.record_unparsed(file, without_document());
+                    if let Some(mut gathered) = gathered {
+                        gathered.mark_unparsed();
+                        facts.add(gathered);
+                    }
                     continue;
                 }
                 None => return Err(err),
@@ -364,6 +376,9 @@ fn lint_files(
                     Ok(index) => Some(index),
                     Err(reason) => {
                         report.coverage.record(file, without_document());
+                        if let Some(gathered) = gathered {
+                            facts.add(gathered);
+                        }
                         missing.push((file, reason));
                         continue;
                     }
@@ -385,6 +400,7 @@ fn lint_files(
                         file,
                         &part.as_ir(),
                         &format_name,
+                        gathered.as_mut(),
                         report,
                     )?);
                 }
@@ -395,8 +411,12 @@ fn lint_files(
                 file,
                 &doc.as_ir(),
                 &format_name,
+                gathered.as_mut(),
                 report,
             )?),
+        }
+        if let Some(gathered) = gathered {
+            facts.add(gathered);
         }
         if reach.is_empty() {
             reach = without_document();
@@ -409,6 +429,9 @@ fn lint_files(
     }
     for (file, reason) in &missing {
         tracing::warn!("skipped {file}: {reason}");
+    }
+    for evaluation in facts.evaluate() {
+        report.record_run(evaluation);
     }
     Ok(())
 }
@@ -491,6 +514,8 @@ struct Report<'a> {
     structured: bool,
     /// `--allow-rule-errors`: rule errors are logged as warnings instead.
     allow_rule_errors: bool,
+    /// What the paths of the rule sources are relative to.
+    cwd: &'a Utf8Path,
 }
 
 impl Report<'_> {
@@ -516,18 +541,59 @@ impl Report<'_> {
             &evaluation.exceptions,
         );
         for error in evaluation.rule_errors {
-            let diagnostic = rule_errors::diagnostic(file, &error);
-            if self.rule_errors.record(file, error) && self.structured {
-                self.diagnostics.push(diagnostic);
-            }
+            self.record_rule_error(Place::File(file.to_owned()), error);
         }
         evaluation.reached
+    }
+
+    /// Keep `error`, once, as a result too in a structured report.
+    fn record_rule_error(&mut self, place: Place, error: RuleError) {
+        let diagnostic = rule_errors::diagnostic(&place, &error);
+        if self.rule_errors.record_at(place, error) && self.structured {
+            self.diagnostics.push(diagnostic);
+        }
+    }
+
+    /// [`Self::record_rule_error`] for one of a rule over several files,
+    /// which the evaluator returns under `--allow-rule-errors` too.
+    fn record_run_error(&mut self, place: Place, error: RuleError) {
+        if self.allow_rule_errors {
+            error.warn();
+        } else {
+            self.record_rule_error(place, error);
+        }
+    }
+
+    /// Add what became of a rule over several files.
+    fn record_run(&mut self, evaluation: RunEvaluation) {
+        let RunEvaluation {
+            rule,
+            mut diagnostics,
+            mut suppressed,
+            exceptions,
+            rule_errors,
+            outcome,
+        } = evaluation;
+        self.diagnostics.append(&mut diagnostics);
+        self.suppressed.append(&mut suppressed);
+        if matches!(outcome, RunOutcome::Checked { .. }) {
+            self.exceptions.record_run(rule, &exceptions);
+        }
+        for raised in rule_errors {
+            let place = match raised.file {
+                Some(file) => Place::File(file),
+                None => Place::Rule(self.coverage.source_path(rule, self.cwd)),
+            };
+            self.record_run_error(place, raised.error);
+        }
+        self.coverage.record_run(rule, outcome);
     }
 }
 
 /// Lint one document — a whole file, or one document of a stream — with
-/// the rule engine and then every loaded plugin, into `report`. Returns how
-/// far each rule got.
+/// the rule engine and then every loaded plugin, into `report`, and gather
+/// its `facts` for the rules over several files. Returns how far each rule
+/// got.
 ///
 /// After the rule engine runs every `@std/*` and `--rules`-loaded rule,
 /// every plugin loaded from `--plugins <DIR>` gets a chance to contribute
@@ -540,9 +606,15 @@ fn lint_document(
     file: &Utf8Path,
     ir: &dq_core::Ir<'_>,
     format_name: &str,
+    facts: Option<&mut FileFacts<'_>>,
     report: &mut Report<'_>,
 ) -> anyhow::Result<Vec<RuleReach>> {
     let reached = report.evaluate(evaluator, file, ir, format_name);
+    if let Some(facts) = facts {
+        for error in facts.add_document(ir) {
+            report.record_run_error(Place::File(file.to_owned()), error);
+        }
+    }
     if let Some(loaded) = plugins
         && let Some(runtime) = loaded.runtime.as_ref()
     {

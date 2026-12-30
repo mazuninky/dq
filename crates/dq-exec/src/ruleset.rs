@@ -82,7 +82,9 @@ impl RuleSet {
     ///   rules, and for an empty list.
     /// - [`ExecError::NoFormat`] for an empty `match.format`, and
     ///   [`ExecError::UnknownFormat`] for a name in it dq has no format of,
-    ///   in a rule or in a rule nested in it.
+    ///   in a rule, in a source of it or in a rule nested in it.
+    /// - [`ExecError::InvalidCollect`] for `check.collect` without a `jq` or a
+    ///   source, in a nested rule, or in one with a `match`, `loc` or `fix`.
     /// - [`ExecError::InvalidExcept`] for an `except` entry that has no
     ///   `reason`, or neither `path` nor `where`, and for `except` in a
     ///   nested rule.
@@ -538,7 +540,8 @@ fn recover_rule_id(yaml: &str, document: usize, item: Option<usize>) -> Option<S
 ///
 /// Sentinel-encoded [`CheckParseError`] payloads become structured
 /// [`ExecError::CheckMutuallyExclusive`] / [`ExecError::CheckMissing`]
-/// / [`ExecError::CompositeIncomplete`] errors. Everything else falls
+/// / [`ExecError::CompositeIncomplete`] / [`ExecError::InvalidCollect`]
+/// errors. Everything else falls
 /// through to [`ExecError::Parse`].
 fn map_rule_parse_error(
     err: serde_norway::Error,
@@ -562,6 +565,10 @@ fn map_rule_parse_error(
                     missing_field,
                 }
             }
+            CheckParseError::Collect(problem) => ExecError::InvalidCollect {
+                rule_id,
+                message: problem.message(),
+            },
         };
     }
     ExecError::Parse {
@@ -868,6 +875,113 @@ check:
         let unknown = format!("{RULE_A}except: [{{path: a, reason: r, wherre: x}}]\n");
         let err = RuleSet::from_str(&unknown, RuleSource::Inline).expect_err("unknown field");
         assert!(err.to_string().contains("wherre"), "{err}");
+    }
+
+    /// A rule over several files: `check` is the inside of its `check`, and
+    /// `rest` further keys, both in flow style.
+    fn over_files(check: &str, rest: &str) -> Result<RuleSet> {
+        let yaml = format!(
+            "{{id: t.r, description: d, severity: error, check: {{{check}, message: m}}{rest}}}"
+        );
+        RuleSet::from_str(&yaml, RuleSource::Inline)
+    }
+
+    const SOURCE: &str = "s: {match: {format: yaml}, jq: .a}";
+
+    #[test]
+    fn from_str_reads_the_sources_of_a_rule_over_several_files() {
+        let sources = "b: {match: {format: [json, yaml], glob: x/*}, jq: .b, pointer: .p}, \
+                       a: {match: {format: [yaml, toml]}, jq: .a}";
+        let set = over_files(&format!("collect: {{{sources}}}, jq: '.b[]'"), "").expect("parse");
+        let rule = &set.rules[0];
+        assert_eq!(rule.match_.format, ["json", "yaml", "toml"]);
+        assert_eq!(rule.match_.glob, None);
+        match &rule.check {
+            Check::Collect { sources, jq, .. } => {
+                let names: Vec<_> = sources.keys().map(String::as_str).collect();
+                assert_eq!((names, jq.as_str()), (vec!["b", "a"], ".b[]"));
+                assert_eq!(sources["b"].pointer.as_deref(), Some(".p"));
+            }
+            other => panic!("expected a check over several files, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_str_refuses_a_check_over_several_files_that_cannot_be() {
+        let good = format!("collect: {{{SOURCE}}}, jq: .");
+        let nested = format!(
+            "extract: ., nested: {{id: t.n, description: d, severity: error, match: {{format: \
+             yaml}}, check: {{{good}, message: m}}}}"
+        );
+        for (check, rest, needle) in [
+            (format!("collect: {{{SOURCE}}}"), "", "`jq`"),
+            ("collect: {}, jq: .".to_owned(), "", "no source"),
+            (good.clone(), ", match: {format: yaml}", "`match`"),
+            (good.clone(), ", loc: {line: .l}", "`loc`"),
+            (good.clone(), ", fix: {jq: .}", "`fix`"),
+            (nested, "", "nested"),
+        ] {
+            match over_files(&check, rest) {
+                Err(ExecError::InvalidCollect { rule_id, message }) => {
+                    assert_eq!(rule_id, "t.r");
+                    assert!(message.contains(needle), "{check}{rest}: {message}");
+                }
+                other => panic!("{check}{rest}: expected InvalidCollect, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn from_str_refuses_a_bad_source_and_a_second_kind_of_check() {
+        for (source, needle) in [
+            ("jq: .", "missing field `match`"),
+            ("match: {}, jq: .", "missing field `format`"),
+            ("match: {format: yaml}", "missing field `jq`"),
+            ("match: {format: yaml}, jq: ", "missing field `jq`"),
+            ("match: {format: yaml}, jq: ., bogus: 1", "bogus"),
+            ("match: {format: yml}, jq: .", "yml"),
+            ("match: {format: []}, jq: .", "format"),
+        ] {
+            let err = over_files(&format!("collect: {{s: {{{source}}}}}, jq: ."), "")
+                .expect_err(source)
+                .to_string();
+            assert!(err.contains(needle), "{source}: {err}");
+        }
+        let err = over_files(&format!("collect: {{{SOURCE}, {SOURCE}}}, jq: ."), "")
+            .expect_err("one name twice");
+        assert!(err.to_string().contains("duplicate source `s`"), "{err}");
+        let nested = "extract: ., nested: {id: t.n, description: d, severity: error, match: \
+                      {format: yaml}, check: {jq: ., message: m}}";
+        for other in ["schema: {}", nested] {
+            match over_files(&format!("collect: {{{SOURCE}}}, jq: ., {other}"), "") {
+                Err(ExecError::CheckMutuallyExclusive { present_fields, .. }) => {
+                    let field = other.split(':').next().unwrap_or_default();
+                    assert_eq!(present_fields, ["collect", field]);
+                }
+                result => panic!("{other}: expected CheckMutuallyExclusive, got {result:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn from_str_requires_a_match_with_a_value_of_every_other_rule() {
+        let without = RULE_A.replace("match:\n  format: yaml\n", "");
+        let err = RuleSet::from_str(&without, RuleSource::Inline).expect_err("no match");
+        assert!(err.to_string().contains("missing field `match`"), "{err}");
+        let null = RULE_A.replace("match:\n  format: yaml\n", "match:\n");
+        RuleSet::from_str(&null, RuleSource::Inline).expect_err("a match without a value");
+        // The first missing key is named, as when `match` was the only way.
+        let neither = "{id: a.one, description: d, severity: error}";
+        for (rule, key) in [
+            (neither.to_owned(), "`match`"),
+            (neither.replace('}', ", match: {format: yaml}}"), "`check`"),
+        ] {
+            let err = RuleSet::from_str(&rule, RuleSource::Inline).expect_err("a missing key");
+            assert!(
+                err.to_string().contains(&format!("missing field {key}")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
