@@ -7,9 +7,14 @@
 //! ([`diagnostic`]) and a line on stderr ([`RuleErrors::log`]), and the run's
 //! error is [`RuleErrorFail`] (exit 3). `--allow-rule-errors` keeps all of it
 //! off: the rule runtime logs a warning and the run passes.
+//!
+//! The `where` of an `except` entry that raises is a rule error too. In
+//! `lint` and `check` the rule did run, and the entry does not cover the
+//! finding it raised on; `fix` does not apply the rule's fix
+//! ([`RuleErrors::log_fix`]).
 
 use camino::{Utf8Path, Utf8PathBuf};
-use dq_exec::{Diagnostic, RuleError, Severity};
+use dq_exec::{Diagnostic, RuleError, RuleErrorStage, Severity};
 use indexmap::IndexSet;
 
 use crate::error::RuleErrorFail;
@@ -37,37 +42,92 @@ impl RuleErrors {
         self.errors.is_empty()
     }
 
-    /// Name every rule error on stderr, one line each. At `error` level, so
-    /// `-q` shows them too.
+    /// Name every rule error of `lint` or `check` on stderr, one line each.
+    /// At `error` level, so `-q` shows them too.
     pub(crate) fn log(&self) {
+        self.log_as(|stage| {
+            if in_exception(stage) {
+                "exception raised on a finding"
+            } else {
+                "rule did not run"
+            }
+        });
+    }
+
+    /// [`Self::log`] for `fix`, which does not apply the fix of a rule that
+    /// cannot say whether it accepts a finding.
+    pub(crate) fn log_fix(&self) {
+        self.log_as(|stage| {
+            if in_exception(stage) {
+                "fix was not applied"
+            } else {
+                "rule did not run"
+            }
+        });
+    }
+
+    /// A line per error, with what `consequence` says its stage led to.
+    fn log_as(&self, consequence: impl Fn(RuleErrorStage) -> &'static str) {
         for (file, error) in &self.errors {
             tracing::error!(
                 rule_id = %error.rule_id,
                 file = %file,
                 field = %error.stage,
                 error = %error.error,
-                "rule did not run",
+                "{}",
+                consequence(error.stage),
             );
+        }
+    }
+
+    /// What a [`RULE_ID`] result of the run means, for a rule catalogue.
+    pub(crate) fn description(&self) -> &'static str {
+        if self
+            .errors
+            .iter()
+            .any(|(_, error)| in_exception(error.stage))
+        {
+            "A jq expression of a rule raised an error: findings of the rule may be missing, or \
+             reported though an exception was meant to cover them."
+        } else {
+            "A rule raised a jq error and did not run on the file: its findings may be missing."
         }
     }
 
     /// The run's error; `None` when no rule raised.
     pub(crate) fn failure(&self) -> Option<RuleErrorFail> {
         let count = self.errors.len();
-        (count > 0).then_some(RuleErrorFail { count })
+        (count > 0).then_some(RuleErrorFail {
+            count,
+            exceptions_only: self
+                .errors
+                .iter()
+                .all(|(_, error)| in_exception(error.stage)),
+        })
     }
+}
+
+/// Whether the error is of an `except` entry: it comes after the check, so
+/// no finding is missing.
+fn in_exception(stage: RuleErrorStage) -> bool {
+    matches!(stage, RuleErrorStage::ExceptWhere { .. })
 }
 
 /// The result `error` is in a structured report: on `file`, at its start —
 /// the error is the rule's, not a place in the file.
 pub(crate) fn diagnostic(file: &Utf8Path, error: &RuleError) -> Diagnostic {
+    let what = if in_exception(error.stage) {
+        format!(
+            "an exception of rule '{}' raised on a finding",
+            error.rule_id
+        )
+    } else {
+        format!("rule '{}' did not run", error.rule_id)
+    };
     Diagnostic {
         rule_id: RULE_ID.to_owned(),
         severity: Severity::Error,
-        message: format!(
-            "rule '{}' did not run: {}: {}",
-            error.rule_id, error.stage, error.error
-        ),
+        message: format!("{what}: {}: {}", error.stage, error.error),
         file: Some(file.to_owned()),
         line: 1,
         col: 1,
@@ -119,5 +179,30 @@ mod tests {
         assert_eq!(found.rule_id, "lint.rule_error");
         assert_eq!(found.severity, Severity::Error);
         assert_eq!((found.line, found.col), (1, 1));
+    }
+
+    #[test]
+    fn an_exception_that_raised_is_not_a_rule_that_did_not_run() {
+        let file = Utf8Path::new("a.yaml");
+        let error = raised("t.r", RuleErrorStage::ExceptWhere { number: 2 });
+        assert_eq!(
+            diagnostic(file, &error).message,
+            "an exception of rule 't.r' raised on a finding: except.where #2: \
+             jq runtime error: boom"
+        );
+        let message = |errors: &RuleErrors| errors.failure().map(|fail| fail.to_string());
+        let mut errors = RuleErrors::default();
+        errors.record(file, error);
+        assert_eq!(
+            message(&errors).as_deref(),
+            Some(
+                "1 rule error(s): an exception raised on a finding (--allow-rule-errors to accept)"
+            )
+        );
+        assert!(errors.description().contains("an exception was meant"));
+        // Beside a rule that did not run, a finding may be missing again.
+        errors.record(file, raised("t.r", RuleErrorStage::CheckJq));
+        let message = message(&errors).expect("a failure");
+        assert!(message.contains("findings may be missing"), "{message}");
     }
 }

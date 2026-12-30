@@ -181,7 +181,7 @@ pub fn run(
 
     let result = bulk::run_per_file(expanded.clone(), &op, cli, out);
     let rule_errors = in_file_order(&expanded, op.rule_errors);
-    rule_errors.log();
+    rule_errors.log_fix();
     match (result, rule_errors.failure()) {
         (Ok(()), Some(failure)) => Err(anyhow::Error::new(failure)),
         // "Some files would change" does not answer whether every rule ran.

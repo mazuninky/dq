@@ -24,13 +24,15 @@ pub struct LintArgs {
     pub rules: Vec<String>,
 
     /// Accept rules that raise a jq error in `match.filter` or `check.jq`
-    /// and so did not run: warn instead of failing the run (exit 3).
+    /// and so did not run, or in the `where` of an `except` entry: warn
+    /// instead of failing the run (exit 3).
     #[arg(long)]
     pub allow_rule_errors: bool,
 
-    /// Fail the run (exit 3) when a rule not from `@std` checked no file, so
-    /// give it all the files the rules are for; refused (exit 6) when no rule
-    /// outside `@std` was loaded.
+    /// Fail the run (exit 3) when a rule not from `@std` checked no file,
+    /// and on every `except` entry that covers nothing, not only those for
+    /// one file, so give it all the files the rules are for; refused (exit 6)
+    /// when no rule outside `@std` was loaded.
     #[arg(long)]
     pub require_used: bool,
 }

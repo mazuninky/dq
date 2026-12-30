@@ -57,7 +57,8 @@ pub struct RuleTestCase {
     pub name: String,
     /// The path the case is evaluated under: `match.glob` is matched
     /// against it and diagnostics carry it. Nothing is read there. It is
-    /// relative and has no `..`. `None` is the path of the fixture file.
+    /// relative and has no `..`. `None` is the path of the fixture file,
+    /// which the `path` of an `except` entry does not match.
     #[serde(default, deserialize_with = "path_or_empty")]
     pub path: Option<Utf8PathBuf>,
     /// Raw input text, parsed according to `format`.
@@ -342,8 +343,12 @@ fn run_case(
     // to the `line:col` `dq lint` reports, so a fixture's `line:` holds;
     // elsewhere (the span-less YAML and JSON readers) it falls through to
     // `(1, 1)`.
-    let path = case.path.as_deref().unwrap_or(fixture);
-    let actual = evaluator.evaluate(path, &doc.as_ir(), &format);
+    // A case without a `path` runs under the fixture's, which the `path` of an
+    // `except` entry is not about.
+    let actual = match case.path.as_deref() {
+        Some(path) => evaluator.evaluate(path, &doc.as_ir(), &format),
+        None => evaluator.evaluate_unnamed(fixture, &doc.as_ir(), &format),
+    };
     compare(
         fixture.to_path_buf(),
         case.name,

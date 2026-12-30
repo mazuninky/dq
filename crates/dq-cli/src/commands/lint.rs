@@ -31,6 +31,8 @@ use crate::output::Reporter;
 ///   still linted and the report written.
 /// - [`crate::error::UnusedRuleFail`] (exit 3) under `--require-used` when
 ///   a rule that is not of `@std` checked no file.
+/// - [`crate::error::UnusedExceptionFail`] (exit 3) when an `except` entry of
+///   a rule covers no finding.
 pub fn run(
     cli: &Cli,
     args: &LintArgs,

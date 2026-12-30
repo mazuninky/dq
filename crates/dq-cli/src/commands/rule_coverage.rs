@@ -53,7 +53,7 @@ impl RequireUsed {
     }
 
     /// Whether a rule from `source` must check a file.
-    fn covers(self, source: &RuleSource) -> bool {
+    pub(crate) fn covers(self, source: &RuleSource) -> bool {
         match self {
             Self::Nothing => false,
             Self::AllButStd => !matches!(source, RuleSource::Std(_)),
@@ -266,7 +266,7 @@ impl<'a> RuleCoverage<'a> {
 
 /// The rule file or directory `source` names, as the user would from `cwd`.
 /// `None` for an inline or an `@std` rule, which is no file.
-fn source_path(source: &RuleSource, cwd: &Utf8Path) -> Option<Utf8PathBuf> {
+pub(crate) fn source_path(source: &RuleSource, cwd: &Utf8Path) -> Option<Utf8PathBuf> {
     match source {
         RuleSource::Local(path) => match path.strip_prefix(cwd) {
             // `cwd` itself: `--rules .`

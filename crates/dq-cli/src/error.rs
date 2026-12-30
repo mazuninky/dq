@@ -215,7 +215,8 @@ pub struct LintWarnStrict {
 }
 
 /// Marker error returned by `lint`, `check` and `fix` when a rule raised in
-/// its `match.filter` or `check.jq` and so did not run on some file. Maps to
+/// its `match.filter` or `check.jq` and so did not run on some file, or in the
+/// `where` of an `except` entry. Maps to
 /// exit code 3 (`PARSE_ERROR`), the code of a rule that does not compile:
 /// "no findings" would mean "not checked".
 ///
@@ -223,10 +224,15 @@ pub struct LintWarnStrict {
 /// report it is a `lint.rule_error` result; the marker only carries how many
 /// there are. `--allow-rule-errors` turns them into warnings.
 #[derive(Debug, thiserror::Error)]
-#[error("{count} rule error(s): findings may be missing (--allow-rule-errors to accept)")]
+#[error(
+    "{count} rule error(s): {} (--allow-rule-errors to accept)",
+    if *.exceptions_only { "an exception raised on a finding" } else { "findings may be missing" }
+)]
 pub struct RuleErrorFail {
     /// Number of rule errors: one per rule, file, rule field and error text.
     pub count: usize,
+    /// Every one is of an `except` entry, so no check was skipped.
+    pub exceptions_only: bool,
 }
 
 /// Marker error returned by `lint` and `check` under `--require-used` when a
@@ -240,6 +246,19 @@ pub struct RuleErrorFail {
 #[error("{count} rule(s) checked no file (--require-used)")]
 pub struct UnusedRuleFail {
     /// Number of rules that checked no file.
+    pub count: usize,
+}
+
+/// Marker error returned by `lint` and `check` when an `except` entry of a
+/// rule covers no finding. Maps to exit code 3 (`PARSE_ERROR`), as
+/// [`UnusedRuleFail`] does: the rule says something that is not so.
+///
+/// Each entry has already been named on stderr, and in a structured report it
+/// is a `lint.unused_exception` result.
+#[derive(Debug, thiserror::Error)]
+#[error("{count} exception(s) cover no finding")]
+pub struct UnusedExceptionFail {
+    /// Number of entries that cover nothing.
     pub count: usize,
 }
 

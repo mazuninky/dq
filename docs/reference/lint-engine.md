@@ -39,7 +39,8 @@ stops at such a file: it writes files.
 A rule that raises a jq error did not run, and its findings may be missing, so
 that run exits 3 as well; see [below](#a-rule-that-raises). So does a run under
 `--require-used` in which a rule checked no file; see
-[below](#a-rule-that-checks-nothing).
+[below](#a-rule-that-checks-nothing). A finding a rule accepts through
+[`except`](#exceptions) does not count; an exception that covers nothing exits 3.
 
 ## Rule files
 
@@ -50,7 +51,7 @@ among all the rules of the file; an error in its `check` or `match.format` names
 its `id` when it has one. An empty list is an error.
 
 Fields are checked strictly (`deny_unknown_fields` on the rule and on `match`,
-`check`, `loc`, `fix`): a typo is a parse error naming the field. The loader
+`check`, `loc`, `fix`, `except`): a typo is a parse error naming the field. The loader
 stops at the first broken rule.
 
 ```yaml
@@ -69,6 +70,9 @@ loc:                             # optional; where to point the diagnostic
   pointer: '"/spec/containers/" + (.idx | tostring)'
 fix:                             # optional; see "Fixes"
   ops: '[...]'
+except:                          # optional; accepted findings, see "Exceptions"
+  - path: k8s/dev/shell.yaml
+    reason: a debug shell for the dev cluster
 references:                      # optional; URLs shown by `dq explain`
   - https://example.org/policy
 ```
@@ -77,8 +81,8 @@ references:                      # optional; URLs shown by `dq explain`
 `json`, `toml`, `markdown`, `dockerfile`, `hcl`, `xml`, …). A name dq does not
 have, or an empty list, is an error (exit 3): such a rule would never apply.
 All jq strings
-(`filter`, `check.jq`, `extract`, `loc.*`, `fix.*`) and `glob` are compiled
-once when the evaluator is built; a compile error names the rule (exit 3).
+(`filter`, `check.jq`, `extract`, `loc.*`, `fix.*`, `except.where`) and the globs
+are compiled once when the evaluator is built; a compile error names the rule (exit 3).
 
 ## Evaluation
 
@@ -133,6 +137,11 @@ check or the document start: it stays a warning. `dq test` fails a case whose
 rule raises. In the library, `Evaluator::evaluate` returns the errors beside the
 diagnostics.
 
+An [`except`](#exceptions) `where` that raises is reported the same way under
+`except.where #N`, and accepted by the same flag, but the rule did run: only the
+exception is in doubt, so that entry does not cover the finding it raised on. `fix`
+does not apply the rule's fix to that document, not with the flag either.
+
 ### A rule that checks nothing
 
 A typo in `match.glob` or `match.filter` keeps a rule off every file, and "no
@@ -169,13 +178,67 @@ A rule that raised, or that is for a file that does not parse, is not reported a
 second time as unused: the run already fails and says why. Under
 `--allow-rule-errors` a rule that raised on every file is. When several things
 fail a run, its last line on stderr is about the first of: a file that does not
-parse, a rule error, an unused rule. Each is named on stderr; under `-q` only the
+parse, a rule error, an unused rule, an unused exception. Each is named on stderr; under `-q` only the
 first of several files that do not parse is.
 
 The count sees the gates of the rule itself, not the check. A typo inside
 `check.jq` (`.spec.contaners[]?`), or in the `match` of a composite's nested rule,
 checks every file and finds nothing; a
 [fixture](#fixture-tests-dq-test) catches it.
+
+### Exceptions
+
+A finding that is right in general and accepted in one place goes into the rule's
+`except`, with the reason:
+
+```yaml
+except:
+  - path: jobs/edge.hcl            # a glob, matched as match.glob is
+    where: '.task == "proxy"'      # jq over the violation; the first output must be truthy
+    reason: terminates TLS on 443  # required
+```
+
+An entry has `path`, `where` or both, and covers a finding when all it has holds.
+`where` sees the value `loc.*` sees: the violation of a `jq` check, the value at
+the error's place in a schema check, the nested rule's violation in a composite
+one.
+
+- **A covered finding is no failure, and is not hidden.** It leaves `diagnostics`
+  and does not count for the exit code. The data formats (`json`, `yaml`, `toml`,
+  `toon`, `jsonl`) list it under `suppressed`, the fields of a finding plus
+  `reason`; the key is there when a loaded rule has `except`. SARIF keeps the
+  result, with the reason as the `justification` of its `suppressions`; the other
+  results of such a run have an empty list there, as the standard asks. `-v` prints
+  the number on stderr. The console, JUnit and TAP do not list it.
+- **An entry that covers nothing is an error**, so that an exception does not
+  outlive its reason: a result under `lint.unused_exception`, severity `error`, at
+  the rule file or directory, a line on stderr, and exit 3. dq says so when `path`
+  is a plain file name and the rule saw all of that file: no document left out by
+  `--doc N`, none on which the check raised, no embedded text it could not read. In
+  every other case (a glob, an entry with only `where`, a file outside the run) it
+  cannot know that the entry is stale, and says so under `--require-used` alone.
+  Never reported: an entry of a rule that checked no file, one whose file does not
+  parse, and one whose `where` raised (unless `--allow-rule-errors` accepts that).
+- **A `where` that raises** on a finding is a [rule error](#a-rule-that-raises):
+  exit 3. The entry does not cover that finding, not under `--allow-rule-errors`
+  either.
+- **`dq fix`** does not apply the rule's fix to a document with a covered finding,
+  since a fix is written for the whole document, and says so in a warning.
+- **`dq test`** applies `except`. A case without `path` meets no entry that has one,
+  and an entry no case uses is not an error.
+
+A composite rule's `<id>.parse-failed` is covered by an entry without `where`. Its
+findings about the rule itself (`composite-error`, `composite-extract-…`) are never
+covered. A `nested` rule takes no `except`: it goes into the outer one. To except a
+finding of an `@std` rule, copy the rule with `dq rules add`.
+
+GitHub Code Scanning [does not read](https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/sarif-support-for-code-scanning)
+`suppressions`: a covered finding in an uploaded SARIF file is a result like any
+other there. To leave it out, drop the suppressed results before the upload:
+
+```sh
+dq lint -F sarif 'k8s/**/*.yaml' | jq 'del(.runs[].results[] | select(.suppressions | length > 0))' > lint.sarif
+```
 
 ### Diagnostics
 

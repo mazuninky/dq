@@ -28,6 +28,13 @@ breaking changes are listed first under Changed.
   `lint.unused_rule` result and exit 3. A typo in `match.glob` or `match.filter`
   gave "no findings" and exit 0. `lint` does not ask it of `@std` rules, and is
   refused (exit 6) when it loaded no others.
+- `except` in a rule: findings accepted in one place, by `path`, by a jq `where`
+  over the violation or by both, each with a required `reason`. A covered finding
+  does not fail the run; the data formats list it under `suppressed`, SARIF under
+  `suppressions`. An entry that covers nothing is a `lint.unused_exception` result
+  and exit 3: for a plain file name when the rule saw all of that file, else under
+  `--require-used`. A `where` that raises exits 3. `dq fix` does not apply the
+  rule's fix to a document with a covered finding.
 
 ### Changed
 

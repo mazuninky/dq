@@ -46,6 +46,12 @@
 //!    file via the formula in design D3.
 //! 6. Prefix every projected diagnostic's message with the outer
 //!    `message` template so users see `<outer message>: <inner message>`.
+//!
+//! The `except` entries of the outermost rule are tried where a finding is
+//! made, on the nested rule's violation; the findings they cover are projected
+//! like the others. A parse failure has no violation value, so only an entry
+//! without `where` covers it, and the diagnostics about the rule itself
+//! (`composite-*`) are pushed past the entries.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -60,6 +66,7 @@ use crate::error::{ExecError, Result};
 use crate::evaluator::{
     CompiledRule, Evaluation, JqCache, RuleReach, compile_rule_to_depth, run_on_document,
 };
+use crate::exceptions::{ExceptionRun, SuppressedFinding};
 use crate::rule::Rule;
 use crate::ruleset::RuleSource;
 
@@ -186,7 +193,9 @@ pub(crate) fn compile_composite(
 ///
 /// Returns how far the outer rule got: [`RuleReach::Checked`] when every item
 /// was gone through, [`RuleReach::Raised`] when the nested rule raised on
-/// one, [`RuleReach::ExtractFailed`] when there was no array of items.
+/// one, [`RuleReach::ExtractFailed`] when there was no array of items. An
+/// item that was not checked, at any depth, is noted in `exceptions`
+/// ([`ExceptionRun::mark_partial`]).
 // Crate-internal entry point with the same plural-context surface as
 // the existing `evaluate_one_rule_at_depth` (rule, path, ir, depth
 // budget, output buffer). Bundling the arguments into a struct
@@ -200,6 +209,7 @@ pub(crate) fn run_composite(
     ir: &dq_core::Ir<'_>,
     current_depth: usize,
     max_depth: usize,
+    exceptions: &mut ExceptionRun<'_>,
     out: &mut Evaluation,
 ) -> RuleReach {
     let outer_id = outer_rule.rule.id.as_str();
@@ -288,7 +298,7 @@ pub(crate) fn run_composite(
     let mut anchors = HashMap::new();
     let mut reach = RuleReach::Checked;
     for item in array {
-        let raised = process_extract_item(
+        let nested = process_extract_item(
             outer_rule,
             composite,
             path,
@@ -297,10 +307,16 @@ pub(crate) fn run_composite(
             item,
             current_depth,
             max_depth,
+            exceptions,
             out,
         );
-        if raised {
-            reach = RuleReach::Raised;
+        match nested {
+            Some(RuleReach::Raised) => {
+                reach = RuleReach::Raised;
+                exceptions.mark_partial();
+            }
+            None | Some(RuleReach::ExtractFailed) => exceptions.mark_partial(),
+            Some(_) => {}
         }
     }
     reach
@@ -308,8 +324,9 @@ pub(crate) fn run_composite(
 
 /// Process one item from the extract result array — validate its shape,
 /// look up the format, parse `value`, and either emit a parse-failed
-/// diagnostic or recurse into the nested rule. Returns whether the nested
-/// rule raised, so that the item was not checked.
+/// diagnostic or recurse into the nested rule. Returns how far the nested
+/// rule got, or `None` for an item it was not given: one of a wrong shape, or
+/// a text that does not parse.
 #[allow(clippy::too_many_arguments)]
 fn process_extract_item<'i>(
     outer_rule: &CompiledRule,
@@ -320,8 +337,9 @@ fn process_extract_item<'i>(
     item: &'i dq_core::Value,
     current_depth: usize,
     max_depth: usize,
+    exceptions: &mut ExceptionRun<'_>,
     out: &mut Evaluation,
-) -> bool {
+) -> Option<RuleReach> {
     let outer_id = outer_rule.rule.id.as_str();
     let map = match item {
         dq_core::Value::Map(m) => m,
@@ -338,7 +356,7 @@ fn process_extract_item<'i>(
                 "composite extract item is not an object".to_owned(),
                 "composite-extract-malformed",
             ));
-            return false;
+            return None;
         }
     };
     let fields = ["value", "format", "anchor"].map(|field| string_field(map, field));
@@ -356,7 +374,7 @@ fn process_extract_item<'i>(
                 message,
                 "composite-extract-malformed",
             ));
-            return false;
+            return None;
         }
     };
 
@@ -368,7 +386,7 @@ fn process_extract_item<'i>(
             format!("composite extract item names unknown format `{format_str}`"),
             "composite-extract-unknown-format",
         ));
-        return false;
+        return None;
     }
     let parser = match dq_core::by_name(format_str) {
         Some(p) => p,
@@ -386,7 +404,7 @@ fn process_extract_item<'i>(
                 ),
                 "composite-extract-unknown-format",
             ));
-            return false;
+            return None;
         }
     };
 
@@ -421,7 +439,7 @@ fn process_extract_item<'i>(
                 Some((line, col)) => anchor_position.project(line, col),
                 None => (anchor_position.line, anchor_position.col),
             };
-            out.diagnostics.push(Diagnostic {
+            let diagnostic = Diagnostic {
                 rule_id: format!("{outer_id}.parse-failed"),
                 severity: Severity::Error,
                 message,
@@ -431,8 +449,9 @@ fn process_extract_item<'i>(
                 span: None,
                 references: outer_rule.rule.references.clone(),
                 fix: None,
-            });
-            return false;
+            };
+            out.record_finding(diagnostic, None, exceptions);
+            return None;
         }
     };
 
@@ -449,19 +468,20 @@ fn process_extract_item<'i>(
         inner_format,
         current_depth + 1,
         max_depth,
+        exceptions,
         &mut inner_evaluation,
     );
     // A nested rule that raised is reported under its own id, as a
     // top-level rule would be.
     out.rule_errors.append(&mut inner_evaluation.rule_errors);
 
-    // Project every inner diagnostic onto outer-file coordinates and
+    // Project every inner finding onto outer-file coordinates and
     // prepend the outer message prefix.
-    for inner in inner_evaluation.diagnostics {
+    let project = |inner: Diagnostic| {
         let (projected_line, projected_col) = anchor_position.project(inner.line, inner.col);
         let projected_message =
             crate::evaluator::prefixed(&composite.message_prefix, &inner.message);
-        out.diagnostics.push(Diagnostic {
+        Diagnostic {
             rule_id: inner.rule_id,
             severity: inner.severity,
             message: projected_message,
@@ -471,9 +491,21 @@ fn process_extract_item<'i>(
             span: None,
             references: inner.references,
             fix: None,
-        });
-    }
-    nested_reach == RuleReach::Raised
+        }
+    };
+    out.diagnostics
+        .extend(inner_evaluation.diagnostics.into_iter().map(project));
+    out.suppressed
+        .extend(
+            inner_evaluation
+                .suppressed
+                .into_iter()
+                .map(|covered| SuppressedFinding {
+                    diagnostic: project(covered.diagnostic),
+                    reason: covered.reason,
+                }),
+        );
+    Some(nested_reach)
 }
 
 /// Outer anchor position resolved from an `anchor` pointer string.

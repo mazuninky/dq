@@ -18,6 +18,8 @@ pub mod diagnostic;
 pub mod error;
 /// Pre-compiled rule runner — `Evaluator::evaluate_file` is the per-file entry point.
 pub mod evaluator;
+/// Which findings the `except` entries of a rule accept.
+pub(crate) mod exceptions;
 /// M10 autofix runtime — `Fixer::apply` runs every applicable rule's
 /// `fix.jq` against a document.
 pub mod fixer;
@@ -43,9 +45,10 @@ pub mod test_runner;
 pub use diagnostic::{Diagnostic, Severity};
 pub use error::{ExecError, Result};
 pub use evaluator::{Evaluation, Evaluator, RuleError, RuleErrorStage, RuleReach};
+pub use exceptions::{ExceptionUse, SuppressedFinding};
 pub use fixer::{FixOutcome, Fixer};
 pub use loader::{LoaderArgs, RuleLoader};
-pub use rule::{Check, Rule, RuleCheck, RuleFix, RuleLoc, RuleMatch, SchemaNotes};
+pub use rule::{Check, Rule, RuleCheck, RuleException, RuleFix, RuleLoc, RuleMatch, SchemaNotes};
 pub use ruleset::{RuleSet, RuleSource};
 pub use test_runner::{
     ExpectedOutcome, ExpectedViolation, RuleTestCase, RuleTestFile, RuleTester, TestOutcome,

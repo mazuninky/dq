@@ -47,6 +47,10 @@ impl Reporter for ToonReporter {
     fn wants_rule_counts(&self) -> bool {
         true
     }
+
+    fn wants_suppressed(&self) -> bool {
+        true
+    }
 }
 
 /// Opens a float marker: U+E000, a private-use character TOON writes bare.

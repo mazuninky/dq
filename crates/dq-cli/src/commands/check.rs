@@ -33,6 +33,8 @@ use crate::output::Reporter;
 ///   and `--allow-rule-errors` is not set.
 /// - [`crate::error::UnusedRuleFail`] (exit 3) under `--require-used` when
 ///   the rule checked no file, an `@std` one too: the user named it.
+/// - [`crate::error::UnusedExceptionFail`] (exit 3) when an `except` entry of
+///   the rule covers no finding.
 /// - [`crate::error::LintFail`] / [`crate::error::LintWarnStrict`] for
 ///   non-zero exit codes (see [`crate::commands::lint_core`]).
 pub fn run(

@@ -18,9 +18,10 @@
 //! - 3 — `PARSE_ERROR` — source could not be parsed (includes Go-template
 //!   guard rejections from [`dq_core::Error::TemplatedFile`]). Rules share
 //!   the code: one that is invalid or does not compile, and one that raised
-//!   in `match.filter` or `check.jq` ([`crate::error::RuleErrorFail`]) or,
-//!   under `--require-used`, checked no file
-//!   ([`crate::error::UnusedRuleFail`]).
+//!   in `match.filter`, `check.jq` or `except.where`
+//!   ([`crate::error::RuleErrorFail`]), under `--require-used` checked no
+//!   file ([`crate::error::UnusedRuleFail`]), or has an exception that covers
+//!   nothing ([`crate::error::UnusedExceptionFail`]).
 //! - 4 — `VALIDATE_FAIL` — `validate` reports the document is invalid;
 //!   also `self update` refusing a downloaded archive at its checksum gate.
 //! - 5 — `IO_ERROR` — read-side IO failure (couldn't read source file).
@@ -62,7 +63,8 @@ use dq_plugin::PluginError;
 
 use crate::error::{
     BulkPartialFailure, CheckPending, DocOutOfRange, DocOutOfRangeEverywhere, InvalidInput,
-    LintFail, LintWarnStrict, RuleErrorFail, UnusedRuleFail, ValidateFail, WrongType,
+    LintFail, LintWarnStrict, RuleErrorFail, UnusedExceptionFail, UnusedRuleFail, ValidateFail,
+    WrongType,
 };
 use crate::skill::SkillError;
 
@@ -111,10 +113,11 @@ pub fn exit_code_for_error(err: &anyhow::Error) -> i32 {
     if err.downcast_ref::<LintWarnStrict>().is_some() {
         return GENERIC;
     }
-    // A rule raised and did not run, or ran on no file: the family of a rule
-    // that does not compile.
+    // A rule raised, ran on no file, or excepts what is not there: the family
+    // of a rule that does not compile.
     if err.downcast_ref::<RuleErrorFail>().is_some()
         || err.downcast_ref::<UnusedRuleFail>().is_some()
+        || err.downcast_ref::<UnusedExceptionFail>().is_some()
     {
         return PARSE_ERROR;
     }
@@ -177,10 +180,9 @@ pub fn exit_code_for_error(err: &anyhow::Error) -> i32 {
             // failures all share the PARSE_ERROR family — the user's input
             // (rule YAML / jq / glob) was syntactically wrong.
             // A `match.format` that is empty, or names a format dq does not
-            // have, is of that kind too.
-            "parse" | "rule_compile" | "glob_compile" | "no_format" | "unknown_format" => {
-                PARSE_ERROR
-            }
+            // have, and an invalid `except` are of that kind too.
+            "parse" | "rule_compile" | "glob_compile" | "no_format" | "unknown_format"
+            | "invalid_except" => PARSE_ERROR,
             // Unknown `@std/<ns>` / unresolvable rule path / a rule directory
             // without a rule / a file where that directory should be —
             // caller-side input error, same family as `unsupported_format`.
@@ -423,8 +425,13 @@ mod tests {
     #[test]
     fn maps_rule_errors_and_rules_that_never_apply() {
         let code = |err: anyhow::Error| exit_code_for_error(&err);
-        assert_eq!(code(RuleErrorFail { count: 1 }.into()), PARSE_ERROR);
+        let raised = RuleErrorFail {
+            count: 1,
+            exceptions_only: false,
+        };
+        assert_eq!(code(raised.into()), PARSE_ERROR);
         assert_eq!(code(UnusedRuleFail { count: 1 }.into()), PARSE_ERROR);
+        assert_eq!(code(UnusedExceptionFail { count: 1 }.into()), PARSE_ERROR);
         let unknown_format = ExecError::UnknownFormat {
             rule_id: "t.r".to_owned(),
             format: "jsn".to_owned(),
@@ -435,6 +442,14 @@ mod tests {
             rule_id: "t.r".to_owned(),
         };
         assert_eq!(code(no_format.into()), PARSE_ERROR);
+        let except = ExecError::InvalidExcept {
+            rule_id: "t.r".to_owned(),
+            message: "except #1 needs a `reason`".to_owned(),
+        };
+        assert_eq!(
+            exit_code_for_error(&anyhow::Error::new(except)),
+            PARSE_ERROR
+        );
         let no_rules = ExecError::NoRules { path: "d".into() };
         assert_eq!(code(no_rules.into()), INVALID_INPUT);
         let file = ExecError::NotADirectory { path: "d".into() };
