@@ -6,7 +6,8 @@
 //!    ([`crate::commands::lint_files`]): the ones the user named, or those of
 //!    a repository.
 //! 2. Resolve the rule sources (or auto-bind on empty, by the formats of the
-//!    files) into a `Vec<RuleSet>`.
+//!    files) into a `Vec<RuleSet>`, and apply the `override` of a repository's
+//!    config to it ([`Overrides::apply`]).
 //! 3. Compile every rule via [`Evaluator::new`].
 //! 4. Per-file: load + parse the document, evaluate each rule, collect
 //!    diagnostics. A file of a repository is read only when format and glob of
@@ -49,6 +50,7 @@ use crate::cli::{Cli, DocSelector};
 use crate::commands::io_helpers::{
     checked_index, every_file_lacks, parse_for_lint, skip_out_of_range,
 };
+use crate::commands::lint_config::{self, Overrides};
 use crate::commands::lint_files::{self, RunFiles, Scope};
 use crate::commands::plugin_loader::{self, LoadedPlugins};
 use crate::commands::rule_coverage::{self, FileReach, RequireUsed, RuleCoverage, UnusedRules};
@@ -61,7 +63,7 @@ use crate::error::{InvalidInput, LintFail, LintWarnStrict, NothingCheckedFail, p
 use crate::output::{OutputFormat, Reporter};
 
 /// The rule id a run that checked no file is reported under.
-const NOTHING_CHECKED: &str = "lint.nothing_checked";
+pub(crate) const NOTHING_CHECKED: &str = "lint.nothing_checked";
 
 /// What one `lint` or `check` run covers.
 pub(crate) struct LintRun {
@@ -90,6 +92,9 @@ pub(crate) struct LintRun {
     /// run unrelated `@std/*` rules alongside. `lint` does not: no `--rules`
     /// picks sensible defaults.
     pub(crate) suppress_auto_bind: bool,
+    /// The rules that are off or have another severity: those of the config of
+    /// a repository, none in any other run.
+    pub(crate) overrides: Overrides,
     /// `--allow-rule-errors`: a rule that raises is a warning and leaves the
     /// report and the exit code alone.
     pub(crate) allow_rule_errors: bool,
@@ -106,6 +111,8 @@ pub(crate) struct LintRun {
 ///   `@std/<ns>` or a non-existent path, [`LintRun::require_used`] covers
 ///   none of the rules it must ([`RequireUsed::AllButStd`]), or there is no
 ///   rule for a repository.
+/// - [`lint_config::ConfigError`] (exit 3) when [`LintRun::overrides`] has an
+///   id no rule has.
 /// - `dq_core::Error::*` for the usual file-load failures; a file that does
 ///   not parse (or is templated) is reported as a `lint.parse`
 ///   (`lint.templated_file`) result with the others, every other file still
@@ -140,11 +147,14 @@ pub(crate) fn run(
         rules_dir,
         extra,
         suppress_auto_bind,
+        overrides,
         allow_rule_errors,
         require_used,
     } = what;
 
     let cwd = working_dir();
+    // With `--rules` the rules are not those `override` was written for.
+    let unknown_allowed = !rules.is_empty() && rules_named_in.is_none();
     let loader_args = LoaderArgs {
         rules,
         cwd: rules_dir,
@@ -161,8 +171,13 @@ pub(crate) fn run(
             (err, _) => error_from(&cwd, &dir)(err),
         })?;
     rulesets.extend(extra);
+    // Before anything reads the rules: nothing further on knows of overrides.
+    let off = overrides.apply(&mut rulesets, unknown_allowed)?;
+    for rule_id in &off.ids {
+        tracing::info!(rule_id = %rule_id, "rule is off in {}", lint_config::PATH);
+    }
     let sources = rule_sources(&rulesets);
-    require_used.ensure_covers_any(&sources)?;
+    require_used.ensure_covers_any(&sources, off.has_own)?;
 
     let evaluator = Evaluator::new(rulesets).map_err(error_from(&cwd, &dir))?;
 
@@ -186,10 +201,14 @@ pub(crate) fn run(
     let evaluator = &engine.evaluator;
     if files.scope != Scope::Named && evaluator.rules().next().is_none() && engine.plugins.is_none()
     {
-        return Err(anyhow::Error::new(InvalidInput::new(
+        let why = if off.ids.is_empty() {
             "no rule to lint the repository with; put rules in .dq/rules, or name them with \
-             --rules or in .dq/config.yaml",
-        )));
+             --rules or in .dq/config.yaml"
+        } else {
+            "no rule to lint the repository with: `override` in .dq/config.yaml turns off every \
+             one there is"
+        };
+        return Err(anyhow::Error::new(InvalidInput::new(why)));
     }
 
     // In a structured report a rule error is a result; the console lists
@@ -237,11 +256,14 @@ pub(crate) fn run(
         && !plugins_ran
         && coverage.is_nothing_checked();
     failed |= nothing_checked;
+    let nothing_checked = nothing_checked.then_some(NothingCheckedFail {
+        rules_off: off.has_own,
+    });
     if !console {
         diagnostics.extend(unused.diagnostics());
         diagnostics.extend(unused_exceptions.diagnostics());
-        if nothing_checked {
-            diagnostics.push(nothing_checked_diagnostic());
+        if let Some(fail) = &nothing_checked {
+            diagnostics.push(nothing_checked_diagnostic(fail));
         }
     }
     let mut envelope = build_envelope(&diagnostics);
@@ -297,8 +319,8 @@ pub(crate) fn run(
     if let Some(err) = unused_exceptions.failure() {
         return Err(anyhow::Error::new(err));
     }
-    if nothing_checked {
-        return Err(anyhow::Error::new(NothingCheckedFail));
+    if let Some(fail) = nothing_checked {
+        return Err(anyhow::Error::new(fail));
     }
     classify_exit(&diagnostics, cli.strict)
 }
@@ -520,11 +542,11 @@ fn lint_files(
 
 /// The result a run over a repository that checked no file is in a structured
 /// report. It is about no file.
-fn nothing_checked_diagnostic() -> Diagnostic {
+fn nothing_checked_diagnostic(fail: &NothingCheckedFail) -> Diagnostic {
     Diagnostic {
         rule_id: NOTHING_CHECKED.to_owned(),
         severity: Severity::Error,
-        message: NothingCheckedFail.to_string(),
+        message: fail.to_string(),
         file: None,
         line: 1,
         col: 1,

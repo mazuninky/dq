@@ -17,7 +17,12 @@ In a run over the repository, paths are from its root, a file is opened only whe
 ```yaml
 rules: [.dq/rules, "@std/github-actions"]   # in place of the automatic choice; --rules wins
 ignore: ['**/testdata/**']
+override:
+  github-actions.has-timeout: off           # a single rule off, or at another severity
+  org.no-debug: warn
 ```
+
+Files named alone, `dq check` and `dq fix` do not read it.
 
 ## Auto-binding
 

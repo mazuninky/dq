@@ -17,6 +17,7 @@ use std::io::Write;
 use dq_exec::{RuleLoader, RuleSet, RuleSource};
 
 use crate::cli::{CheckArgs, Cli};
+use crate::commands::lint_config::Overrides;
 use crate::commands::lint_core::{self, LintRun};
 use crate::commands::lint_files::RunFiles;
 use crate::commands::rule_coverage::RequireUsed;
@@ -71,6 +72,7 @@ pub fn run(
         rules_dir: lint_core::working_dir(),
         extra,
         suppress_auto_bind: true,
+        overrides: Overrides::default(),
         allow_rule_errors: args.allow_rule_errors,
         require_used: if args.require_used {
             RequireUsed::All

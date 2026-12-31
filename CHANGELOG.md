@@ -8,6 +8,16 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+### Added
+
+- `override` in `.dq/config.yaml` turns a single rule off or gives it another
+  severity, for runs of `dq lint` over the repository.
+
+### Fixed
+
+- A line break in a value of `.dq/config.yaml` prints as `\x0a` in the error about it,
+  not as a line of its own.
+
 ## [2026.53.2] - 2026-12-31
 
 ### Added

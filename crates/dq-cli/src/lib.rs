@@ -488,6 +488,7 @@ fn terminal_message(err: &(dyn std::error::Error + 'static)) -> String {
         return one_line_fields(text, &fields);
     }
     if err.is::<error::InvalidInput>()
+        || err.is::<commands::lint_config::ConfigError>()
         || err.is::<skill::SkillError>()
         || err.is::<error::DocOutOfRange>()
         || err.is::<error::WrongType>()
@@ -563,6 +564,32 @@ mod tests {
         match text.find("\n\nStack backtrace:") {
             Some(at) => format!("{}\n", &text[..at]),
             None => text,
+        }
+    }
+
+    #[test]
+    fn an_error_of_the_lint_config_is_one_line() {
+        use commands::lint_config::ConfigError as C;
+        let text = || "a\nb".to_owned();
+        let source = globset::Glob::new("a\n[").expect_err("no glob");
+        for err in [
+            C::Invalid { reason: text() },
+            C::OutsideRules { entry: text() },
+            C::Glob {
+                entry: text(),
+                source,
+            },
+            C::UnusedIgnore {
+                entries: vec![text()],
+            },
+            C::OwnResult { entry: text() },
+            C::UnknownRules {
+                entries: vec![text()],
+            },
+        ] {
+            let shown = rendered(err);
+            assert!(shown.contains("a\\x0ab"), "{shown}");
+            assert_eq!(shown.lines().count(), 1, "{shown}");
         }
     }
 

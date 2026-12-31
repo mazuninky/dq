@@ -377,6 +377,10 @@ mod tests {
             ConfigError::UnusedIgnore {
                 entries: vec![text()],
             },
+            ConfigError::OwnResult { entry: text() },
+            ConfigError::UnknownRules {
+                entries: vec![text()],
+            },
         ] {
             let err = anyhow::Error::from(err);
             assert_eq!(exit_code_for_error(&err), PARSE_ERROR, "{err}");
@@ -498,7 +502,10 @@ mod tests {
         assert_eq!(code(raised.into()), PARSE_ERROR);
         assert_eq!(code(UnusedRuleFail { count: 1 }.into()), PARSE_ERROR);
         assert_eq!(code(UnusedExceptionFail { count: 1 }.into()), PARSE_ERROR);
-        assert_eq!(code(NothingCheckedFail.into()), PARSE_ERROR);
+        assert_eq!(
+            code(NothingCheckedFail { rules_off: false }.into()),
+            PARSE_ERROR
+        );
         let unknown_format = ExecError::UnknownFormat {
             rule_id: "t.r".to_owned(),
             format: "jsn".to_owned(),

@@ -43,6 +43,10 @@ pub struct Rule {
     pub description: String,
     /// Default severity for diagnostics emitted by this rule.
     pub severity: Severity,
+    /// The severity of `<id>.parse-failed`, the finding of a composite about a
+    /// text that does not parse. A rule file has no key for it: it is an error
+    /// whatever `severity` says, until [`Rule::set_severity`].
+    pub(crate) parse_failed_severity: Severity,
     /// Applicability filter — format match, optional jq pre-filter,
     /// optional path glob. Renamed from `match` to `match_` because
     /// `match` is a Rust keyword.
@@ -122,6 +126,7 @@ impl RawRule {
             id: self.id,
             description: self.description,
             severity: self.severity,
+            parse_failed_severity: Severity::Error,
             match_,
             check,
             fix: self.fix,
@@ -321,6 +326,19 @@ struct RawRuleFix {
 }
 
 impl Rule {
+    /// Give every finding of the rule this severity. Those of a composite have
+    /// that of the rule nested in it, at any depth, or are its
+    /// `<id>.parse-failed`. Its `<id>.composite-extract-…` and
+    /// `<id>.composite-error` stay errors: they are faults of the rule, not
+    /// findings about a file.
+    pub fn set_severity(&mut self, severity: Severity) {
+        self.severity = severity;
+        self.parse_failed_severity = severity;
+        if let Check::Composite { nested, .. } = &mut self.check {
+            nested.set_severity(severity);
+        }
+    }
+
     /// Every `match` the rule is written with: its own or, for one over
     /// several files, that of each source, in their order. Those of a
     /// `nested:` rule are not among them.
@@ -994,6 +1012,32 @@ check:
     fn parse(yaml: &str) -> Rule {
         serde_norway::from_str(yaml)
             .unwrap_or_else(|err| panic!("parse failed: {err}\n----\n{yaml}"))
+    }
+
+    #[test]
+    fn a_severity_set_reaches_every_rule_nested_in_a_composite() {
+        let leaf = "{id: t.leaf, description: d, severity: error, match: {format: json}, \
+                    check: {jq: ., message: m}}";
+        let composite = |id: &str, nested: &str| {
+            format!(
+                "{{id: {id}, description: d, severity: info, match: {{format: yaml}}, \
+                 check: {{extract: ., message: m, nested: {nested}}}}}"
+            )
+        };
+        let mut rule = parse(&composite("t.outer", &composite("t.middle", leaf)));
+        assert_eq!(rule.parse_failed_severity, Severity::Error);
+
+        rule.set_severity(Severity::Warn);
+
+        let mut rule = &rule;
+        for id in ["t.outer", "t.middle", "t.leaf"] {
+            assert_eq!(rule.id, id);
+            assert_eq!(rule.severity, Severity::Warn, "{id}");
+            assert_eq!(rule.parse_failed_severity, Severity::Warn, "{id}");
+            if let Check::Composite { nested, .. } = &rule.check {
+                rule = nested;
+            }
+        }
     }
 
     fn parse_err(yaml: &str) -> serde_norway::Error {
