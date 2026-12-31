@@ -35,6 +35,8 @@ How dq behaves today.
 - [reference/fmt.md](reference/fmt.md) — `dq fmt`, `--sort-keys`, `--indent`.
 - [reference/jq.md](reference/jq.md) — the embedded jq engine (jaq), its API,
   errors and number handling.
+- [reference/jq-mode.md](reference/jq-mode.md) — `dq jq` in place of jq:
+  arguments, exit codes, differences.
 - [reference/ir-and-edit-ops.md](reference/ir-and-edit-ops.md) — IR, provenance,
   inline offsets, `EditScript`.
 - [reference/lint-engine.md](reference/lint-engine.md) — rule files, evaluation,

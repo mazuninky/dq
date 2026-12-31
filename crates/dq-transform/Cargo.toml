@@ -23,6 +23,7 @@ dq-core = { path = "../dq-core" }
 jaq-core = { workspace = true, optional = true }
 jaq-std = { workspace = true, optional = true }
 jaq-json = { workspace = true, optional = true }
+fancy-regex = { workspace = true, optional = true }
 
 # Always-available deps: `serde_json` is the lingua franca for the value
 # adapter (callers convert their domain value to `serde_json::Value` first);
@@ -34,7 +35,7 @@ tracing = { workspace = true }
 
 [features]
 default = ["embedded-jq"]
-embedded-jq = ["dep:jaq-core", "dep:jaq-std", "dep:jaq-json"]
+embedded-jq = ["dep:jaq-core", "dep:jaq-std", "dep:jaq-json", "dep:fancy-regex"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -127,13 +127,14 @@ fn the_environment_turns_it_off() {
     assert_eq!(version(&home), OLD.version);
 }
 
-/// `dq skill` and `dq self` see to the skill themselves.
+/// `dq skill` and `dq self` see to the skill themselves, `dq jq` leaves it
+/// alone.
 #[test]
 #[cfg_attr(
     debug_assertions,
     ignore = "cargo test --release -p dq-cli --test cli_skill"
 )]
-fn the_commands_about_the_skill_and_dq_itself_update_nothing() {
+fn the_commands_about_the_skill_and_dq_itself_and_jq_update_nothing() {
     for args in [
         &["skill", "status"][..],
         &["skill", "status", "--project"],
@@ -141,6 +142,9 @@ fn the_commands_about_the_skill_and_dq_itself_update_nothing() {
         // Refused before they would reach the network.
         &["self", "check", "--check"],
         &["self", "update", "--check"],
+        // It is jq, which has none.
+        &["jq", ".a", "a.json"],
+        &["jq", ".", "bad.json"],
     ] {
         let home = home();
         home.finish(home.dq().args(args));

@@ -38,7 +38,7 @@ dq [global-flags] <subcommand> [args]
 ```
 
 1. **Which verb?**
-   - Read: `get` (single pointer), `query` (jq), `select` (JSONPath), `paths`, `keys`, `values`, `len`, `type`, `exists`, `diff`, `validate`
+   - Read: `get` (single pointer), `query` (jq), `jq` (jq's own arguments and output), `select` (JSONPath), `paths`, `keys`, `values`, `len`, `type`, `exists`, `diff`, `validate`
    - Write: `set`, `del`, `patch` (RFC 6902), `merge` (RFC 7396), `convert`, `fmt`, `fix`
    - Lint: `lint`, `check`, `explain`, `rules`, `test`
    - Tooling: `completions`, `man`, `self`, `generate-docs`
@@ -102,6 +102,14 @@ cat deploy.yaml | dq query '.metadata.name' - --input-format yaml
 ```
 
 `dq query` argument order is `EXPR FILE` (mirrors `jq`). Stdin requires `--input-format` since there's no extension to detect from (exit 2 without it).
+
+`dq jq` stands in for `jq`: its options (`-r`, `-c`, `-e`, `-s`, `-n`, `--arg`, …), its bytes, its exit codes (1 and 4 for `-e`, 3 for a program that does not compile, 5 for a runtime or input error). It reads JSON from a pipe without a flag and YAML, TOML and the rest by the file name. Use it wherever you would write `jq` or a Python snippet that reads a config file; none of dq's global options (`-F`, `--input-format`, `--doc`) applies to it. It only reads.
+
+```bash
+dq jq -r '.spec.template.spec.containers[].image' deploy.yaml
+gh api repos/OWNER/REPO/releases | dq jq -r '.[0].tag_name'
+dq jq -e --arg n web '.services | has($n)' compose.yaml   # exit 1 when it is not there
+```
 
 ### Multi-document YAML (`---` streams)
 

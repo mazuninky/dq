@@ -4,7 +4,8 @@
 //! pipelines can branch on the failure reason without parsing stderr.
 //! The mapping below downcasts `anyhow::Error` to the [`dq_core::Error`]
 //! domain enum and selects the matching constant; anything not produced by
-//! `dq-core` falls back to [`GENERIC`].
+//! `dq-core` falls back to [`GENERIC`]. `dq jq` is not part of this: it has
+//! the codes of jq, see [`crate::jq`].
 //!
 //! ## Codes
 //!

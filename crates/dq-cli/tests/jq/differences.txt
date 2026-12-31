@@ -1,0 +1,169 @@
+# Cases where `dq jq` differs from jq 1.8.2: why, and what dq gives instead.
+#
+#   CASE
+#       the reason
+#       dq: EXIT-CODE STDOUT STDERR
+#
+# CASE is `FILE:LINE  PROGRAM` for a case of jq's own tests in `upstream/`, and
+# `jq ARGUMENTS`, with the stdin and the files there are, for a call of
+# `calls.json`. The outputs are JSON strings; a long one is given by its two ends
+# and its length, and a message of the compiler by its first words.
+#
+# The list is exact. A difference that is not here fails the test; so does an
+# answer of dq that is not the one here, and an entry that no longer differs.
+# The failure prints the case and the `dq:` line as they belong here.
+
+jq [".","x","y"]  files {"x":"1","y":"2"}
+    jq reads its files as one text, so the number at the end of one goes on in
+    the next. dq ends a value with its file, on purpose.
+    dq: 0 "1\n2\n" ""
+
+jq ["-c","input_filename","d/a.json","./b.json"]  files {"b.json":"2","d/a.json":"1"}
+    The same as above: jq reads the two files as the one number 12, dq as two
+    values, each with the name of its file.
+    dq: 0 "\"d/a.json\"\n\"./b.json\"\n" ""
+
+jq.test:938  .[] | . as {$a, b: [$c, {$d}]} ?// [$a, {$b}, $e] ?// $f | [$a, $b, $c, $d, $e, $f]
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:945  .[] | . as {a:$a} ?// {a:$a} ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:949  .[] as {a:$a} ?// {a:$a} ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:953  [[3],[4],[5],6][] | . as {a:$a} ?// {a:$a} ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:957  [[3],[4],[5],6] | .[] as {a:$a} ?// {a:$a} ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:961  .[] | . as {a:$a} ?// {a:$a} ?// $a | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:968  .[] as {a:$a} ?// {a:$a} ?// $a | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:975  [[3],[4],[5],6][] | . as {a:$a} ?// {a:$a} ?// $a | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:982  [[3],[4],[5],6] | .[] as {a:$a} ?// {a:$a} ?// $a | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:989  .[] | . as {a:$a} ?// $a ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:996  .[] as {a:$a} ?// $a ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:1003  [[3],[4],[5],6][] | . as {a:$a} ?// $a ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:1010  [[3],[4],[5],6] | .[] as {a:$a} ?// $a ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:1017  .[] | . as $a ?// {a:$a} ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:1024  .[] as $a ?// {a:$a} ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:1031  [[3],[4],[5],6][] | . as $a ?// {a:$a} ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:1038  [[3],[4],[5],6] | .[] as $a ?// {a:$a} ?// {a:$a} | $a
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq.test:2616  try ((reduce range(10001) as $_ ([]; [.])) as $x | (reduce range(10001) as $_ ([]; [.])) as $y | $x == $y) catch .
+    jq does not compare values nested deeper than 10,000 levels. dq compares
+    them and answers.
+    dq: 0 "true\n" ""
+
+jq.test:2621  try ((reduce range(10001) as $_ ([]; [.])) as $x | [$x, $x] | sort) catch .
+    jq does not compare values nested deeper than 10,000 levels, and so does
+    not sort them. dq sorts them.
+    dq: 0 "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[" … "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n" (40042 bytes) ""
+
+jq.test:2625  try ((reduce range(10001) as $_ ([]; [.])) as $x | [$x, $x] | unique) catch .
+    jq does not compare values nested deeper than 10,000 levels, and so does
+    not sort them. dq sorts them.
+    dq: 0 "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[" … "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n" (20022 bytes) ""
+
+jq.test:2629  try ((reduce range(10001) as $_ ({}; {a: .})) as $x | [$x, $x] | sort) catch .
+    jq does not compare values nested deeper than 10,000 levels, and so does
+    not sort them. dq sorts them.
+    dq: 0 "[{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\"" … "}}}}}}}}}}}}}}}}}}}}}}}}}}}}]\n" (120042 bytes) ""
+
+jq.test:2633  try ((reduce range(10001) as $_ ({}; {a: .})) as $x | [$x, $x] | unique) catch .
+    jq does not compare values nested deeper than 10,000 levels, and so does
+    not sort them. dq sorts them.
+    dq: 0 "[{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\"" … "}}}}}}}}}}}}}}}}}}}}}}}}}}}}]\n" (60022 bytes) ""
+
+man.test:857  .[] as {$a, $b, c: {$d, $e}} ?// {$a, $b, c: [{$d, $e}]} | {$a, $b, $d, $e}
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+man.test:862  .[] as {$a, $b, c: {$d}} ?// {$a, $b, c: [{$e}]} | {$a, $b, $d, $e}
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+man.test:867  .[] as [$a] ?// [$b] | if $a != null then error("err: \($a)") else {$a,$b} end
+    dq does not know `?//`, which tries one pattern after another: its parser
+    refuses the program.
+    dq: 3 "" "jq: error: "
+
+jq ["-nc","\"é\" | [match(\"x*\";\"g\").offset]"]
+    A fault of jq: after an empty match it goes on by one byte, not by one
+    character, and finds the same place twice after a character beyond ASCII.
+    dq: 0 "[0,1]\n" ""
+
+jq ["-nc","\"ab\" | [match(\"(a|b|)+\").captures[]|[.offset,.length,.string]]"]
+    Both match `ab`. jq goes round once more, for nothing, and the group is that
+    empty round; dq ends with the last round that took a character.
+    dq: 0 "[[1,1,\"b\"]]\n" ""
+
+jq ["-nc","\"ab\" | [match(\"([a-z]|)*\").captures[]|[.offset,.length,.string]]"]
+    The same as above, with `*`: in jq the group is the last, empty round, in dq
+    the last one that took a character.
+    dq: 0 "[[1,1,\"b\"]]\n" ""
+
+jq ["-nc","\"ssß\" | test(\"\\\\b^[\\\\w.][^a-z]\";\"i\")"]
+    Without regard to case jq lets a set for one character take the two letters
+    `ss`, as they are an `ß`. In dq a set takes one character.
+    dq: 0 "false\n" ""

@@ -1098,6 +1098,7 @@ version = "2026.53.1"
 dependencies = [
  "criterion",
  "dq-core",
+ "fancy-regex",
  "jaq-core",
  "jaq-json",
  "jaq-std",

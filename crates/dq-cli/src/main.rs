@@ -1,10 +1,12 @@
 //! `dq` binary entry point.
 //!
-//! Exactly six things happen here: SIGPIPE restoration on Unix, clap parse,
-//! tracing init, dependency wiring (color resolution + locked stdio),
+//! Exactly seven things happen here: SIGPIPE restoration on Unix, the turn to
+//! `dq::jq` when dq is called in the place of jq — which ends there —, clap
+//! parse, tracing init, dependency wiring (color resolution + locked stdio),
 //! dispatch to `dq::run` with exit-code mapping, and — once the output is
 //! out and the exit code is settled — the update of an installed skill
-//! (`dq::skill::FirstRun`). All command logic lives in `dq::commands::*`.
+//! (`dq::skill::FirstRun`). All command logic lives in `dq::commands::*`
+//! and `dq::jq`.
 //!
 //! A process that ends before that — clap's own exit (`--help`, `--version`,
 //! a usage error it raises while parsing), a death by SIGPIPE, a panic —
@@ -56,8 +58,34 @@ fn init_tracing(verbose: u8, quiet: bool, ansi: bool) {
         .try_init();
 }
 
+/// Runs as jq, with `words` for its command line.
+fn run_jq(words: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    use std::io::IsTerminal;
+
+    let (mut stdin, mut stdout, mut stderr) =
+        (std::io::stdin(), std::io::stdout(), std::io::stderr());
+    let program = std::env::args_os().next().unwrap_or_default();
+    let origin = std::path::Path::new(&program).parent();
+    let around = dq::jq::Surroundings {
+        stdin_is_terminal: stdin.is_terminal(),
+        stdout_is_terminal: stdout.is_terminal(),
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        variable: &|name| std::env::var_os(name),
+        origin: match origin {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+            _ => ".".into(),
+        },
+    };
+    dq::jq::run(words, around)
+}
+
 fn main() {
     restore_sigpipe();
+    if let Some(words) = dq::jq::words(std::env::args_os()) {
+        std::process::exit(run_jq(words));
+    }
     let cli = Cli::parse();
     let streams = dq::output::Streams::of_process(cli.no_color);
     init_tracing(cli.verbose, cli.quiet, streams.colors.stderr);
