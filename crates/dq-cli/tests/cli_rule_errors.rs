@@ -333,7 +333,7 @@ fn a_rule_source_that_can_check_nothing_is_an_error() {
             .code(3)
             .stdout("")
             .stderr(
-                "rule local.raises-in-check has unknown format 'jsn' in match.format \
+                "bad.yml: rule local.raises-in-check has unknown format 'jsn' in match.format \
                  (did you mean: json, csv, jsonl)\n",
             );
     }
@@ -355,7 +355,7 @@ fn a_rule_without_a_format_is_an_error() {
         .assert()
         .code(3)
         .stdout("")
-        .stderr("rule local.raises-in-check: match.format lists no format\n");
+        .stderr("rule.yml: rule local.raises-in-check: match.format lists no format\n");
 }
 
 /// The rules of a directory that are there under another name: links, and
@@ -490,7 +490,7 @@ mod rule_directories {
             .args(["lint", "--rules", "set", "pod.yaml"])
             .assert()
             .code(3)
-            .stderr("rule t.schema schema_file escapes rule directory: s.json\n");
+            .stderr("set/schema.yml: rule t.schema schema_file escapes rule directory: s.json\n");
     }
 }
 
@@ -514,7 +514,7 @@ fn lint_allow_rule_errors_keeps_warning_and_exit_code_when_a_rule_raises() {
         ])
         .assert()
         .success()
-        .stdout("diagnostics: []\n");
+        .stdout("nothing checked\n");
     assert_eq!(
         without_timestamps(&assert.get_output().stderr),
         concat!(

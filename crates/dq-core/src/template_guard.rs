@@ -26,6 +26,7 @@
 //! round-trip — a property exercised by the unit test below.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
 use regex::bytes::Regex;
@@ -226,8 +227,12 @@ pub enum TemplateMode {
 ///   each placeholder, the templates do not change the reading (a GitHub
 ///   Actions `${{ … }}` inside a plain scalar, a `{{ … }}` inside a quoted
 ///   string) and the as-is parse is returned. Otherwise — a Helm
-///   `{{ .x }}` YAML reads as a flow mapping, or a parse that fails — the
-///   file is refused with [`crate::Error::TemplatedFile`].
+///   `{{ .x }}` YAML reads as a flow mapping, or a parse that fails over a
+///   template — the file is refused with [`crate::Error::TemplatedFile`].
+///   When the parse as they are fails, the second one reads the bytes with
+///   the templates taken out: the same error on the same line, away from
+///   any template, is a mistake of the file itself and is returned as it
+///   is (`fails_without_templates`).
 /// - [`TemplateMode::Allow`]: parsed as they are, no check.
 /// - [`TemplateMode::RawStrings`]: parsed with placeholders, and the
 ///   template text put back into every string and key of the result. The
@@ -239,7 +244,8 @@ pub enum TemplateMode {
 ///
 /// [`crate::Error::TemplatedFile`] as above; any error `parse` returns for
 /// the bytes it is handed in the `Allow` and `RawStrings` modes, and for
-/// bytes without a template marker. A parse error is placed in `bytes`,
+/// bytes without a template marker; in the `Guard` mode, a parse error the
+/// templates have no part in. A parse error is placed in `bytes`,
 /// with placeholders or not — but for one of XML that is not UTF-8, whose
 /// column and source line, those of the decoded text, have the placeholder
 /// in place of a block on that line.
@@ -262,7 +268,13 @@ pub fn guarded_parse(
                 return parse(bytes);
             };
             let refuse = || crate::Error::templated_file(marker.clone());
-            let as_is = parse(bytes).map_err(|_| refuse())?;
+            let as_is = parse(bytes).map_err(|err| {
+                if fails_without_templates(bytes, &err, &parse) {
+                    err
+                } else {
+                    refuse()
+                }
+            })?;
             let held = Held::new(bytes);
             let placeheld = parse(&held.text).map_err(|_| refuse())?;
             let positions = as_is.format() == crate::FormatTag::Markdown;
@@ -282,6 +294,291 @@ pub fn guarded_parse(
             Err(culprit.map_or_else(refuse, crate::Error::templated_file))
         }
     }
+}
+
+/// Whether `err`, the error of `bytes` read as they are, is a mistake of
+/// the file and not of its templates: read with the templates taken out
+/// ([`Bared`]), the file fails with the same message on the same line, and
+/// no template stands there.
+///
+/// In doubt the answer is no, since a refused file names the flags that read
+/// it while a parse error sends the user to a line. So it is no where
+/// - the error is about more than its own line ([`lines_of`]) and a
+///   template stands on one of the others: a Helm `{{ if .x }}` alone on a
+///   line is a key with no colon to YAML, which it reports on the next line;
+/// - a template is left open, or the file has branches that are not taken out:
+///   Jinja's (`{% if %}`), or those [`template_ranges`] does not know.
+fn fails_without_templates(
+    bytes: &[u8],
+    err: &crate::Error,
+    parse: impl Fn(&[u8]) -> crate::Result<crate::Document>,
+) -> bool {
+    let crate::Error::Parse { line, message, .. } = err else {
+        return false;
+    };
+    if holds(bytes, "{%") {
+        return false;
+    }
+    let Some(bared) = Bared::new(bytes) else {
+        return false;
+    };
+    if bared.has_template_in(&lines_of(message, *line, bytes))
+        || detect_templates(&bared.text).is_some()
+    {
+        return false;
+    }
+    matches!(
+        parse(&bared.text),
+        Err(crate::Error::Parse { line: again, message: said, .. })
+            if again == *line && said == *message
+    )
+}
+
+/// The lines a parse error on `line` is about, by its `message`: a template on
+/// any of them may be the cause.
+fn lines_of(message: &str, line: u32, bytes: &[u8]) -> RangeInclusive<u32> {
+    const LAST: u32 = u32::MAX;
+    if let Some((_, (context, _))) = crate::error::split_context(message) {
+        return context.min(line)..=line;
+    }
+    // An anchor stands before its alias.
+    if message == "unknown anchor" {
+        return 1..=line;
+    }
+    let end_of_line = end_of_line(bytes);
+    if let Some((_, context)) = message.rsplit_once(", while ")
+        && began_at_the_start(context, bytes, end_of_line)
+    {
+        return 1..=line;
+    }
+    // The element a wrong closing tag should close: which of that name is not
+    // said, so the first.
+    if let Some((_, open)) = message.split_once("> does not match <") {
+        let tag = format!("<{}", open.trim_end_matches('>'));
+        let at = bytes.windows(tag.len()).position(|w| w == tag.as_bytes());
+        let first = at.map_or(1, |at| 1 + count(&bytes[..at], end_of_line));
+        return first.min(line)..=line;
+    }
+    // Of the file as a whole: a CSV record with another number of fields than
+    // the first, an element a template may open or close.
+    if message.starts_with("CSV record")
+        || message.contains("unexpected closing tag")
+        || message.starts_with("XML parse error: element <") && message.ends_with("is not closed")
+        || message.contains("root element")
+    {
+        return 1..=LAST;
+    }
+    // Text that is not closed, where it begins: all that follows is in it.
+    if message.starts_with("unterminated ")
+        || message.contains(" has no closing ")
+        || message == "expected heredoc end delimiter"
+    {
+        return line..=LAST;
+    }
+    let mut lines = (1u32..).zip(bytes.split(|&b| b == end_of_line));
+    // TOML's, where the file ends.
+    let quotes = if message.starts_with("invalid multi-line basic string") {
+        Some("\"\"\"")
+    } else if message.starts_with("invalid multi-line literal string") {
+        Some("'''")
+    } else {
+        None
+    };
+    if let Some(quotes) = quotes {
+        let opening = lines
+            .take_while(|&(n, _)| n <= line)
+            .filter(|(_, text)| holds(text, quotes))
+            .last();
+        return opening.map_or(1, |(n, _)| n)..=line;
+    }
+    let Some((_, text)) = lines.find(|&(n, _)| n == line) else {
+        return line..=line;
+    };
+    // HCL has the same words for a comment that is not closed.
+    if message == "unexpected token" && holds(text, "/*") {
+        return line..=LAST;
+    }
+    // A Dockerfile instruction is placed at its first line, and goes on over
+    // comments and blank lines. A backtick continues it where the file says so.
+    let goes_on = |text: &[u8]| matches!(text.trim_ascii_end().last(), Some(b'\\' | b'`'));
+    let mut last = line;
+    if goes_on(text) {
+        for (n, text) in lines {
+            last = n;
+            let start = text.trim_ascii_start().first();
+            if !goes_on(text) && !matches!(start, None | Some(b'#')) {
+                break;
+            }
+        }
+    }
+    line..=last
+}
+
+/// Whether the `context` a YAML error names without its place is the start of
+/// the document. libyaml leaves the place out there, and also where it is the
+/// one of the error. Of its contexts,
+/// - the collections and scalars listed here begin before what is wrong in
+///   them;
+/// - a node begins where the error is, unless an anchor or a tag comes first;
+/// - "scanning for the next token" is always at the error, and a tag, an
+///   anchor, an alias or a directive on its line.
+fn began_at_the_start(context: &str, bytes: &[u8], end_of_line: u8) -> bool {
+    match context {
+        "parsing a block collection"
+        | "parsing a block mapping"
+        | "parsing a flow mapping"
+        | "parsing a flow sequence"
+        | "scanning a block scalar"
+        | "scanning a plain scalar"
+        | "scanning a quoted scalar"
+        | "parsing a quoted scalar"
+        | "scanning a simple key" => true,
+        "parsing a node" | "parsing a block node" | "parsing a flow node" => {
+            // The second line, after the `---` of a frontmatter.
+            let mut first = bytes.split(|&b| b == end_of_line).take(2);
+            first.any(|text| text.iter().any(|b| matches!(b, b'&' | b'!')))
+        }
+        _ => false,
+    }
+}
+
+/// What ends a line of `bytes` as the parse errors count them: a lone `\r`
+/// does only in bytes with no `\n`.
+fn end_of_line(bytes: &[u8]) -> u8 {
+    if bytes.contains(&b'\n') { b'\n' } else { b'\r' }
+}
+
+/// A file with its templates taken out, every line at its number. What an
+/// `{{ if }}`, `{{ range }}`, `{{ with }}`, `{{ define }}` or `{{ block }}`
+/// holds, up to its `{{ end }}`, goes with it: two branches may hold the same
+/// key, and only one of them is written.
+///
+/// Not [`Held`], whose placeholders keep a line of `{{ if .x }}` as a word:
+/// YAML fails on that word as it does on the block.
+struct Bared {
+    text: Vec<u8>,
+    /// The first and the last line of each template, 1-based.
+    lines: Vec<(u32, u32)>,
+}
+
+impl Bared {
+    /// `None` for `bytes` with a branch [`template_ranges`] does not know.
+    fn new(bytes: &[u8]) -> Option<Self> {
+        let end_of_line = end_of_line(bytes);
+        let mut text = Vec::with_capacity(bytes.len());
+        let mut lines = Vec::new();
+        let mut last_end = 0;
+        let mut line = 1;
+        // Where the last line of `text` starts, and whether it is blank: kept
+        // along the way, since one line may hold every template there is.
+        let (mut line_start, mut blank) = (0, true);
+        for (n, cut) in template_ranges(bytes)?.into_iter().enumerate() {
+            let before = &bytes[last_end..cut.start];
+            let on_line = match before.iter().rposition(|&b| b == end_of_line) {
+                Some(at) => {
+                    (line_start, blank) = (text.len() + at + 1, true);
+                    &before[at + 1..]
+                }
+                None => before,
+            };
+            blank &= on_line.trim_ascii().is_empty();
+            text.extend_from_slice(before);
+            line += count(before, end_of_line);
+            let first = line;
+            line += count(&bytes[cut.clone()], end_of_line);
+            lines.push((first, line));
+            last_end = cut.end;
+
+            let next = bytes[cut.end..]
+                .iter()
+                .find(|&&b| b == end_of_line || !b.is_ascii_whitespace());
+            if blank && next.is_none_or(|&b| b == end_of_line) {
+                // Its indent goes too: a blank line deeper than the text of
+                // a YAML block scalar is an error.
+                text.truncate(line_start);
+            } else {
+                let width = bytes[cut.clone()]
+                    .iter()
+                    .take_while(|b| !matches!(b, b'\n' | b'\r'))
+                    .count();
+                text.extend_from_slice(word(n, width).as_bytes());
+                blank = false;
+            }
+            text.extend(bytes[cut].iter().filter(|b| matches!(b, b'\n' | b'\r')));
+            if line > first {
+                (line_start, blank) = (text.len(), true);
+            }
+        }
+        text.extend_from_slice(&bytes[last_end..]);
+        Some(Self { text, lines })
+    }
+
+    /// Whether a template stands on one of `lines`.
+    fn has_template_in(&self, lines: &RangeInclusive<u32>) -> bool {
+        self.lines
+            .iter()
+            .any(|(first, last)| first <= lines.end() && lines.start() <= last)
+    }
+}
+
+/// A word of `width` letters and digits for template `n`, so that what
+/// follows on its line keeps its column.
+fn word(n: usize, width: usize) -> String {
+    let digits = width.saturating_sub(1);
+    format!("x{n:0digits$}")
+}
+
+/// How many times `byte` is in `bytes`.
+fn count(bytes: &[u8], byte: u8) -> u32 {
+    u32::try_from(bytes.iter().filter(|&&b| b == byte).count()).unwrap_or(u32::MAX)
+}
+
+/// Where the templates of `bytes` are: each block, over several lines too,
+/// and each statement from its opening block to its `{{ end }}` — to the end
+/// of `bytes` when it has none.
+///
+/// `None` when a block is a part of a statement of another kind, whose extent
+/// is not known: an `{{ else }}` or `{{ end }}` with nothing open, as after
+/// `{{ unless .x }}`, or a Handlebars `{{#if x}}` or `{{^x}}`.
+fn template_ranges(bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
+    static BLOCK: OnceLock<Regex> = OnceLock::new();
+    static STATEMENT: OnceLock<Regex> = OnceLock::new();
+    let block = BLOCK
+        .get_or_init(|| Regex::new(r"(?s)\$?\{\{.*?\}\}").expect("template regex must compile"));
+    let statement = STATEMENT.get_or_init(|| {
+        Regex::new(
+            r"^\{\{[-~]?\s*(?:(?<open>(?:if|range|with|define|block)\b)|(?<end>end\b)|else\b|[#^])",
+        )
+        .expect("statement regex must compile")
+    });
+
+    let mut ranges = Vec::new();
+    // The start of the outermost open statement, and how many are open.
+    let mut open: Option<(usize, usize)> = None;
+    for found in block.find_iter(bytes) {
+        let Some(keyword) = statement.captures(found.as_bytes()) else {
+            if open.is_none() {
+                ranges.push(found.range());
+            }
+            continue;
+        };
+        if keyword.name("open").is_some() {
+            let (start, depth) = open.unwrap_or((found.start(), 0));
+            open = Some((start, depth + 1));
+            continue;
+        }
+        let (start, depth) = open?;
+        if keyword.name("end").is_some() {
+            open = if depth > 1 {
+                Some((start, depth - 1))
+            } else {
+                ranges.push(start..found.end());
+                None
+            };
+        }
+    }
+    ranges.extend(open.map(|(start, _)| start..bytes.len()));
+    Some(ranges)
 }
 
 /// The placeholders of one file, the guard's and those of
@@ -1777,6 +2074,172 @@ mod tests {
             matches!(err, crate::Error::TemplatedFile { line: 1, .. }),
             "{err:?}"
         );
+    }
+
+    /// `text` read under the guard, and how many times it was parsed.
+    fn guarded(
+        text: &str,
+        parse: impl Fn(&[u8]) -> crate::Result<crate::Document>,
+    ) -> (crate::Result<crate::Document>, usize) {
+        let reads = std::cell::Cell::new(0);
+        let read = guarded_parse(text.as_bytes(), TemplateMode::Guard, |bytes| {
+            reads.set(reads.get() + 1);
+            parse(bytes)
+        });
+        (read, reads.get())
+    }
+
+    #[test]
+    fn a_mistake_away_from_the_templates_is_the_parse_error() {
+        let hcl = |b: &[u8]| crate::by_name("hcl").expect("hcl format").parse(b);
+        let json = |b: &[u8]| crate::by_name("json").expect("json format").parse(b);
+        let xml = |b: &[u8]| crate::by_name("xml").expect("xml format").parse(b);
+        let toml = |b: &[u8]| crate::by_name("toml").expect("toml format").parse(b);
+        let docker = |b: &[u8]| crate::by_name("dockerfile").expect("format").parse(b);
+        let heredoc = "t {\n  data = <<EOF\n{{ range .x }}\n{{ .y }}\n{{ end }}\nEOF\n}\n\
+                       user = \"a\"\nuser = \"b\"\n";
+        let block = "a: 1\nrun: |\n  {{- if .x }}\n  b\n  {{- end }}\na: 2\n";
+        let cases = [
+            ("hcl", guarded(heredoc, hcl), 9),
+            (
+                "json",
+                guarded("{\"a\": \"{{ .x }}\",\n \"b\": 1 2}", json),
+                2,
+            ),
+            (
+                "xml",
+                guarded("<a>\n<b>{{ .x }}</b>\n<c></d>\n</a>", xml),
+                3,
+            ),
+            (
+                "toml text",
+                guarded("a = \"\"\"{{ .x }}\"\"\"\nb = \"\"\"\nc\n", toml),
+                4,
+            ),
+            (
+                "dockerfile",
+                guarded("RUN a {{ .x }}\nRUNN x \\\n  y\nRUN {{ .x }}\n", docker),
+                2,
+            ),
+            ("tab", guarded("a: ${{ x }}\nb:\n\tc: 1\n", yaml), 3),
+            ("node", guarded("a: ${{ x }}\nb: [1, }\n", yaml), 2),
+            ("quoted", guarded("a: 1\nb: \"{{ .x }}\"\na: 2\n", yaml), 3),
+            ("flow", guarded("a: 1\nb: {{ .x }}\na: 2\n", yaml), 3),
+            ("block scalar", guarded(block, yaml), 6),
+            ("crlf", guarded("a: 1\r\nb: ${{ x }}\r\na: 2\r\n", yaml), 3),
+        ];
+        for (name, (read, reads), at) in cases {
+            match read {
+                Err(crate::Error::Parse { line, .. }) => assert_eq!(line, at, "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
+            assert_eq!(reads, 2, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_error_a_template_may_cause_stays_a_refusal() {
+        let by = |name: &str, b: &[u8]| crate::by_name(name).expect("format").parse(b);
+        let csv = |b: &[u8]| crate::by_name("csv").expect("csv format").parse(b);
+        let xml = |b: &[u8]| crate::by_name("xml").expect("xml format").parse(b);
+        let cases = [
+            // YAML reports the line after the template, with or without it.
+            ("if", guarded("a: 1\n{{ if .x }}\nb: 2\n{{ end }}\n", yaml)),
+            (
+                "include",
+                guarded("a: 1\n{{ include \"x\" . }}\nb: 2\n", yaml),
+            ),
+            ("partial word", guarded("a: 1\nfoo{{ .x }}\nb: 2\n", yaml)),
+            ("comment after", guarded("k:\n{{ .x }} # c\nb: 1\n", yaml)),
+            // Only one branch is written.
+            (
+                "branches",
+                guarded(
+                    "# {{ if .x }}\na: 1\n# {{ else }}\na: 2\n# {{ end }}\n",
+                    yaml,
+                ),
+            ),
+            (
+                "nested",
+                guarded(
+                    "# {{ if .x }}\n# {{ with .y }}\na: 1\n# {{ end }}\na: 2\n# {{ end }}\n",
+                    yaml,
+                ),
+            ),
+            (
+                "jinja",
+                guarded("# {% if x %}\na: \"{{ .x }}\"\n# {% else %}\na: 2\n", yaml),
+            ),
+            // On the line of a template.
+            ("same line", guarded("a: 1\na: \"{{ .x }}\"\n", yaml)),
+            ("left open", guarded("a: 1\n# {{ .x\na: 2\n", yaml)),
+            // The template may write `<b>`.
+            ("xml", guarded("<a>{{ .open }}\n</b></a>\n", xml)),
+            ("unclosed", guarded("<a>\n<b>\n{{ .close }}\n</a>\n", xml)),
+            // The template may write a third field.
+            ("csv", guarded("a,{{ .x }}\n1,2,3\n", csv)),
+            // The context is the start of the document, which has no place.
+            (
+                "start",
+                guarded(
+                    "a: 1\nb: 2\ndata: {{ include \"x\" . | nindent 2 }}\n  # c\n  k: v\n",
+                    yaml,
+                ),
+            ),
+            ("anchor", guarded("a: 1 # {{ .x }}\nb: *x\n", yaml)),
+            // Branches of a statement that is not known.
+            (
+                "unless",
+                guarded("# {{ unless .x }}\na: 1\n# {{ else }}\na: 2\n", yaml),
+            ),
+            (
+                "handlebars",
+                guarded("# {{#if x}}\na: 1\n# {{/if}}\na: 2 # {{x}}\n\na: 3\n", yaml),
+            ),
+            // In text that is not closed.
+            (
+                "dotenv",
+                guarded("A=\"x\n{{ .x }}\"\n", |b| by("dotenv", b)),
+            ),
+            (
+                "toml",
+                guarded("a = \"\"\"\n{{ .x }}\nb\n", |b| by("toml", b)),
+            ),
+            (
+                "heredoc",
+                guarded("a = <<EOF\nx\n{{ .x }}\n", |b| by("hcl", b)),
+            ),
+            ("comment", guarded("<a>\n<!-- x\n{{ .x }}\n</a>\n", xml)),
+            (
+                "docker heredoc",
+                guarded("FROM a\nRUN <<EOF\n{{ .x }}\n", |b| by("dockerfile", b)),
+            ),
+            // On a line the instruction goes on over.
+            (
+                "instruction",
+                guarded("FROM a\nRUNN x \\\n  # c\n\n  y {{ .x }}\n", |b| {
+                    by("dockerfile", b)
+                }),
+            ),
+        ];
+        for (name, (read, reads)) in cases {
+            assert!(
+                matches!(read, Err(crate::Error::TemplatedFile { .. })),
+                "{name}: {read:?}"
+            );
+            assert!(reads <= 2, "{name}: {reads} reads");
+        }
+    }
+
+    #[test]
+    fn taking_templates_out_keeps_the_lines() {
+        let bared = Bared::new(b"a: 1\n  {{ if .x }}\nb\n{{ end }}\nc: {{ .y }}#z\n{{/*\n*/}}\nd")
+            .expect("known");
+        assert_eq!(
+            String::from_utf8_lossy(&bared.text),
+            "a: 1\n\n\n\nc: x0000001#z\n\n\nd"
+        );
+        assert_eq!(bared.lines, [(2, 4), (5, 5), (6, 7)]);
     }
 
     #[test]

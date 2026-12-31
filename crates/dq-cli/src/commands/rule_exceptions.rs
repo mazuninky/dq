@@ -16,7 +16,8 @@ use dq_exec::{
     SuppressedFinding,
 };
 
-use crate::commands::rule_coverage::{RequireUsed, source_path};
+use crate::commands::rule_coverage::RequireUsed;
+use crate::commands::rule_file::shown_from;
 use crate::error::UnusedExceptionFail;
 
 /// The rule id an `except` entry that covers nothing is reported under.
@@ -186,13 +187,13 @@ impl<'a> ExceptionCoverage<'a> {
     /// The entries that cover nothing; `required` are the rules whose every
     /// entry must cover something. The entries of a rule that checked nothing
     /// are left out: whatever kept the rule from checking is the reason, and
-    /// reported on its own. `cwd` is what the paths of the rule sources are
-    /// relative to.
+    /// reported on its own. `dir` is what the files of the rules are named
+    /// from.
     pub(crate) fn unused(
         &self,
         required: RequireUsed,
         rule_errors_allowed: bool,
-        cwd: &Utf8Path,
+        dir: &Utf8Path,
     ) -> UnusedExceptions {
         let mut unused = Vec::new();
         for rule in self.rules.iter().filter(|rule| rule.checked) {
@@ -203,7 +204,7 @@ impl<'a> ExceptionCoverage<'a> {
                         rule_id: rule.rule.id.clone(),
                         number: index + 1,
                         entry: tally.entry.clone(),
-                        source: source_path(&rule.source, cwd),
+                        file: rule.rule.file.as_ref().map(|file| shown_from(file, dir)),
                     });
                 }
             }
@@ -232,7 +233,8 @@ struct UnusedException {
     /// Its place in the list, from 1.
     number: usize,
     entry: RuleException,
-    source: Option<Utf8PathBuf>,
+    /// The file of the rule, if it is from one.
+    file: Option<Utf8PathBuf>,
 }
 
 impl UnusedException {
@@ -263,13 +265,13 @@ impl UnusedExceptions {
     }
 
     /// The results they are in a structured report, one per entry: on the
-    /// rule source, at its start.
+    /// file of the rule, at its start.
     pub(crate) fn diagnostics(&self) -> impl Iterator<Item = Diagnostic> + '_ {
         self.0.iter().map(|unused| Diagnostic {
             rule_id: RULE_ID.to_owned(),
             severity: Severity::Error,
             message: unused.message(),
-            file: unused.source.clone(),
+            file: unused.file.clone(),
             line: 1,
             col: 1,
             span: None,
@@ -285,7 +287,7 @@ impl UnusedExceptions {
             let entry = &unused.entry;
             tracing::error!(
                 rule_id = %unused.rule_id,
-                source = unused.source.as_ref().map(tracing::field::display),
+                source = unused.file.as_ref().map(tracing::field::display),
                 except = format_args!("#{}", unused.number),
                 path = entry.path.as_deref().map(tracing::field::display),
                 r#where = entry.where_.as_deref().map(str::trim).map(tracing::field::display),

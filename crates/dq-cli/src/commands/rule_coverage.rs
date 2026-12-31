@@ -23,6 +23,7 @@ use dq_exec::{
 };
 use indexmap::IndexMap;
 
+use crate::commands::rule_file::shown_from;
 use crate::error::{InvalidInput, UnusedRuleFail};
 
 /// The rule id a rule that checked no file is reported under.
@@ -192,6 +193,12 @@ impl Tally<'_> {
         files
     }
 
+    /// Whether the rule looked at a file to the end, be it to find that what
+    /// its `extract` gave does not parse.
+    fn looked(&self) -> bool {
+        self.checked() > 0 || self.files.contains_key(&RuleReach::ExtractFailed)
+    }
+
     /// [`Self::unused_reason`] for a rule over several files with `outcome`.
     fn run_unused_reason(&self, outcome: &RunOutcome, rule_errors_allowed: bool) -> Option<String> {
         let missing = match outcome {
@@ -333,9 +340,11 @@ impl<'a> RuleCoverage<'a> {
         self.rules[rule].over_files = Some(outcome);
     }
 
-    /// Where the `rule`th rule of the run is from ([`source_path`]).
-    pub(crate) fn source_path(&self, rule: usize, cwd: &Utf8Path) -> Option<Utf8PathBuf> {
-        source_path(&self.rules[rule].source, cwd)
+    /// The file of the `rule`th rule of the run, as it is named from `dir`
+    /// ([`shown_from`]). `None` for an inline or an `@std` rule.
+    pub(crate) fn rule_file(&self, rule: usize, dir: &Utf8Path) -> Option<Utf8PathBuf> {
+        let file = self.rules[rule].rule.file.as_ref();
+        file.map(|file| shown_from(file, dir))
     }
 
     /// Whether no rule looked at a file to the end. One whose `extract` gave
@@ -346,9 +355,13 @@ impl<'a> RuleCoverage<'a> {
         let is_own = |tally: &&Tally<'_>| RequireUsed::AllButStd.covers(&tally.source);
         let has_own = self.rules.iter().any(|tally| is_own(&tally));
         let mut asked = self.rules.iter().filter(|tally| !has_own || is_own(tally));
-        asked.all(|tally| {
-            tally.checked() == 0 && !tally.files.contains_key(&RuleReach::ExtractFailed)
-        })
+        asked.all(|tally| !tally.looked())
+    }
+
+    /// Whether no rule at all looked at a file to the end, those of `@std`
+    /// counted as any other.
+    pub(crate) fn is_no_rule_run(&self) -> bool {
+        self.rules.iter().all(|tally| !tally.looked())
     }
 
     /// `[{ "id", "files" }]`: the files each rule checked.
@@ -395,13 +408,13 @@ impl<'a> RuleCoverage<'a> {
     }
 
     /// The rules `required` covers that checked no file, but for the ones
-    /// the run already fails on ([`Tally::unused_reason`]). `cwd` is what
-    /// the paths of the rule sources are relative to.
+    /// the run already fails on ([`Tally::unused_reason`]). `dir` is what
+    /// the files of the rules are named from.
     pub(crate) fn unused(
         &self,
         required: RequireUsed,
         rule_errors_allowed: bool,
-        cwd: &Utf8Path,
+        dir: &Utf8Path,
     ) -> UnusedRules {
         let rules = self
             .rules
@@ -411,25 +424,11 @@ impl<'a> RuleCoverage<'a> {
                 Some(UnusedRule {
                     id: tally.rule.id.clone(),
                     reason: tally.unused_reason(rule_errors_allowed)?,
-                    source: source_path(&tally.source, cwd),
+                    file: tally.rule.file.as_ref().map(|file| shown_from(file, dir)),
                 })
             })
             .collect();
         UnusedRules(rules)
-    }
-}
-
-/// The rule file or directory `source` names, as the user would from `cwd`.
-/// `None` for an inline or an `@std` rule, which is no file.
-pub(crate) fn source_path(source: &RuleSource, cwd: &Utf8Path) -> Option<Utf8PathBuf> {
-    match source {
-        RuleSource::Local(path) => match path.strip_prefix(cwd) {
-            // `cwd` itself: `--rules .`
-            Ok(here) if here.as_str().is_empty() => Some(Utf8PathBuf::from(".")),
-            Ok(below) => Some(below.to_owned()),
-            Err(_) => Some(path.clone()),
-        },
-        RuleSource::Std(_) | RuleSource::Inline => None,
     }
 }
 
@@ -438,7 +437,8 @@ pub(crate) fn source_path(source: &RuleSource, cwd: &Utf8Path) -> Option<Utf8Pat
 struct UnusedRule {
     id: String,
     reason: String,
-    source: Option<Utf8PathBuf>,
+    /// The file of the rule, if it is from one.
+    file: Option<Utf8PathBuf>,
 }
 
 /// The rules that had to check a file and checked none, in load order.
@@ -452,13 +452,13 @@ impl UnusedRules {
     }
 
     /// The results they are in a structured report, one per rule: on the
-    /// rule source, at its start.
+    /// file of the rule, at its start.
     pub(crate) fn diagnostics(&self) -> impl Iterator<Item = Diagnostic> + '_ {
         self.0.iter().map(|unused| Diagnostic {
             rule_id: RULE_ID.to_owned(),
             severity: Severity::Error,
             message: format!("rule '{}' checked no file: {}", unused.id, unused.reason),
-            file: unused.source.clone(),
+            file: unused.file.clone(),
             line: 1,
             col: 1,
             span: None,
@@ -473,7 +473,7 @@ impl UnusedRules {
         for unused in &self.0 {
             tracing::error!(
                 rule_id = %unused.id,
-                source = unused.source.as_ref().map(tracing::field::display),
+                source = unused.file.as_ref().map(tracing::field::display),
                 reason = %unused.reason,
                 "rule checked no file",
             );
@@ -684,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn the_result_is_on_the_rule_source_and_an_inline_rule_has_none() {
+    fn the_result_is_on_the_rule_file_and_an_inline_rule_has_none() {
         let mut set = rules();
         let found = |set: &RuleSet| {
             covered(set, &[&[RuleReach::FilteredOut]])
@@ -697,9 +697,13 @@ mod tests {
         assert_eq!(result.rule_id, "lint.unused_rule");
         assert_eq!(result.severity, Severity::Error);
         assert_eq!(result.file.as_deref(), Some(Utf8Path::new("rules.yml")));
-        set.source = RuleSource::Local("/w/.".into());
-        assert_eq!(found(&set).file.as_deref(), Some(Utf8Path::new(".")));
-        set.source = RuleSource::Inline;
+        // The set may be a directory: the file is the rule's own.
+        set.source = RuleSource::Local("/w".into());
+        assert_eq!(
+            found(&set).file.as_deref(),
+            Some(Utf8Path::new("rules.yml"))
+        );
+        set.rules[0].file = None;
         assert_eq!(found(&set).file, None);
     }
 

@@ -20,6 +20,7 @@ use crate::cli::{CheckArgs, Cli};
 use crate::commands::lint_core::{self, LintRun};
 use crate::commands::lint_files::RunFiles;
 use crate::commands::rule_coverage::RequireUsed;
+use crate::commands::rule_file::error_from;
 use crate::error::InvalidInput;
 use crate::output::Reporter;
 
@@ -93,7 +94,8 @@ fn resolve_rule(args: &CheckArgs) -> anyhow::Result<Vec<RuleSet>> {
     // 1. Try as a path on disk (relative or absolute).
     let candidate = camino::Utf8PathBuf::from(raw);
     if candidate.exists() {
-        let set = RuleLoader::load_named(&candidate, raw).map_err(anyhow::Error::new)?;
+        let cwd = lint_core::working_dir();
+        let set = RuleLoader::load_named(&candidate, raw).map_err(error_from(&cwd, &cwd))?;
         return Ok(vec![set]);
     }
 

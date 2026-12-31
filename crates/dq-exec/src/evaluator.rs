@@ -603,6 +603,8 @@ impl Evaluator {
     ///
     /// # Errors
     ///
+    /// Each in an [`ExecError::InRuleFile`] for a rule that has a file:
+    ///
     /// - [`ExecError::RuleCompile`] when a jq expression fails to compile.
     /// - [`ExecError::GlobCompile`] when a `match.glob` or `except` `path`
     ///   pattern fails to compile.
@@ -621,13 +623,10 @@ impl Evaluator {
             // pick the right strategy per rule.
             let source = set.source;
             for rule in set.rules {
-                compiled.push(Arc::new(compile_rule_to_depth(
-                    rule,
-                    &source,
-                    0,
-                    MAX_EXTRACT_DEPTH,
-                    &mut cache,
-                )?));
+                let file = rule.file.clone();
+                let rule = compile_rule_to_depth(rule, &source, 0, MAX_EXTRACT_DEPTH, &mut cache)
+                    .map_err(|err| err.in_rule_file(file.as_deref()))?;
+                compiled.push(Arc::new(rule));
             }
         }
         Ok(Self {

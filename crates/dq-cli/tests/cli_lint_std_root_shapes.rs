@@ -43,7 +43,7 @@ fn a_non_mapping_root_lints_clean_without_a_warning() {
             .args(["--no-color", "lint", name])
             .assert()
             .success()
-            .stdout("diagnostics: []\n")
+            .stdout("nothing checked\n")
             .stderr("");
     }
 }

@@ -472,36 +472,7 @@ fn terminal_message(err: &(dyn std::error::Error + 'static)) -> String {
         };
     }
     if let Some(err) = err.downcast_ref::<X>() {
-        let fields: Vec<&str> = match err {
-            X::Parse { .. } => Vec::new(),
-            X::UnknownRule { id, .. } => vec![id],
-            X::Io { path, .. }
-            | X::TestFixture { path, .. }
-            | X::NoRules { path }
-            | X::NotADirectory { path } => vec![path.as_str()],
-            X::CompositeExtractUnknownFormat {
-                rule_id, format, ..
-            }
-            | X::UnknownFormat {
-                rule_id, format, ..
-            } => vec![rule_id, format],
-            X::SchemaFileAbsolutePath { rule_id, path, .. }
-            | X::SchemaFileEscapesRuleDir { rule_id, path, .. } => vec![rule_id, path.as_str()],
-            X::RuleCompile { rule_id, .. }
-            | X::NoFormat { rule_id }
-            | X::InvalidExcept { rule_id, .. }
-            | X::InvalidCollect { rule_id, .. }
-            | X::GlobCompile { rule_id, .. }
-            | X::FixApply { rule_id, .. }
-            | X::CheckMutuallyExclusive { rule_id, .. }
-            | X::CheckMissing { rule_id, .. }
-            | X::CompositeIncomplete { rule_id, .. }
-            | X::CompositeExtractNotArray { rule_id, .. }
-            | X::CompositeExtractMalformed { rule_id, .. }
-            | X::CompositeDepthExceeded { rule_id, .. }
-            | X::SchemaCompile { rule_id, .. } => vec![rule_id],
-        };
-        return one_line_fields(text, &fields);
+        return one_line_fields(text, &rule_error_fields(err));
     }
     if let Some(err) = err.downcast_ref::<P>() {
         let fields: Vec<&str> = match err {
@@ -524,6 +495,46 @@ fn terminal_message(err: &(dyn std::error::Error + 'static)) -> String {
         return one_line(&text).into_owned();
     }
     text
+}
+
+/// What the text of `err` holds that the user or a file put there and that
+/// [`terminal_message`] puts on one line, in the order of the text.
+fn rule_error_fields(err: &dq_exec::ExecError) -> Vec<&str> {
+    use dq_exec::ExecError as X;
+    match err {
+        X::InRuleFile { path, error } => {
+            let mut fields = vec![path.as_str()];
+            fields.extend(rule_error_fields(error));
+            fields
+        }
+        X::Parse { .. } => Vec::new(),
+        X::UnknownRule { id, .. } => vec![id],
+        X::Io { path, .. }
+        | X::TestFixture { path, .. }
+        | X::NoRules { path }
+        | X::NotADirectory { path } => vec![path.as_str()],
+        X::CompositeExtractUnknownFormat {
+            rule_id, format, ..
+        }
+        | X::UnknownFormat {
+            rule_id, format, ..
+        } => vec![rule_id, format],
+        X::SchemaFileAbsolutePath { rule_id, path, .. }
+        | X::SchemaFileEscapesRuleDir { rule_id, path, .. } => vec![rule_id, path.as_str()],
+        X::RuleCompile { rule_id, .. }
+        | X::NoFormat { rule_id }
+        | X::InvalidExcept { rule_id, .. }
+        | X::InvalidCollect { rule_id, .. }
+        | X::GlobCompile { rule_id, .. }
+        | X::FixApply { rule_id, .. }
+        | X::CheckMutuallyExclusive { rule_id, .. }
+        | X::CheckMissing { rule_id, .. }
+        | X::CompositeIncomplete { rule_id, .. }
+        | X::CompositeExtractNotArray { rule_id, .. }
+        | X::CompositeExtractMalformed { rule_id, .. }
+        | X::CompositeDepthExceeded { rule_id, .. }
+        | X::SchemaCompile { rule_id, .. } => vec![rule_id],
+    }
 }
 
 /// `text` with the first spelling of each of `fields` in it put on one
@@ -584,6 +595,20 @@ mod tests {
             message: "two\nlines".into(),
         };
         assert_eq!(rendered(err), "rule r\\x0ax fix failed: two\nlines\n");
+    }
+
+    #[test]
+    fn a_rule_error_puts_the_file_of_the_rule_on_one_line() {
+        let err = dq_exec::ExecError::InRuleFile {
+            path: "a\nb.yml".into(),
+            error: Box::new(dq_exec::ExecError::NoFormat {
+                rule_id: "r\nx".into(),
+            }),
+        };
+        assert_eq!(
+            rendered(err),
+            "a\\x0ab.yml: rule r\\x0ax: match.format lists no format\n"
+        );
     }
 
     /// A parse error of `f.yaml` at `line`, column 4.

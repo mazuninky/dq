@@ -8,6 +8,8 @@ mod changed;
 mod collect;
 #[path = "lint_repository/config.rs"]
 mod config;
+#[path = "lint_repository/console.rs"]
+mod console;
 #[cfg(unix)]
 #[path = "lint_repository/environment.rs"]
 mod environment;
@@ -23,5 +25,7 @@ mod outcome;
 mod repo;
 #[path = "lint_repository/reports.rs"]
 mod reports;
+#[path = "lint_repository/rule_files.rs"]
+mod rule_files;
 #[path = "lint_repository/staged.rs"]
 mod staged;

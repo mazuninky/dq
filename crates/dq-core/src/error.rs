@@ -161,8 +161,10 @@ pub enum Error {
     /// File contains Go template syntax (Helm/Argo/GitHub Actions) that the
     /// parser cannot safely round-trip without explicit opt-in.
     ///
-    /// Surfaced before parsing when `template_guard::detect_templates` finds a
-    /// match. The CLI maps this to `PARSE_ERROR` (exit 3) and surfaces both
+    /// Returned by `template_guard::guarded_parse` when the templates change
+    /// what the parser reads or may be why it fails, and by the write commands
+    /// before parsing, when `template_guard::detect_templates` finds a match.
+    /// The CLI maps this to `PARSE_ERROR` (exit 3) and surfaces both
     /// escape-hatch flags (`--allow-templates`, `--raw-template-strings`) in
     /// the diagnostic message.
     #[error("file contains Go template syntax (line {line}): {snippet}\n  hint: {hint}")]

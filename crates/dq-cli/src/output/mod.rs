@@ -281,7 +281,31 @@ pub trait Reporter {
         self.report_value(&dq_core::Value::Array(results), w)
     }
 
-    /// Whether the diagnostics envelope handed to [`Reporter::report`]
+    /// Write what `lint` and `check` found: `envelope` holds the findings
+    /// under `diagnostics`. A command says that it prints findings by calling
+    /// this; a user's document may have a `diagnostics` key of its own.
+    /// `nothing_checked` says that no rule and no plugin checked a file, so
+    /// that a report without findings is not taken for a clean one; for a
+    /// reporter that has words for it.
+    ///
+    /// The default writes the envelope as the data it is
+    /// ([`Reporter::report`]). The console writes a line per finding.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reporter::report`].
+    fn report_findings(
+        &self,
+        envelope: &serde_json::Value,
+        nothing_checked: bool,
+        w: &mut dyn Write,
+    ) -> anyhow::Result<()> {
+        let _ = nothing_checked;
+        self.report(envelope, w)
+    }
+
+    /// Whether the diagnostics envelope handed to [`Reporter::report`] or
+    /// [`Reporter::report_findings`]
     /// should carry a rule catalogue next to `diagnostics`:
     /// `"rules": [{ "id", "description", "references" }]`, one entry per
     /// rule the producer knows of.

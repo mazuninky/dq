@@ -19,8 +19,22 @@ breaking changes are listed first under Changed.
 
 ### Changed
 
+- The console prints the findings of `lint` and `check` a line each,
+  `PATH:LINE:COL: SEVERITY: MESSAGE [RULE]`, and `no findings` when there are none, or
+  `nothing checked` when no rule checked a file. It was one line of YAML for all of
+  them. The form of the data formats is the same.
+- An error in a rule names its file: `rules/b.yml: rule #1 failed to parse: …`. The
+  results `lint.unused_rule` and `lint.unused_exception`, and the error of a rule over
+  several files, stand at the rule's file, not at the directory of `--rules`.
 - `Dockerfile.` and `Containerfile.` are a prefix of Dockerfiles only as spelled so:
   `dockerfile.rs` is no Dockerfile any more.
+
+### Fixed
+
+- A file with templates that also holds an ordinary mistake reports the mistake at its
+  line, as `lint.parse`, and `validate` exits 4 for it. It was refused as a templated
+  file, `lint.templated_file`, whatever was wrong with it.
+- The direction mark U+061C prints as `\u061c` on the console, as the others do.
 
 ## [2026.53.2] - 2026-12-31
 

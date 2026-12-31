@@ -35,6 +35,7 @@ use dq_exec::{RuleSet, RuleSource};
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::cli::{RulesAddArgs, RulesListArgs};
+use crate::commands::rule_file::error_from;
 use crate::error::InvalidInput;
 use crate::output::Reporter;
 
@@ -198,7 +199,7 @@ fn run_add_in_cwd(args: &RulesAddArgs, cwd: &Utf8Path) -> anyhow::Result<()> {
         let dest = ruleset_dir(&rules_dir, name, &candidate)?;
         let walked = rule_dir::files_under(&candidate, rule_dir::DanglingLinks::Refuse)
             .map_err(anyhow::Error::new)?;
-        let _validated = RuleSet::from_walk(&candidate, &walked).map_err(anyhow::Error::new)?;
+        let _validated = RuleSet::from_walk(&candidate, &walked).map_err(error_from(cwd, cwd))?;
         let files = directory_files(&candidate, walked, &dest)?;
         (dest, files)
     };

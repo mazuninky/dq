@@ -65,6 +65,11 @@ pub struct Rule {
     /// a rule that has the key and accepts nothing. [`crate::RuleSet`]'s
     /// loaders refuse it in the `nested:` rule of a composite.
     pub except: Option<Vec<RuleException>>,
+    /// The file the rule is from, as the loader found it: under the directory
+    /// or link it was given. `None` for a rule of `@std`, for an inline one, and
+    /// for the `nested:` rule of a composite, which is in the file of the
+    /// composite.
+    pub file: Option<Utf8PathBuf>,
 }
 
 /// Wire-shape for [`Rule`]: which of `match`, `loc` and `fix` a rule takes
@@ -123,6 +128,8 @@ impl RawRule {
             references: self.references,
             loc: self.loc,
             except: self.except,
+            // The loader knows it, not the text.
+            file: None,
         })
     }
 }

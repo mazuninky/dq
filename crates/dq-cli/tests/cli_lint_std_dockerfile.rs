@@ -47,7 +47,7 @@ fn an_ordinary_yaml_mapping_lints_clean_without_a_warning() {
         .args(["--no-color", "lint", "x.yaml"])
         .assert()
         .success()
-        .stdout("diagnostics: []\n")
+        .stdout("no findings\n")
         .stderr("");
 }
 
@@ -297,13 +297,11 @@ fn console_output_reports_each_finding_at_its_instruction() {
     assert_eq!(out.status.code(), Some(4), "an error-severity finding");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "diagnostics: [\
-         {path: Dockerfile, line: 1, col: 1, message: Dockerfile has no HEALTHCHECK directive, severity: info, rule_id: dockerfile.has-healthcheck, references: [https://docs.docker.com/engine/reference/builder/#healthcheck]}, \
-         {path: Dockerfile, line: 4, col: 3, message: ADD used for local copy; prefer COPY, severity: warn, rule_id: dockerfile.no-add-use-copy, references: [https://docs.docker.com/develop/develop-images/dockerfile_best-practices/#add-or-copy]}, \
-         {path: Dockerfile, line: 5, col: 1, message: RUN pipes curl/wget into a shell, severity: warn, rule_id: dockerfile.no-curl-pipe-bash, references: [https://www.idontplaydarts.com/2016/04/detecting-curl-pipe-bash-server-side/]}, \
-         {path: Dockerfile, line: 7, col: 1, message: RUN pipes curl/wget into a shell, severity: warn, rule_id: dockerfile.no-curl-pipe-bash, references: [https://www.idontplaydarts.com/2016/04/detecting-curl-pipe-bash-server-side/]}, \
-         {path: Dockerfile, line: 2, col: 1, message: 'FROM line uses :latest (or no tag): ubuntu:latest', severity: error, rule_id: dockerfile.no-latest-base-image, references: [https://docs.docker.com/develop/develop-images/dockerfile_best-practices/]}\
-         ]\n"
+        "Dockerfile:1:1: info: Dockerfile has no HEALTHCHECK directive [dockerfile.has-healthcheck]\n\
+         Dockerfile:4:3: warn: ADD used for local copy; prefer COPY [dockerfile.no-add-use-copy]\n\
+         Dockerfile:5:1: warn: RUN pipes curl/wget into a shell [dockerfile.no-curl-pipe-bash]\n\
+         Dockerfile:7:1: warn: RUN pipes curl/wget into a shell [dockerfile.no-curl-pipe-bash]\n\
+         Dockerfile:2:1: error: FROM line uses :latest (or no tag): ubuntu:latest [dockerfile.no-latest-base-image]\n"
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),

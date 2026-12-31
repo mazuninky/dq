@@ -69,9 +69,10 @@ use crate::cli::{Cli, DocSelector, FixArgs};
 use crate::commands::io_helpers::{
     checked_index, parse_for_lint, pick_format, read_for_edit, skip_out_of_range,
 };
-use crate::commands::lint_core::expand_lint_inputs;
+use crate::commands::lint_core::{expand_lint_inputs, working_dir};
 use crate::commands::plugin_loader::{self, LoadedPlugins};
 use crate::commands::rule_errors::RuleErrors;
+use crate::commands::rule_file::error_from;
 use crate::error::{CheckPending, InvalidInput};
 
 /// Run the `dq fix` command.
@@ -133,22 +134,19 @@ pub fn run(
         discovered_formats.insert(fmt.name().to_owned());
     }
 
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|p| Utf8PathBuf::from_path_buf(p).ok())
-        .unwrap_or_else(|| Utf8PathBuf::from("."));
+    let cwd = working_dir();
 
     let loader_args = LoaderArgs {
         rules: args.rules.clone(),
-        cwd,
+        cwd: cwd.clone(),
         discovered_formats,
         // `dq fix` mirrors `dq lint`'s "no `--rules` ⇒ auto-bind" behaviour:
         // a user running `dq fix file.yaml` expects every applicable rule's
         // autofix to run, not zero rules.
         suppress_auto_bind: false,
     };
-    let rulesets = RuleLoader::resolve(&loader_args).map_err(anyhow::Error::new)?;
-    let evaluator = Evaluator::new(rulesets).map_err(anyhow::Error::new)?;
+    let rulesets = RuleLoader::resolve(&loader_args).map_err(error_from(&cwd, &cwd))?;
+    let evaluator = Evaluator::new(rulesets).map_err(error_from(&cwd, &cwd))?;
     let fixer = Arc::new(Fixer::new(&evaluator));
 
     // Phase 5 (`add-ir-foundation`): load `--plugins <DIR>` once up front. The

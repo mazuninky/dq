@@ -43,6 +43,22 @@ the file does not parse as it is (or reads as another number of documents),
 nothing tells which template is to blame, and the first template of the
 file is cited.
 
+### An error that is none of the templates'
+
+A file with templates may also hold an ordinary mistake, such as an attribute given
+twice in an HCL file that has a template in a heredoc. When the parser fails on the
+file as it is, and fails with the same message on the same line after the templates are
+taken out (an `if … end` or `range … end` with all that is in it), and no template
+stands on that line or between it and the start of what the error is about, the
+answer is the parser's error at its place, as for a file without templates: `Parse`,
+which `lint` reports as `lint.parse` and `validate` with exit 4.
+
+Whenever that cannot be told the answer stays `TemplatedFile`: a wrong place would cost more
+than the templates named once too often. So it does for `{% … %}` blocks, for branches of a
+language dq does not know (`{{#if}} … {{else}}`), for an anchor that is not there, for the
+number of fields in CSV, and for text or an XML element that is not closed, with a
+template after its start.
+
 ### Edits keep the templates
 
 An edit of a file the guard let through (`set`, `del`, `patch`, `merge`,

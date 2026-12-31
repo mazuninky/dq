@@ -872,14 +872,14 @@ fn a_cause_the_message_names_is_not_repeated() {
         (
             &["check", "--rule", "./schema.yml", "ok.yaml"],
             5,
-            "io error reading ",
+            "schema.yml: io error reading ",
         ),
     ] {
         let (got, stdout, stderr) = run(&mut dq(dir.path()), args);
         assert_eq!((got, stdout.as_str()), (code, ""), "{args:?}: {stderr}");
         let line = only_line(&stderr);
         assert!(line.starts_with(want), "{args:?}: {stderr}");
-        if want == "io error reading " {
+        if want == "schema.yml: io error reading " {
             assert!(line.contains("nope.json: "), "{stderr}");
         }
     }
