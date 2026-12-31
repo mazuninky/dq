@@ -142,12 +142,24 @@ fn the_commands_about_the_skill_and_dq_itself_and_jq_update_nothing() {
         // Refused before they would reach the network.
         &["self", "check", "--check"],
         &["self", "update", "--check"],
-        // It is jq, which has none.
-        &["jq", ".a", "a.json"],
-        &["jq", ".", "bad.json"],
     ] {
         let home = home();
         home.finish(home.dq().args(args));
+        assert_eq!(version(&home), OLD.version, "{args:?}");
+    }
+    // It is jq, which has none. What it says shows that it ran.
+    const PARSE_ERROR: &str = "jq: parse error: Unfinished JSON term at EOF at line 1, column 1\n";
+    for (args, code, stdout, stderr) in [
+        (["jq", ".a", "a.json"], 0, "1\n", ""),
+        (["jq", ".", "bad.json"], 5, "", PARSE_ERROR),
+    ] {
+        let home = home();
+        let said = home.finish(home.dq_without_flags().args(args));
+        assert_eq!(
+            said,
+            (code, stdout.to_owned(), stderr.to_owned()),
+            "{args:?}"
+        );
         assert_eq!(version(&home), OLD.version, "{args:?}");
     }
 }
