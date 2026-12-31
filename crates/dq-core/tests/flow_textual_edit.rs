@@ -403,3 +403,78 @@ fn del_of_a_toml_inline_collection_removes_its_entry() {
     assert_eq!(del("toml", "[t]\nx = [1]\ny = 2\n", "/t/x"), "[t]\ny = 2\n");
     assert_eq!(del("toml", "p.q = [1]\n", "/p/q"), "p = {}\n");
 }
+
+/// Every pointer in `value`, the root left out, with a new key for each
+/// mapping.
+fn places(value: &Value, at: &str, out: &mut Vec<String>) {
+    match value {
+        Value::Map(map) => {
+            for (key, child) in map {
+                out.push(format!("{at}/{key}"));
+                places(child, &format!("{at}/{key}"), out);
+            }
+            out.push(format!("{at}/new"));
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                out.push(format!("{at}/{index}"));
+                places(child, &format!("{at}/{index}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn an_edit_of_an_odd_yaml_flow_collection_is_right_or_refused() {
+    // An edit may be refused; it may not panic, nor leave bytes that read
+    // as another tree than the document holds.
+    let mut wrong = Vec::new();
+    for src in [
+        "a: {b: 1,}\n",
+        "a: [1,]\n",
+        "a: {b: \"x\" # c\n  , }\n",
+        "a: [\"x\", # c\n  ]\n",
+        "a: {b,}\n",
+        "a: {b: ,}\n",
+        "a: {? b,}\n",
+        "a: {\"b\":1,}\n",
+        "a: [k: 1,]\n",
+        "a: [? k,]\n",
+        "a: [!!str ,]\n",
+        "a: [{b: 1,},]\n",
+        "a: [[1,], {} # c\n  , ]\n",
+        "a: {m: {b: 'x',} # c\n  , n: [],}\n",
+        "a: {\n  b: 1,\n}",
+        "a: {b: 1,}\r\nz: 1\r\n",
+        "{b: 1,}",
+        "[{},]",
+        "a: {} # c",
+        "a: []\t ",
+        "a: {\u{e9}: '\u{2014}',} # \u{e9}\n",
+    ] {
+        let mut pointers = Vec::new();
+        places(doc("yaml", src).value(), "", &mut pointers);
+        for pointer in pointers {
+            for value in [None, Some(Value::Int(5)), Some(Value::String("s".into()))] {
+                let edit = format!("{src:?} {pointer} {value:?}");
+                let done = std::panic::catch_unwind(|| {
+                    let mut doc = doc("yaml", src);
+                    let edited = match value {
+                        None => doc.del_at(&ptr(&pointer)),
+                        Some(value) => doc.set_at(&ptr(&pointer), value),
+                    };
+                    edited.is_err()
+                        || parse_yaml_with_spans(doc.original_bytes())
+                            .is_ok_and(|read| read.value() == doc.value())
+                });
+                match done {
+                    Ok(true) => {}
+                    Ok(false) => wrong.push(format!("{edit}: other bytes than the tree")),
+                    Err(_) => wrong.push(format!("{edit}: panic")),
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}

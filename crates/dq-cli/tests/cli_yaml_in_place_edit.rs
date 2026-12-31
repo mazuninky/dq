@@ -1430,3 +1430,789 @@ fn set_in_an_empty_file_writes_the_first_key() {
         assert_eq!(read_back(&out), serde_json::json!({"a": 1}));
     }
 }
+
+/// Run each `(src, command, args, want)` row with `-i` and compare the exit
+/// code and the whole file. All rows are compared at once, so a failure
+/// lists every wrong one, a refused edit (its file unchanged) included.
+fn check_rows(rows: &[(&str, &str, &[&str], &str)]) {
+    let row = |src: &str, command: &str, args: &[&str], code: Option<i32>, file: &str| {
+        format!("{command} {args:?} on {src:?}: exit {code:?}, {file:?}")
+    };
+    let found: Vec<String> = rows
+        .iter()
+        .map(|(src, command, args, _)| {
+            let dir = TempDir::new().expect("tempdir");
+            let path = dir.path().join("doc.yaml");
+            std::fs::write(&path, src).expect("write fixture");
+            let out = dq()
+                .current_dir(dir.path())
+                .args(["-i", "--no-color", command, "doc.yaml"])
+                .args(*args)
+                .output()
+                .expect("run dq");
+            let file = std::fs::read_to_string(&path).expect("read back");
+            row(src, command, args, out.status.code(), &file)
+        })
+        .collect();
+    let expected: Vec<String> = rows
+        .iter()
+        .map(|(src, command, args, want)| row(src, command, args, Some(0), want))
+        .collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn set_of_a_quoted_value_keeps_the_comment_and_blanks_behind_it() {
+    let set_a: &[&str] = &["/a", "new"];
+    check_rows(&[
+        ("a: \"x\" # why\n", "set", set_a, "a: \"new\" # why\n"),
+        ("a: 'x' # why\n", "set", set_a, "a: 'new' # why\n"),
+        (
+            "a: \"x\"   # why\nb: 1\n",
+            "set",
+            set_a,
+            "a: \"new\"   # why\nb: 1\n",
+        ),
+        ("a: \"x\"\t# why\n", "set", set_a, "a: \"new\"\t# why\n"),
+        ("a: \"x\"  \nb: 1\n", "set", set_a, "a: \"new\"  \nb: 1\n"),
+        ("a: \"x\" # why", "set", set_a, "a: \"new\" # why"),
+        (
+            "a: 'x' # why\r\nb: 1\r\n",
+            "set",
+            set_a,
+            "a: 'new' # why\r\nb: 1\r\n",
+        ),
+        (
+            "- \"x\" # why\n- z\n",
+            "set",
+            &["/0", "new"],
+            "- \"new\" # why\n- z\n",
+        ),
+        (
+            "a: \"x\n  y\" # why\nb: 1\n",
+            "set",
+            set_a,
+            "a: \"new\" # why\nb: 1\n",
+        ),
+        (
+            "a: &n \"x\" # why\nb: *n\n",
+            "set",
+            set_a,
+            "a: &n \"new\" # why\nb: *n\n",
+        ),
+        ("a: !!str 'x' # why\n", "set", set_a, "a: 'new' # why\n"),
+        (
+            "\u{e9}: \"\u{2014}\" # \u{e9}\na: '\u{1f600}' # \u{2014}\n",
+            "set",
+            set_a,
+            "\u{e9}: \"\u{2014}\" # \u{e9}\na: 'new' # \u{2014}\n",
+        ),
+        (
+            "a: \"x\" # one\n---\na: 'x' # two\n",
+            "set",
+            &["/1/a", "new"],
+            "a: \"x\" # one\n---\na: 'new' # two\n",
+        ),
+        (
+            "a: \"x\" # one\n---\na: 'x' # two\n",
+            "set",
+            &["--doc", "0", "/a", "new"],
+            "a: \"new\" # one\n---\na: 'x' # two\n",
+        ),
+    ]);
+}
+
+#[test]
+fn set_of_a_quoted_value_in_a_flow_collection_keeps_what_is_behind_it() {
+    check_rows(&[
+        (
+            "a: [ # c\n  \"x\" # one\n  , z ]\n",
+            "set",
+            &["/a/0", "new"],
+            "a: [ # c\n  \"new\" # one\n  , z ]\n",
+        ),
+        (
+            "a: [\n  z,\n  'x' # two\n  ]\n",
+            "set",
+            &["/a/1", "new"],
+            "a: [\n  z,\n  'new' # two\n  ]\n",
+        ),
+        (
+            "a: [z , 'x' ]\n",
+            "set",
+            &["/a/1", "new"],
+            "a: [z , 'new' ]\n",
+        ),
+        (
+            "a: {b: \"x\" , c: 1}\n",
+            "set",
+            &["/a/b", "new"],
+            "a: {b: \"new\" , c: 1}\n",
+        ),
+        (
+            "a: {b: \"x\" }\n",
+            "set",
+            &["/a/b", "new"],
+            "a: {b: \"new\" }\n",
+        ),
+        (
+            "a: {b: 'x' # one\n  }\n",
+            "set",
+            &["/a/b", "new"],
+            "a: {b: 'new' # one\n  }\n",
+        ),
+    ]);
+}
+
+#[test]
+fn a_value_of_another_kind_over_a_quoted_one_keeps_its_comment() {
+    check_rows(&[
+        ("a: \"x\" # why\n", "set", &["/a", "5"], "a: 5 # why\n"),
+        ("a: 'x' # why\n", "set", &["/a", "true"], "a: true # why\n"),
+        (
+            "a: \"x\" # why\n",
+            "set",
+            &["/a", "{\"k\": 1}"],
+            "a: {k: 1} # why\n",
+        ),
+        (
+            "a: 'x' # why\n",
+            "set",
+            &["/a", "[1, 2]"],
+            "a: [1, 2] # why\n",
+        ),
+        (
+            "a: 'x' # why\n",
+            "set",
+            &["/a", "it's"],
+            "a: 'it''s' # why\n",
+        ),
+        (
+            "a: \"x\" # why\n",
+            "set",
+            &["/a", "say \"no\" # yes"],
+            "a: \"say \\\"no\\\" # yes\" # why\n",
+        ),
+        // A line break has no spelling in single quotes.
+        (
+            "a: 'x' # why\n",
+            "set",
+            &["/a", "p\nq"],
+            "a: \"p\\nq\" # why\n",
+        ),
+        (
+            "a: {b: \"x\" , c: 1}\n",
+            "set",
+            &["/a/b", "5"],
+            "a: {b: 5 , c: 1}\n",
+        ),
+    ]);
+}
+
+#[test]
+fn merge_over_quoted_values_keeps_their_comments() {
+    check_rows(&[
+        (
+            "a: \"x\" # why\n",
+            "merge",
+            &["{\"a\": \"new\"}"],
+            "a: \"new\" # why\n",
+        ),
+        (
+            "a: \"x\" # one\nb: 'x' # two\nc: [\"x\" , 1]\nd: {k: 'x' , j: 1}\n",
+            "merge",
+            &["{\"a\": \"longer\", \"b\": 2, \"d\": {\"k\": \"new\"}}"],
+            "a: \"longer\" # one\nb: 2 # two\nc: [\"x\" , 1]\nd: {k: 'new' , j: 1}\n",
+        ),
+        (
+            "a: 'x' # one\nb: 'x' # two\n",
+            "merge",
+            &["{\"b\": {\"k\": 1}}"],
+            "a: 'x' # one\nb: {k: 1} # two\n",
+        ),
+    ]);
+}
+
+#[test]
+fn patch_replace_of_quoted_values_keeps_their_comments() {
+    check_rows(&[
+        (
+            "a: \"x\" # why\n",
+            "patch",
+            &[r#"[{"op": "replace", "path": "/a", "value": "new"}]"#],
+            "a: \"new\" # why\n",
+        ),
+        // The second edit starts where the first one left the bytes.
+        (
+            "a: \"x\" # one\nb: 'x' # two\nc: [\"x\" , 1]\n",
+            "patch",
+            &[r#"[{"op": "replace", "path": "/a", "value": "longer"},
+                 {"op": "replace", "path": "/b", "value": 2},
+                 {"op": "replace", "path": "/a", "value": "s"},
+                 {"op": "replace", "path": "/c/0", "value": {"k": 1}}]"#],
+            "a: \"s\" # one\nb: 2 # two\nc: [{k: 1} , 1]\n",
+        ),
+    ]);
+}
+
+#[test]
+fn an_edit_next_to_a_commented_quoted_flow_value_is_written() {
+    // The new text goes before the comment, as it does after a plain value.
+    check_rows(&[
+        (
+            "a: {b: \"x\" # one\n  , e: 1}\n",
+            "del",
+            &["/a/e"],
+            "a: {b: \"x\" # one\n  }\n",
+        ),
+        (
+            "a: {b: 'x' # one\n  }\n",
+            "set",
+            &["/a/d", "3"],
+            "a: {b: 'x', d: 3 # one\n  }\n",
+        ),
+        (
+            "a: [\"x\" # one\n  ]\n",
+            "patch",
+            &[r#"[{"op": "add", "path": "/a/-", "value": 7}]"#],
+            "a: [\"x\", 7 # one\n  ]\n",
+        ),
+    ]);
+}
+
+#[test]
+fn block_edits_next_to_a_commented_quoted_value_keep_its_line() {
+    check_rows(&[
+        ("a: \"x\" # c\nb: 1\n", "del", &["/b"], "a: \"x\" # c\n"),
+        ("b: 1\na: 'x' # c", "del", &["/b"], "a: 'x' # c"),
+        ("a: \"x\" # c\nb: 1\n", "del", &["/a"], "b: 1\n"),
+        (
+            "a: \"x\"\t# c\r\nb: 1\r\n",
+            "del",
+            &["/b"],
+            "a: \"x\"\t# c\r\n",
+        ),
+        (
+            "b: 1\na: \"x\" # c",
+            "set",
+            &["/c", "3"],
+            "b: 1\na: \"x\" # c\nc: 3\n",
+        ),
+        (
+            "l:\n  - 'x' # c\n  - z # d\n",
+            "del",
+            &["/l/1"],
+            "l:\n  - 'x' # c\n",
+        ),
+        (
+            "l:\n  - a: \"x\" # c\n    b: 1\n",
+            "del",
+            &["/l/0/b"],
+            "l:\n  - a: \"x\" # c\n",
+        ),
+        (
+            "l:\n  - a: \"x\" # c\n    # d\n    b: 1\n",
+            "del",
+            &["/l/0/a"],
+            "l:\n  - # d\n    b: 1\n",
+        ),
+        (
+            "l:\n  - \"x\" # c\n  - z\n",
+            "patch",
+            &[r#"[{"op": "add", "path": "/l/1", "value": 7}]"#],
+            "l:\n  - \"x\" # c\n  - 7\n  - z\n",
+        ),
+        // A collection ends with the line of its quoted last child and the
+        // comment lines inside it.
+        (
+            "p:\n  a: 'x' # c\nz: 1\n",
+            "del",
+            &["/p/a"],
+            "p: {}\nz: 1\n",
+        ),
+        (
+            "a:\n  - \"x\" # c\n  # tail\nb: 1\n",
+            "set",
+            &["/a", "5"],
+            "a: 5\nb: 1\n",
+        ),
+        (
+            "a:\n  b: 'x' # c\n  # tail\n---\nz: 1\n",
+            "set",
+            &["--doc", "0", "", "5"],
+            "5\n  # tail\n---\nz: 1\n",
+        ),
+        (
+            "a: 'x' # c\n---\na: \"x\" # d\nb: 1\n",
+            "del",
+            &["/0/a"],
+            "{}\n---\na: \"x\" # d\nb: 1\n",
+        ),
+        (
+            "a: \"x\" # c\n\n# next\n---\nb: 1\n",
+            "set",
+            &["--doc", "0", "", "5"],
+            "5\n\n# next\n---\nb: 1\n",
+        ),
+        // The `#` line inside the quotes is content, the one after is not.
+        (
+            "a: \"x\n  # in\" # c\n# out\n---\nb: 1\n",
+            "set",
+            &["--doc", "0", "", "5"],
+            "5\n# out\n---\nb: 1\n",
+        ),
+    ]);
+}
+
+#[test]
+fn flow_edits_next_to_a_quoted_value_take_one_comma_and_its_blanks() {
+    check_rows(&[
+        ("a: [\"x\" , z]\n", "del", &["/a/0"], "a: [z]\n"),
+        ("a: [\"x\" , z]\n", "del", &["/a/1"], "a: [\"x\"]\n"),
+        ("a: ['x' ]\n", "del", &["/a/0"], "a: []\n"),
+        ("a: {b: 'x' , c: 1}\n", "del", &["/a/b"], "a: {c: 1}\n"),
+        ("a: {b: 'x' , c: 1}\n", "del", &["/a/c"], "a: {b: 'x'}\n"),
+        (
+            "a: {b: \"x\" , c: 1}\n",
+            "set",
+            &["/a/d", "3"],
+            "a: {b: \"x\" , c: 1, d: 3}\n",
+        ),
+        (
+            "a: {b: \"x\" # c\n  , e: 1}\n",
+            "del",
+            &["/a/b"],
+            "a: {e: 1}\n",
+        ),
+        ("a: [z, k: \"x\" , w]\n", "del", &["/a/1"], "a: [z, w]\n"),
+        (
+            "a: [z, k: \"x\" , w]\n",
+            "del",
+            &["/a/1/k"],
+            "a: [z, {} , w]\n",
+        ),
+        (
+            "a: ['x' , z]\n",
+            "patch",
+            &[r#"[{"op": "add", "path": "/a/1", "value": 7}]"#],
+            "a: ['x' , 7 , z]\n",
+        ),
+        (
+            "a: [\"x\", # one\n  z # two\n  ]\n",
+            "set",
+            &["/a/0", "new"],
+            "a: [\"new\", # one\n  z # two\n  ]\n",
+        ),
+    ]);
+}
+
+#[test]
+fn set_of_the_value_of_a_quoted_key_with_blanks_or_a_comment_behind_it() {
+    check_rows(&[
+        (
+            "{ \"k\" , b: 1}\n",
+            "set",
+            &["/k", "5"],
+            "{ \"k\": 5 , b: 1}\n",
+        ),
+        ("{ 'k' }\n", "set", &["/k", "5"], "{ 'k': 5 }\n"),
+        ("{ \"k\" :}\n", "set", &["/k", "5"], "{ \"k\" : 5}\n"),
+        (
+            "{ 'k' : , b: 1}\n",
+            "set",
+            &["/k", "5"],
+            "{ 'k' : 5, b: 1}\n",
+        ),
+        (
+            "[ ? \"k\" , b]\n",
+            "set",
+            &["/0/k", "5"],
+            "[ ? \"k\": 5 , b]\n",
+        ),
+        ("\"k\" : 1 # c\n", "set", &["/k", "5"], "\"k\" : 5 # c\n"),
+        ("'k' :\nb: 1\n", "set", &["/k", "5"], "'k' : 5\nb: 1\n"),
+        (
+            "? \"k\" # c\nb: 1\n",
+            "set",
+            &["/k", "5"],
+            "? \"k\" # c\n: 5\nb: 1\n",
+        ),
+        (
+            "? 'k' # c\n: 1 # d\n",
+            "set",
+            &["/k", "5"],
+            "? 'k' # c\n: 5 # d\n",
+        ),
+    ]);
+}
+
+#[test]
+fn set_over_an_empty_flow_collection_keeps_the_comment_and_blanks_behind_it() {
+    let set_a: &[&str] = &["/a", "5"];
+    check_rows(&[
+        ("a: {} # c\nb: 1\n", "set", set_a, "a: 5 # c\nb: 1\n"),
+        ("a: []   # c", "set", set_a, "a: 5   # c"),
+        ("a: {}  \nb: 1\n", "set", set_a, "a: 5  \nb: 1\n"),
+        (
+            "a: [] # c\r\nb: 1\r\n",
+            "set",
+            set_a,
+            "a: 5 # c\r\nb: 1\r\n",
+        ),
+        ("a: &n {} # c\n", "set", set_a, "a: &n 5 # c\n"),
+        ("- [] # c\n- 1\n", "set", &["/0", "5"], "- 5 # c\n- 1\n"),
+        (
+            "a: [] # c\n---\na: {} # d\n",
+            "set",
+            &["/1/a", "5"],
+            "a: [] # c\n---\na: 5 # d\n",
+        ),
+    ]);
+}
+
+#[test]
+fn set_over_a_collection_inside_a_flow_one_keeps_what_is_behind_it() {
+    check_rows(&[
+        ("[ [] # c\n , 1]\n", "set", &["/0", "5"], "[ 5 # c\n , 1]\n"),
+        ("[ {} , 1]\n", "set", &["/0", "5"], "[ 5 , 1]\n"),
+        (
+            "[ [2] # c\n , 1]\n",
+            "set",
+            &["/0", "5"],
+            "[ 5 # c\n , 1]\n",
+        ),
+        (
+            "{a: {k: 2} # c\n , b: 1}\n",
+            "set",
+            &["/a", "5"],
+            "{a: 5 # c\n , b: 1}\n",
+        ),
+    ]);
+}
+
+#[test]
+fn merge_over_a_flow_collection_keeps_its_comment() {
+    check_rows(&[(
+        "a: {} # c\nb: [1] # d\n",
+        "merge",
+        &["{\"a\": 5, \"b\": \"new\"}"],
+        "a: 5 # c\nb: new # d\n",
+    )]);
+}
+
+#[test]
+fn set_over_a_flow_collection_with_entries_keeps_its_comment() {
+    let set_a: &[&str] = &["/a", "5"];
+    check_rows(&[
+        ("a: {x: 1} # c\nb: 1\n", "set", set_a, "a: 5 # c\nb: 1\n"),
+        ("a: [1, 2]  # c\n", "set", set_a, "a: 5  # c\n"),
+        ("a: [1,\n  2] # c\n", "set", set_a, "a: 5 # c\n"),
+    ]);
+}
+
+/// The comment on the line of a deleted entry goes with the entry, also
+/// when the entry is the last one and its collection stays.
+#[test]
+fn del_of_a_last_quoted_entry_takes_its_trailing_comment() {
+    check_rows(&[
+        ("- a: \"x\" # c\n", "del", &["/0/a"], "- {}\n"),
+        (
+            "l:\n  - a: 'x' # c\n  - z\n",
+            "del",
+            &["/l/0/a"],
+            "l:\n  - {}\n  - z\n",
+        ),
+        (
+            "a: {e: 1, b: \"x\" # c\n  }\n",
+            "del",
+            &["/a/b"],
+            "a: {e: 1\n  }\n",
+        ),
+        ("a: {b: 'x' # c\n  }\n", "del", &["/a/b"], "a: {}\n"),
+        ("a: [z, \"x\" # c\n  ]\n", "del", &["/a/1"], "a: [z\n  ]\n"),
+    ]);
+}
+
+#[test]
+fn a_key_added_after_an_unterminated_empty_flow_collection_goes_below_its_comment() {
+    check_rows(&[
+        ("a: {} # c", "set", &["/b", "1"], "a: {} # c\nb: 1\n"),
+        ("a: [] # c", "set", &["/b", "1"], "a: [] # c\nb: 1\n"),
+        ("a: {} # c", "merge", &["{\"b\": 1}"], "a: {} # c\nb: 1\n"),
+        ("a: &n {} # c", "set", &["/b", "1"], "a: &n {} # c\nb: 1\n"),
+        (
+            "z: 0\r\na: {} # c",
+            "set",
+            &["/b", "1"],
+            "z: 0\r\na: {} # c\r\nb: 1\r\n",
+        ),
+        (
+            "m:\n  a: {} # c",
+            "set",
+            &["/m/b", "1"],
+            "m:\n  a: {} # c\n  b: 1\n",
+        ),
+        (
+            "m:\n  a: [] # c",
+            "merge",
+            &["{\"m\": {\"b\": 1}}"],
+            "m:\n  a: [] # c\n  b: 1\n",
+        ),
+        (
+            "- a: {} # c",
+            "set",
+            &["/0/b", "1"],
+            "- a: {} # c\n  b: 1\n",
+        ),
+        (
+            "a: 1\n---\na: {} # c",
+            "set",
+            &["/1/b", "1"],
+            "a: 1\n---\na: {} # c\nb: 1\n",
+        ),
+        ("a: {} ", "set", &["/b", "1"], "a: {} \nb: 1\n"),
+        ("a: []\t ", "set", &["/b", "1"], "a: []\t \nb: 1\n"),
+    ]);
+}
+
+#[test]
+fn a_key_added_after_another_unterminated_value_goes_below_its_comment() {
+    check_rows(&[
+        ("a: \"x\" # c", "set", &["/b", "1"], "a: \"x\" # c\nb: 1\n"),
+        ("a: 'x' # c", "merge", &["{\"b\": 1}"], "a: 'x' # c\nb: 1\n"),
+        ("a: 'x' ", "set", &["/b", "1"], "a: 'x' \nb: 1\n"),
+        (
+            "- a: 'x' # c",
+            "set",
+            &["/0/b", "1"],
+            "- a: 'x' # c\n  b: 1\n",
+        ),
+        ("a: x # c", "set", &["/b", "1"], "a: x # c\nb: 1\n"),
+        ("a: x ", "set", &["/b", "1"], "a: x \nb: 1\n"),
+        ("a: {}", "set", &["/b", "1"], "a: {}\nb: 1\n"),
+        ("a: [1] # c", "set", &["/b", "1"], "a: [1] # c\nb: 1\n"),
+        (
+            "m:\n  a: {} # c",
+            "set",
+            &["/b", "1"],
+            "m:\n  a: {} # c\nb: 1\n",
+        ),
+        (
+            "- {} # c",
+            "patch",
+            &["[{\"op\": \"add\", \"path\": \"/-\", \"value\": 1}]"],
+            "- {} # c\n- 1\n",
+        ),
+    ]);
+}
+
+#[test]
+fn del_next_to_a_trailing_comma_takes_the_entry_and_its_comment() {
+    check_rows(&[
+        ("a: {b: \"x\" # c\n  , }\n", "del", &["/a/b"], "a: {}\n"),
+        ("a: [\"x\" # c\n  , ]\n", "del", &["/a/0"], "a: []\n"),
+        (
+            "a: [{k: 1,}, {} # c\n  ]\n",
+            "del",
+            &["/a/1"],
+            "a: [{k: 1,}\n  ]\n",
+        ),
+        (
+            "a: [{k: 1,}, \"y\" # c\n  ]\n",
+            "del",
+            &["/a/1"],
+            "a: [{k: 1,}\n  ]\n",
+        ),
+        (
+            "a: [{k: 1,}, \"y\" # c\n  ]\n",
+            "del",
+            &["/a/0"],
+            "a: [\"y\" # c\n  ]\n",
+        ),
+        (
+            "a: [[1,], [2] # c\n  ]\n",
+            "del",
+            &["/a/1"],
+            "a: [[1,]\n  ]\n",
+        ),
+    ]);
+}
+
+#[test]
+fn del_of_the_only_entry_of_a_flow_mapping_with_a_trailing_comma() {
+    check_rows(&[
+        ("a: {b: 1,}\n", "del", &["/a/b"], "a: {}\n"),
+        ("a: {b: \"x\",} # c\n", "del", &["/a/b"], "a: {} # c\n"),
+        ("a: {\n  b: 1,\n}\n", "del", &["/a/b"], "a: {}\n"),
+        ("{b: 1,}\n", "del", &["/b"], "{}\n"),
+        ("a: {b,}\n", "del", &["/a/b"], "a: {}\n"),
+        ("a: {b: ,}\n", "del", &["/a/b"], "a: {}\n"),
+        ("a: [{b: 1,},]\n", "del", &["/a/0/b"], "a: [{},]\n"),
+        ("a: [{b: 1,},]\n", "del", &["/a/0"], "a: []\n"),
+        (
+            "a: {m: {b: 'x',} # c\n  , n: 2}\n",
+            "del",
+            &["/a/m/b"],
+            "a: {m: {} # c\n  , n: 2}\n",
+        ),
+        (
+            "a: {m: {b: 'x',} # c\n  , n: 2}\n",
+            "del",
+            &["/a/m"],
+            "a: {n: 2}\n",
+        ),
+    ]);
+}
+
+#[test]
+fn set_over_a_flow_mapping_with_a_trailing_comma() {
+    check_rows(&[
+        ("a: {b: \"x\",}\n", "set", &["/a", "5"], "a: 5\n"),
+        ("a: {b: 1,} # c\n", "set", &["/a", "5"], "a: 5 # c\n"),
+        ("a: {b: 1, c: 2,}\n", "set", &["/a", "5"], "a: 5\n"),
+        ("a: {b: 1, # in\n  }\n", "set", &["/a", "5"], "a: 5\n"),
+        ("a: {b: 'x' # in\n  , }\n", "set", &["/a", "5"], "a: 5\n"),
+        (
+            "a: {\n  b: 1,\n}\nz: 1\n",
+            "set",
+            &["/a", "5"],
+            "a: 5\nz: 1\n",
+        ),
+        (
+            "a: {m: {b: 'x',} # c\n  , n: 2}\n",
+            "set",
+            &["/a/m", "5"],
+            "a: {m: 5 # c\n  , n: 2}\n",
+        ),
+    ]);
+}
+
+#[test]
+fn edits_of_flow_collections_with_a_trailing_comma_keep_the_rest() {
+    check_rows(&[
+        ("a: [1,]\n", "del", &["/a/0"], "a: []\n"),
+        ("a: [1,] # c\n", "set", &["/a", "5"], "a: 5 # c\n"),
+        ("a: ['x', # c\n  ]\n", "del", &["/a/0"], "a: [ # c\n  ]\n"),
+        (
+            "a: {b: 'x', # c\n  }\n",
+            "del",
+            &["/a/b"],
+            "a: { # c\n  }\n",
+        ),
+        (
+            "a: ['x', 'y', # c\n  ]\n",
+            "del",
+            &["/a/0"],
+            "a: ['y', # c\n  ]\n",
+        ),
+        (
+            "a: ['x', 'y', # c\n  ]\n",
+            "del",
+            &["/a/1"],
+            "a: ['x' # c\n  ]\n",
+        ),
+        ("a: {b: 1, c: 2,}\n", "del", &["/a/b"], "a: {c: 2,}\n"),
+        ("a: {b: 1, c: 2,}\n", "del", &["/a/c"], "a: {b: 1}\n"),
+        (
+            "a: {\n  b: 1,\n  c: 2,\n}\n",
+            "del",
+            &["/a/c"],
+            "a: {\n  b: 1\n}\n",
+        ),
+        ("a: [[1,], 'y', ]\n", "del", &["/a/1"], "a: [[1,] ]\n"),
+        ("a: {b: 1,}\n", "set", &["/a/b", "5"], "a: {b: 5,}\n"),
+        ("a: {b: 1,}\n", "set", &["/a/c", "5"], "a: {b: 1, c: 5,}\n"),
+    ]);
+}
+
+#[test]
+fn set_of_an_empty_last_item_with_a_comment_is_refused_and_leaves_the_file() {
+    for (src, pointer) in [
+        // No line break at the end of the file.
+        ("- x\n-  # c", "/1"),
+        ("- x\n- # c", "/1"),
+        ("- x\r\n-  # c", "/1"),
+        ("-  # c", "/0"),
+        ("l:\n  - x\n  -  # c", "/l/1"),
+        // With one.
+        ("- x\n-  # c\n", "/1"),
+        ("- x\r\n-  # c\r\n", "/1"),
+        ("l:\n  - x\n  -  # c\n", "/l/1"),
+    ] {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("doc.yaml");
+        std::fs::write(&path, src).expect("write fixture");
+        let out = dq()
+            .current_dir(dir.path())
+            .args(["-i", "--no-color", "set", "doc.yaml", pointer, "y"])
+            .output()
+            .expect("run dq");
+        let file = std::fs::read_to_string(&path).expect("read back");
+        assert_eq!(
+            (out.status.code(), file.as_str()),
+            (Some(7), src),
+            "set {pointer} on {src:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// The pair of the refusal: the same item without a comment takes the value.
+#[test]
+fn set_of_an_empty_last_item_without_a_comment_writes_the_value() {
+    check_rows(&[
+        ("- x\n-", "set", &["/1", "y"], "- x\n- \"y\""),
+        ("- x\n-\n", "set", &["/1", "y"], "- x\n- \"y\"\n"),
+    ]);
+}
+
+/// Delete the last entry, on a line of its own behind `x, # c`, from a flow
+/// list and a flow map. `rest` is the entry's line from its value on, `below`
+/// the lines between it and the bracket; only the entry's line may go.
+fn check_last_flow_entry_line_goes(cases: &[(&str, &str)]) {
+    let docs: Vec<(String, &[&str], String)> = cases
+        .iter()
+        .flat_map(|(rest, below)| {
+            let list: (String, &[&str], String) = (
+                format!("a: [\n  x, # c\n  {rest}\n{below}  ]\n"),
+                &["/a/1"],
+                format!("a: [\n  x, # c\n{below}  ]\n"),
+            );
+            let map: (String, &[&str], String) = (
+                format!("a: {{\n  b: x, # c\n  k: {rest}\n{below}  }}\n"),
+                &["/a/k"],
+                format!("a: {{\n  b: x, # c\n{below}  }}\n"),
+            );
+            [list, map]
+        })
+        .collect();
+    let rows: Vec<(&str, &str, &[&str], &str)> = docs
+        .iter()
+        .map(|(src, args, want)| (src.as_str(), "del", *args, want.as_str()))
+        .collect();
+    check_rows(&rows);
+}
+
+#[test]
+fn del_of_a_last_flow_entry_on_its_own_line_takes_the_whole_line() {
+    check_last_flow_entry_line_goes(&[
+        ("z", ""),
+        ("'z'", ""),
+        ("\"z\"", ""),
+        ("[1]", ""),
+        ("z,", ""),
+        ("'z',", ""),
+        ("z", "  # own\n"),
+        ("'z'", "  # own\n"),
+    ]);
+}
+
+#[test]
+fn del_of_a_last_quoted_flow_entry_takes_the_comment_on_its_line() {
+    check_last_flow_entry_line_goes(&[
+        ("'z' # d", ""),
+        ("\"z\" # d", ""),
+        ("[1] # d", ""),
+        ("'z' # d", "  # own\n"),
+    ]);
+}

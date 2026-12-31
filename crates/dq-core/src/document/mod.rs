@@ -1927,7 +1927,7 @@ impl Document {
                 .edit_layout(layout)
                 .and_then(|layout| layout.entries.get(&canonical))
                 .map(|entry| entry.at)
-                .filter(|&entry| self.original_bytes[entry] == b'?');
+                .filter(|&entry| self.original_bytes.get(entry) == Some(&b'?'));
             let indicator = skip_blanks_back(&self.original_bytes, at.start);
             if let Some(question) = explicit_key
                 && span.context == SpanContext::BlockMapValue
@@ -2630,15 +2630,6 @@ impl Document {
                     return Err(rejected());
                 }
                 if let Some(brackets) = collection.brackets.clone() {
-                    // In a block parent the range runs on to the next
-                    // token, past a comment.
-                    let brackets = if collection.flow_value.is_some() {
-                        brackets
-                    } else {
-                        brackets.start
-                            ..yaml_flow_end(&self.original_bytes, brackets.clone())
-                                .ok_or_else(rejected)?
-                    };
                     let context = match (collection.flow_value.is_some(), in_map) {
                         (true, true) => SpanContext::FlowMapValue,
                         (true, false) => SpanContext::FlowSeqItem,
@@ -3553,6 +3544,10 @@ impl Document {
             {
                 pair.end += blanks;
             }
+            // So does the comment on the line of its value.
+            if let Some(&end) = layout.comment_ends.get(&parent_canonical) {
+                pair.end = end;
+            }
             if let Some(err) = self.anchor_removal_refused(cache, &pair, "delete", &canonical) {
                 return Err(err);
             }
@@ -4070,7 +4065,9 @@ impl Document {
                 .and_then(|end| first_comment_line(&self.original_bytes, end.max(entry.at), next));
             return Ok(Some(entry.at..comment.unwrap_or(next)));
         }
-        let end = if only_child { value_end } else { None };
+        // The comment on the line of the value goes with the entry.
+        let entry_end = layout.comment_ends.get(canonical).copied().or(value_end);
+        let end = if only_child { entry_end } else { None };
         let Some(mut end) = end.filter(|&end| end > entry.at) else {
             return Err(Error::EditRejected {
                 action: "delete",
@@ -4258,6 +4255,7 @@ fn flow_entry_removal_from(
 /// `parent` (which has `children` entries): the entry with the comma after
 /// it, or — for the last one — with the comma before it and the blanks
 /// before that comma; for the only one, everything between the brackets.
+/// The comment on the line of a last quoted or bracketed value goes with it.
 /// `None` when the layout does not account for every entry of the parent.
 fn yaml_flow_entry_removal(
     bytes: &[u8],
@@ -4304,7 +4302,11 @@ fn yaml_flow_entry_removal(
     let end = match bytes.get(after) {
         // A trailing comma goes with the last entry.
         Some(b',') => after + 1,
-        _ if after == close => entry.end,
+        _ if after == close => layout
+            .comment_ends
+            .get(canonical)
+            .copied()
+            .unwrap_or(entry.end),
         _ => return None,
     };
     let Some(previous) = at.checked_sub(1).map(|i| &siblings[i]) else {
@@ -4332,7 +4334,20 @@ fn yaml_flow_entry_removal(
     // A comment after the comma stays, and the comma with it: a trailing
     // comma is no error in a flow collection.
     if bytes[comma..entry.start].contains(&b'#') {
-        return Some(entry.start..end);
+        // An entry with a line of its own takes that line with it.
+        let blank = |b: &&u8| matches!(b, b' ' | b'\t');
+        let line_end = end + bytes[end..].iter().take_while(blank).count();
+        let indent = bytes[..entry.start].iter().rev().take_while(blank).count();
+        let above = &bytes[..entry.start - indent];
+        let kept = above.strip_suffix(b"\n").unwrap_or(above);
+        let kept = kept.strip_suffix(b"\r").unwrap_or(kept);
+        return Some(
+            if kept.len() < above.len() && matches!(bytes.get(line_end), Some(b'\r' | b'\n')) {
+                kept.len()..line_end
+            } else {
+                entry.start..end
+            },
+        );
     }
     // The blanks before the comma go too (`{a: 1 , b: 2}`), a comment
     // there stays, and so does a blank after the entry before when it is
@@ -4344,6 +4359,13 @@ fn yaml_flow_entry_removal(
         .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
     {
         previous.end
+    } else if matches!(
+        bytes[end..].iter().find(|&&b| !matches!(b, b' ' | b'\t')),
+        Some(b'\r' | b'\n')
+    ) {
+        // The line break after the entry ends the comment before the comma,
+        // so the one after that comment goes with the comma's line.
+        previous.end + bytes[previous.end..comma].trim_ascii_end().len()
     } else {
         comma
     };
@@ -5215,59 +5237,6 @@ fn last_by_start(
     }
 }
 
-/// Past the bracket closing the YAML flow collection that opens at
-/// `within.start`, found before `within.end`; quoted scalars and comments
-/// skipped.
-fn yaml_flow_end(bytes: &[u8], within: std::ops::Range<usize>) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = within.start;
-    while i < within.end {
-        let prev = i.checked_sub(1).map(|p| bytes[p]);
-        // A quote opens a scalar only where a scalar can begin.
-        let scalar_start = prev.is_none_or(|p| {
-            matches!(
-                p,
-                b'[' | b'{' | b',' | b':' | b'?' | b' ' | b'\t' | b'\n' | b'\r'
-            )
-        });
-        match bytes[i] {
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
-            }
-            b'"' if scalar_start => loop {
-                i += 1;
-                match bytes.get(i)? {
-                    b'\\' => i += 1,
-                    b'"' => break,
-                    _ => {}
-                }
-            },
-            b'\'' if scalar_start => loop {
-                i += 1;
-                if *bytes.get(i)? == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            },
-            b'#' if prev.is_some_and(|p| p.is_ascii_whitespace()) => {
-                while i < within.end && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 /// `bytes` parsed again write-aware as `format`; `None` for a format
 /// without textual edits.
 fn parse_again(format: FormatTag, bytes: &[u8]) -> Option<Result<Document>> {
@@ -5359,7 +5328,7 @@ fn flow_sibling_splice(
 
 /// `pos`, or — when it is not at the start of a line — just past the line
 /// break that ends its line: the `line_range` of an empty `{}` / `[]`
-/// ends at its bracket. Stays at `pos` when no line break follows.
+/// ends before it. Stays at `pos` when no line break follows.
 fn past_line_break(bytes: &[u8], pos: usize) -> usize {
     if pos == 0 || pos > bytes.len() || bytes[pos - 1] == b'\n' {
         return pos;
@@ -7203,6 +7172,53 @@ mod tests {
             edited("yaml", "? k\n? j\n? l\n", del_edit("/j")),
             "? k\n? l\n"
         );
+    }
+
+    #[test]
+    fn del_of_a_last_flow_entry_keeps_the_comment_of_the_entry_before_it() {
+        for (src, want) in [
+            ("a: ['y' # c\n  , \"z\" # d\n  ]\n", "a: ['y' # c\n  ]\n"),
+            (
+                "a: ['y' # c\r\n  , {} # d\r\n  ]\r\n",
+                "a: ['y' # c\r\n  ]\r\n",
+            ),
+            // The line break before the comma ends the comment.
+            ("a: ['y' # c\n  , 'z']\n", "a: ['y' # c\n  ]\n"),
+            ("a: ['y' # c\n  , k: 'z' # d\n  ]\n", "a: ['y' # c\n  ]\n"),
+        ] {
+            assert_eq!(edited("yaml", src, del_edit("/a/1")), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn del_of_a_last_flow_entry_takes_its_own_line() {
+        for (src, want) in [
+            (
+                "a: [\n  'x', # c ,\n  'y'\n  ]\n",
+                "a: [\n  'x', # c ,\n  ]\n",
+            ),
+            (
+                "a: [\r\n  x, # c\r\n  y, \r\n]\r\n",
+                "a: [\r\n  x, # c\r\n]\r\n",
+            ),
+            ("a: [x, # c\n  y]\n", "a: [x, # c\n  ]\n"),
+            ("a: [x, # c\n  y # d\n  ]\n", "a: [x, # c\n   # d\n  ]\n"),
+        ] {
+            assert_eq!(edited("yaml", src, del_edit("/a/1")), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn set_of_an_empty_item_before_a_comment_at_the_end_of_the_file_is_refused() {
+        for src in ["-  # c", "- # c", "-  # c\n"] {
+            let mut doc = crate::parsers::parse_yaml_with_spans(src.as_bytes()).expect("parse");
+            let refused = set_edit("/0", Value::Int(5))(&mut doc);
+            assert!(
+                matches!(refused, Err(Error::EditRejected { .. })),
+                "{src:?}: {refused:?}"
+            );
+            assert_eq!(doc.original_bytes(), src.as_bytes(), "{src:?}");
+        }
     }
 
     #[test]

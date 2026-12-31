@@ -36,6 +36,7 @@ use super::yaml::{
     Entry, KeyKind, Node, is_tagged_number, map_yaml_err, node_to_value, read_nodes,
 };
 use super::yaml_emit::flow_key_text;
+use super::yaml_spans::quoted_scalar_end;
 use crate::Result;
 use crate::document::{DecimalParts, Value, float_literal_value, may_exceed_f64};
 use crate::error::Error;
@@ -675,10 +676,12 @@ fn repeated(text: &str, path: &Path<'_>, message: &str, span: &Span) -> Stop {
         path => format!("{path}: "),
     };
     // saphyr-parser counts characters. The span of a quoted key may hold
-    // the blanks after it.
+    // the blanks and the comment after it.
     let ends = byte_offsets(text, &[span.start.index(), span.end.index()]);
     let start = ends.first().copied().unwrap_or(text.len());
-    let end = ends.get(1).copied().unwrap_or(text.len());
+    let end = quoted_scalar_end(text.as_bytes(), start)
+        .or_else(|| ends.get(1).copied())
+        .unwrap_or(text.len());
     let key = text.get(start..end).unwrap_or_default().trim_end();
     Stop::Repeated(Error::parse_at(
         text.as_bytes(),
@@ -1389,6 +1392,20 @@ mod tests {
                 .unwrap()
                 .starts_with("a: 1.0e+400\nb: 1.0e+400\n")
         );
+    }
+
+    #[test]
+    fn a_repeated_quoted_key_is_underlined_without_the_comment_after_it() {
+        for (text, key) in [
+            ("k: 1\n? \"k\" # c\n: 2\n", "\"k\""),
+            ("k: 1\n'k'  : 2\n", "'k'"),
+            ("k: 1\nk : 2\n", "k"),
+        ] {
+            match crate::parsers::Yaml.parse(text.as_bytes()) {
+                Err(Error::Parse { span, .. }) => assert_eq!(&text[span], key, "{text}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]
