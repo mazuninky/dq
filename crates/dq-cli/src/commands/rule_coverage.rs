@@ -44,17 +44,25 @@ pub(crate) enum RequireUsed {
 impl RequireUsed {
     /// Refuse a run none of whose rules, from `sources`, must check a file:
     /// `--require-used` would pass it whatever became of the user's rules.
+    /// `own_off` says that `override` of the config took some of those out.
     ///
     /// # Errors
     ///
     /// [`InvalidInput`] (exit 6) under [`Self::AllButStd`] when every rule is
     /// of `@std`, or there is none.
-    pub(crate) fn ensure_covers_any(self, sources: &[RuleSource]) -> Result<(), InvalidInput> {
+    pub(crate) fn ensure_covers_any(
+        self,
+        sources: &[RuleSource],
+        own_off: bool,
+    ) -> Result<(), InvalidInput> {
         if self == Self::AllButStd && !sources.iter().any(|source| self.covers(source)) {
-            return Err(InvalidInput::new(
+            return Err(InvalidInput::new(if own_off {
+                "--require-used: `override` in .dq/config.yaml turns off every rule outside \
+                 `@std`, so none is required to check a file"
+            } else {
                 "--require-used: no rule outside `@std` was loaded, so none is required to check \
-                 a file; name your rules with --rules",
-            ));
+                 a file; name your rules with --rules"
+            }));
         }
         Ok(())
     }
@@ -673,7 +681,7 @@ mod tests {
     fn a_lint_run_without_a_rule_to_require_is_refused() {
         let std = RuleSource::Std("k8s");
         let refused = |required: RequireUsed, sources: &[RuleSource]| {
-            required.ensure_covers_any(sources).is_err()
+            required.ensure_covers_any(sources, false).is_err()
         };
         assert!(refused(RequireUsed::AllButStd, &[]));
         assert!(refused(RequireUsed::AllButStd, std::slice::from_ref(&std)));

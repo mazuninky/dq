@@ -150,7 +150,8 @@ original design made them errors with exit 1).
 ### Per item
 
 1. The `value` is parsed with the named parser. If that fails, one
-   diagnostic `<outer-id>.parse-failed` (severity error, message
+   diagnostic `<outer-id>.parse-failed` (severity error, unless
+   [`override`](lint-engine.md#dqconfigyaml) says otherwise, message
    `<format> parse failed: <error>`) is placed at the parse error, projected
    as below (at the anchor when the error has no position), `nested` is not
    run for that item, and the remaining items are still processed.

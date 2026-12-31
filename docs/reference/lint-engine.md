@@ -97,6 +97,9 @@ Optional, at the root of the repository, read by runs over the repository only:
 ```yaml
 rules: [.dq/rules, "@std/github-actions"]   # in place of the automatic choice
 ignore: ['**/testdata/**']                  # no rule sees these files
+override:
+  github-actions.has-timeout: off           # does not run
+  org.no-debug: warn                        # error, warn or info
 ```
 
 `rules` takes what `--rules` takes, with paths from the root, but nothing outside the
@@ -107,6 +110,21 @@ that leaves no file, a config that is a symbolic link, and the spelling `config.
 errors (exit 3). With `--staged` the config is the one in the
 index, so a loosening that is not in the commit lets nothing through; the rule files
 themselves are read from the disk.
+
+`override` holds for every loaded rule of that id, whatever loaded it, `--rules` included.
+`off` takes the rule out before anything runs: it finds and counts nothing, and no file
+is opened for it. If that leaves no rule, it is exit 6. A severity takes the place of the
+rule's own in every format, for `--strict` and for the exit code. A composite rule passes
+it on to the rule nested in it, whose id the report shows: name the outer one. An error
+in the composite rule itself (`….composite-extract-malformed`) stays one.
+
+An id that neither a loaded rule nor `@std` has is an error (exit 3), as is any other
+value, an entry given twice, and a result of dq itself (`lint.parse`) or of a plugin.
+With `--rules` unknown ids are allowed, since other rules are loaded then. `-v` says which
+rules are off. Where all your own rules are off, "nothing checked" is asked of those of
+`@std`. To accept single findings instead, use [`except`](#exceptions) in the rule.
+
+Files named alone, `dq check` and `dq fix` do not read the config.
 
 ## Rule files
 

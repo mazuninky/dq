@@ -441,7 +441,7 @@ fn process_extract_item<'i>(
             };
             let diagnostic = Diagnostic {
                 rule_id: format!("{outer_id}.parse-failed"),
-                severity: Severity::Error,
+                severity: outer_rule.rule.parse_failed_severity,
                 message,
                 file: Some(path.to_path_buf()),
                 line,

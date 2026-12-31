@@ -21,6 +21,8 @@ mod names;
 mod opening;
 #[path = "lint_repository/outcome.rs"]
 mod outcome;
+#[path = "lint_repository/override_rules.rs"]
+mod override_rules;
 #[path = "lint_repository/repo.rs"]
 mod repo;
 #[path = "lint_repository/reports.rs"]

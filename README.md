@@ -176,7 +176,7 @@ Point edits (`set` and `del` with a pointer, `patch`, `merge`) change YAML, JSON
 `dq lint` matches each input file against rulesets and emits diagnostics with file/line/column anchors. Auto-binding picks `@std/<namespace>` based on filename heuristics (`*.tf` → `@std/terraform`, `Dockerfile` → `@std/dockerfile`, etc.) and adds anything under `./.dq/rules/`.
 
 ```sh
-dq lint                                  # the whole git repository, with .dq/config.yaml
+dq lint                                  # the whole git repository; .dq/config.yaml picks and tunes rules
 dq lint --staged                         # the index, for a pre-commit hook
 dq lint --changed master                 # what the branch changes
 dq lint k8s/**/*.yaml                    # auto-bind @std/k8s + .dq/rules/

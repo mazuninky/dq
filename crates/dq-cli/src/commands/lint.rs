@@ -13,7 +13,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use dq_exec::RuleSet;
 
 use crate::cli::{Cli, LintArgs};
-use crate::commands::lint_config::{self, LintConfig};
+use crate::commands::lint_config::{self, LintConfig, Overrides};
 use crate::commands::lint_core::{self, LintRun, working_dir};
 use crate::commands::lint_files::{RunFiles, Selection, place_of};
 use crate::commands::rule_coverage::RequireUsed;
@@ -87,6 +87,7 @@ pub fn run(
             rules_dir: working_dir(),
             extra: Vec::new(),
             suppress_auto_bind: false,
+            overrides: Overrides::default(),
             allow_rule_errors: args.allow_rule_errors,
             require_used: required(args),
         }
@@ -137,6 +138,7 @@ fn repository_run(args: &LintArgs, selection: Selection<'_>) -> anyhow::Result<L
         rules_dir,
         extra: Vec::new(),
         suppress_auto_bind,
+        overrides: config.overrides,
         allow_rule_errors: args.allow_rule_errors,
         require_used: required(args),
     })

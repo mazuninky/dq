@@ -270,10 +270,14 @@ pub struct UnusedExceptionFail {
 #[derive(Debug, thiserror::Error)]
 #[error(
     "no rule checked any file of the repository (those of @std count only when there is no other); \
-     see `match` of the rules, `ignore` in .dq/config.yaml and the paths given (-v says how many \
-     files each rule checked)"
+     see `match` of the rules, `ignore`{} in .dq/config.yaml and the paths given (-v says how many \
+     files each rule checked)",
+    if *.rules_off { " and `override`, which turns off rules of your own," } else { "" }
 )]
-pub struct NothingCheckedFail;
+pub struct NothingCheckedFail {
+    /// `override` of the config took a rule out that is not of `@std`.
+    pub rules_off: bool,
+}
 
 /// `--doc N` named a document the file does not have. Maps to exit code 2
 /// (`NOT_FOUND`) — the same family as a JSON Pointer that addresses no
