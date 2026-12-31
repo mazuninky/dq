@@ -1,0 +1,27 @@
+//! `dq lint` over a git repository, driven through the real binary: which
+//! files a run checks and opens, `--staged` and `--changed`, rules over
+//! several files, `.dq/config.yaml`, and what the report names.
+
+#[path = "lint_repository/changed.rs"]
+mod changed;
+#[path = "lint_repository/collect.rs"]
+mod collect;
+#[path = "lint_repository/config.rs"]
+mod config;
+#[cfg(unix)]
+#[path = "lint_repository/environment.rs"]
+mod environment;
+#[path = "lint_repository/listing.rs"]
+mod listing;
+#[path = "lint_repository/names.rs"]
+mod names;
+#[path = "lint_repository/opening.rs"]
+mod opening;
+#[path = "lint_repository/outcome.rs"]
+mod outcome;
+#[path = "lint_repository/repo.rs"]
+mod repo;
+#[path = "lint_repository/reports.rs"]
+mod reports;
+#[path = "lint_repository/staged.rs"]
+mod staged;

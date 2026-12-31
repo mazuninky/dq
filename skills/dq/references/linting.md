@@ -2,6 +2,23 @@
 
 `dq lint` runs each rule from the resolved rule set against the given files and emits diagnostics with file / line / column anchors. `dq fix` does the same and, for each matching rule that reports a violation and carries a `fix:` block, applies its fix — a `fix.ops` edit script or a `fix.jq` whole-document transform. `dq check` runs a single rule (or an inline rule) — handy for "why did this fail?" investigation.
 
+## What to lint
+
+```bash
+dq lint                      # the whole git repository: tracked files and new ones not ignored
+dq lint docs crates/app      # only below these directories
+dq lint --staged             # what the next commit changes, read from the index
+dq lint --changed master     # what the branch changes, new files included
+dq lint 'k8s/**/*.yaml'      # files named alone are linted as they are
+```
+
+In a run over the repository, paths are from its root, a file is opened only when a rule asks for it, and a run in which no rule checked anything is exit 3. `.dq/config.yaml` at the root says which rules apply and which files to leave out:
+
+```yaml
+rules: [.dq/rules, "@std/github-actions"]   # in place of the automatic choice; --rules wins
+ignore: ['**/testdata/**']
+```
+
 ## Auto-binding
 
 Without `--rules` (`lint`, `fix`), the loader auto-binds:
@@ -94,7 +111,7 @@ The `check:` field is a `oneOf` over five kinds:
 
    - The `jq` gets one array per source, of `{file, dir, line, col, value}`; a violation is reported at its `file`, `line`, `col`, so pass an item on. `group_by(.dir)` gives a check per directory.
    - It runs only when every source got a file and none of those failed to parse or raised; `--require-used` makes a source without a file an error.
-   - Run it over all the files, not over the changed ones a pre-commit hook passes (`pass_filenames: false`).
+   - Run it with `dq lint` or, in a hook, `dq lint --staged`: both gather from the whole repository. Files named one by one, as pre-commit passes them, are a part (`pass_filenames: false`).
    - A fixture case gives `files: [{path, input}]` in place of `input`.
 
 Reference composite rule: `@std/markdown/code-blocks-yaml-valid`. The `@std/jsonschema/*` rules are schema rules (`schema` / `schema_file`).

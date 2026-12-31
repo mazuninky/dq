@@ -262,6 +262,19 @@ pub struct UnusedExceptionFail {
     pub count: usize,
 }
 
+/// Marker error returned by `lint` over a repository no file of which a rule
+/// checked. Maps to exit code 3 (`PARSE_ERROR`), as [`UnusedRuleFail`] does:
+/// "no findings" would mean "not checked".
+///
+/// In a structured report it is a `lint.nothing_checked` result.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "no rule checked any file of the repository (those of @std count only when there is no other); \
+     see `match` of the rules, `ignore` in .dq/config.yaml and the paths given (-v says how many \
+     files each rule checked)"
+)]
+pub struct NothingCheckedFail;
+
 /// `--doc N` named a document the file does not have. Maps to exit code 2
 /// (`NOT_FOUND`) — the same family as a JSON Pointer that addresses no
 /// node: the file is fine, the address is not in it.

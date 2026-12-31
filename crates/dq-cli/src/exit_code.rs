@@ -22,12 +22,15 @@
 //!   in `match.filter`, `check.jq` or `except.where`
 //!   ([`crate::error::RuleErrorFail`]), under `--require-used` checked no
 //!   file ([`crate::error::UnusedRuleFail`]), or has an exception that covers
-//!   nothing ([`crate::error::UnusedExceptionFail`]).
+//!   nothing ([`crate::error::UnusedExceptionFail`]). So does a repository no
+//!   file of which a rule checked ([`crate::error::NothingCheckedFail`]), and
+//!   whatever is wrong in its `.dq/config.yaml`.
 //! - 4 — `VALIDATE_FAIL` — `validate` reports the document is invalid;
 //!   also `self update` refusing a downloaded archive at its checksum gate.
 //! - 5 — `IO_ERROR` — read-side IO failure (couldn't read source file).
 //! - 6 — `INVALID_INPUT` — bad CLI usage / unsupported flag combination;
-//!   `dq skill` refusing to touch what is not dq's.
+//!   a repository git cannot tell about: no git, no work tree, an unknown
+//!   base, a merge conflict; `dq skill` refusing to touch what is not dq's.
 //! - 7 — `WRITE_FAILED` — read+resolve+render succeeded but writing the
 //!   result to the filesystem failed (atomic-rename collision, missing
 //!   textual-edit renderer, document loaded read-only, an edit the
@@ -62,11 +65,13 @@ use dq_core::Error;
 use dq_exec::ExecError;
 use dq_plugin::PluginError;
 
+use crate::commands::lint_config::ConfigError;
 use crate::error::{
     BulkPartialFailure, CheckPending, DocOutOfRange, DocOutOfRangeEverywhere, InvalidInput,
-    LintFail, LintWarnStrict, RuleErrorFail, UnusedExceptionFail, UnusedRuleFail, ValidateFail,
-    WrongType,
+    LintFail, LintWarnStrict, NothingCheckedFail, RuleErrorFail, UnusedExceptionFail,
+    UnusedRuleFail, ValidateFail, WrongType,
 };
+use crate::git::GitError;
 use crate::skill::SkillError;
 
 /// Successful exit.
@@ -114,11 +119,14 @@ pub fn exit_code_for_error(err: &anyhow::Error) -> i32 {
     if err.downcast_ref::<LintWarnStrict>().is_some() {
         return GENERIC;
     }
-    // A rule raised, ran on no file, or excepts what is not there: the family
-    // of a rule that does not compile.
+    // A rule raised, ran on no file, or excepts what is not there; the config
+    // of the rules says what is not so: the family of a rule that does not
+    // compile.
     if err.downcast_ref::<RuleErrorFail>().is_some()
         || err.downcast_ref::<UnusedRuleFail>().is_some()
         || err.downcast_ref::<UnusedExceptionFail>().is_some()
+        || err.downcast_ref::<NothingCheckedFail>().is_some()
+        || err.downcast_ref::<ConfigError>().is_some()
     {
         return PARSE_ERROR;
     }
@@ -130,7 +138,7 @@ pub fn exit_code_for_error(err: &anyhow::Error) -> i32 {
     {
         return VALIDATE_FAIL;
     }
-    if err.downcast_ref::<InvalidInput>().is_some() {
+    if err.downcast_ref::<InvalidInput>().is_some() || err.downcast_ref::<GitError>().is_some() {
         return INVALID_INPUT;
     }
     // A usage error a handler raises through clap (`--doc` on a command
@@ -320,6 +328,63 @@ mod tests {
     }
 
     #[test]
+    fn whatever_git_cannot_tell_is_invalid_input() {
+        let (words, base) = ("fatal: no".to_owned(), "main".to_owned());
+        let source = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        for err in [
+            GitError::NotStarted { source: source() },
+            GitError::NoTemporaryFile { source: source() },
+            GitError::NoRepository {
+                words: words.clone(),
+            },
+            GitError::NoRoot {
+                words: words.clone(),
+            },
+            GitError::Failed {
+                command: "diff".to_owned(),
+                words: words.clone(),
+            },
+            GitError::Unreadable {
+                command: "diff",
+                answer: words,
+            },
+            GitError::UnknownBase { base: base.clone() },
+            GitError::NoMergeBase { base },
+            GitError::Conflict {
+                path: "a.yaml".into(),
+            },
+        ] {
+            let err = anyhow::Error::from(err);
+            assert_eq!(exit_code_for_error(&err), INVALID_INPUT, "{err}");
+        }
+    }
+
+    #[test]
+    fn whatever_is_wrong_in_the_config_is_a_parse_error() {
+        let glob = globset::Glob::new("[").expect_err("no glob");
+        let text = || "x".to_owned();
+        for err in [
+            ConfigError::Misspelled,
+            ConfigError::Linked { link: ".dq" },
+            ConfigError::Unread { reason: text() },
+            ConfigError::Invalid { reason: text() },
+            ConfigError::OutsideRules { entry: text() },
+            ConfigError::AllIgnored,
+            ConfigError::Glob {
+                entry: text(),
+                source: glob,
+            },
+            ConfigError::UnusedIgnore {
+                entries: vec![text()],
+            },
+        ] {
+            let err = anyhow::Error::from(err);
+            assert_eq!(exit_code_for_error(&err), PARSE_ERROR, "{err}");
+            assert!(err.to_string().contains(".dq/config.yaml"), "{err}");
+        }
+    }
+
+    #[test]
     fn maps_io_to_io_error() {
         assert_eq!(
             exit_code_for_error(&anyhow::Error::from(io_err())),
@@ -433,6 +498,7 @@ mod tests {
         assert_eq!(code(raised.into()), PARSE_ERROR);
         assert_eq!(code(UnusedRuleFail { count: 1 }.into()), PARSE_ERROR);
         assert_eq!(code(UnusedExceptionFail { count: 1 }.into()), PARSE_ERROR);
+        assert_eq!(code(NothingCheckedFail.into()), PARSE_ERROR);
         let unknown_format = ExecError::UnknownFormat {
             rule_id: "t.r".to_owned(),
             format: "jsn".to_owned(),

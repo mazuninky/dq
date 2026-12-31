@@ -64,8 +64,10 @@ pub(crate) fn load_document_for_rewrite(
     Ok((format, doc, original))
 }
 
-/// Load a [`Document`] for the **lint read path**, choosing the
-/// span-aware parser when one exists for the format.
+/// Parse `bytes`, the content of `file`, for the **lint read path**, choosing
+/// the span-aware parser when one exists for the format. The bytes are the
+/// caller's: they may come from the index of a repository, and `dq fix` needs
+/// them as well (stdin cannot be read twice).
 ///
 /// # Why a separate helper
 ///
@@ -80,30 +82,15 @@ pub(crate) fn load_document_for_rewrite(
 /// dispatch through `parse_yaml_with_spans` / `parse_json_with_spans` for
 /// the same reason — see e.g. `commands::set::parse_to_document`.
 ///
-/// This helper mirrors [`load_document_with_path`] but routes YAML and
-/// JSON through their span-collecting parsers. Every other format falls
-/// through to `Format::parse`: span-aware for TOML via `toml_edit`;
-/// positions for diagnostics alone, with no textual edits, for HCL,
-/// Dockerfile and a Markdown fenced code block's content; none for the
-/// rest, whose findings fall through to `(1, 1)`.
+/// This helper routes YAML and JSON through their span-collecting parsers.
+/// Every other format falls through to `Format::parse`: span-aware for TOML
+/// via `toml_edit`; positions for diagnostics alone, with no textual edits,
+/// for HCL, Dockerfile and a Markdown fenced code block's content; none for
+/// the rest, whose findings fall through to `(1, 1)`.
 ///
 /// We deliberately do NOT change the semantics of [`load_document_with_path`]
 /// — it is shared with every read command (`get`, `query`, `select`, etc.)
 /// where the extra span bookkeeping is pure overhead.
-pub(crate) fn load_document_for_lint(
-    file: &Utf8Path,
-    format_override: Option<&str>,
-    templates: TemplateMode,
-) -> anyhow::Result<(&'static dyn Format, Document)> {
-    let format = pick_format(file, format_override)?;
-    let bytes = read_bytes(file)?;
-    let doc = parse_for_lint(file, format, &bytes, templates)?;
-    Ok((format, doc))
-}
-
-/// Parse `bytes`, already read from `file`, as [`load_document_for_lint`]
-/// does — for a caller that needs the bytes as well, so `file` is read once
-/// (stdin cannot be read twice).
 ///
 /// # Errors
 ///

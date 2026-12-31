@@ -338,6 +338,19 @@ impl<'a> RuleCoverage<'a> {
         source_path(&self.rules[rule].source, cwd)
     }
 
+    /// Whether no rule looked at a file to the end. One whose `extract` gave
+    /// what does not parse did, and says so in a finding. Rules of `@std` count
+    /// only where there is no other: some of them take any YAML file, which says
+    /// nothing of the rules the repository has of its own.
+    pub(crate) fn is_nothing_checked(&self) -> bool {
+        let is_own = |tally: &&Tally<'_>| RequireUsed::AllButStd.covers(&tally.source);
+        let has_own = self.rules.iter().any(|tally| is_own(&tally));
+        let mut asked = self.rules.iter().filter(|tally| !has_own || is_own(tally));
+        asked.all(|tally| {
+            tally.checked() == 0 && !tally.files.contains_key(&RuleReach::ExtractFailed)
+        })
+    }
+
     /// `[{ "id", "files" }]`: the files each rule checked.
     pub(crate) fn counts(&self) -> serde_json::Value {
         self.rules

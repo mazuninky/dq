@@ -204,6 +204,25 @@ impl RuleSet {
         })
     }
 
+    /// The files the `check.schema_file` of the rules name, those of nested
+    /// rules too, there or not. None for rules that are not on the disk.
+    pub fn schema_files(&self) -> Vec<Utf8PathBuf> {
+        let Some(dir) = crate::schema_check::schema_dir(&self.source) else {
+            return Vec::new();
+        };
+        let named = self.rules.iter().filter_map(|rule| {
+            let mut check = &rule.check;
+            while let Check::Composite { nested, .. } = check {
+                check = &nested.check;
+            }
+            match check {
+                Check::SchemaFile { schema_file, .. } => Some(dir.join(schema_file)),
+                _ => None,
+            }
+        });
+        named.collect()
+    }
+
     /// Load the rule file at `location`, which the caller calls `path`.
     ///
     /// # Errors
@@ -602,6 +621,29 @@ mod tests {
     const RULE_A: &str = "id: a.one\ndescription: A1\nseverity: error\nmatch:\n  format: yaml\ncheck:\n  jq: '.'\n  message: m\n";
     const RULE_B: &str = "id: a.two\ndescription: A2\nseverity: warn\nmatch:\n  format: json\ncheck:\n  jq: '.'\n  message: m\n";
     const RULE_C: &str = "id: a.three\ndescription: A3\nseverity: info\nmatch:\n  format: yaml\ncheck:\n  jq: '.'\n  message: m\n";
+
+    #[test]
+    fn schema_files_are_beside_the_rule_file_and_those_of_nested_rules_too() {
+        let yaml = r#"
+- {id: a, description: d, severity: error, match: {format: yaml}, check: {schema_file: s/a.json}}
+- {id: b, description: d, severity: error, match: {format: yaml}, check: {jq: ., message: m}}
+- id: c
+  description: d
+  severity: error
+  match: {format: yaml}
+  check:
+    extract: .
+    message: m
+    nested: {id: n, description: d, severity: error, match: {format: json}, check: {schema_file: n.json}}
+"#;
+        let files = |source| {
+            let set = RuleSet::from_str(yaml, source).expect("rules");
+            set.schema_files()
+        };
+        let local = files(RuleSource::Local("rules/r.yml".into()));
+        assert_eq!(local, ["rules/s/a.json", "rules/n.json"]);
+        assert!(files(RuleSource::Inline).is_empty());
+    }
 
     #[test]
     fn from_str_parses_single_rule() {

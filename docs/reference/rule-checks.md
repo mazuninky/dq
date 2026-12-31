@@ -269,8 +269,10 @@ The rule never reports from a part of what it needs:
   exits 3 for that reason already; where it has other files too, stderr also says
   that the rule did not run. Under `--allow-rule-errors` it does not run either.
 
-dq cannot know of a file the run was not given. **Run such a rule over all the
-files**: in pre-commit, `pass_filenames: false` and the globs in the command.
+dq cannot know of a file the run was not given. **Run such a rule over the
+repository**, `dq lint` or `dq lint --staged`, which [gathers from all of
+it](lint-engine.md#a-whole-repository), and not over files named one by one: in
+pre-commit, `pass_filenames: false`.
 
 ### With the rest
 

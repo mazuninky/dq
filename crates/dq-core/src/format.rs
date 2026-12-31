@@ -87,12 +87,21 @@ const FILENAME_FALLBACK: &[(&str, &str)] = &[
 /// a basename that starts with one of them and goes on past it is of the
 /// paired format. `.env.local`, `.env.production` and `.env.example` are
 /// dotenv files; `.envrc` (no `.` after `.env`) is not. `Dockerfile.alpine`
-/// is a Dockerfile.
-const PREFIX_FALLBACK: &[(&str, &str)] = &[
-    (".env.", "dotenv"),
-    ("Dockerfile.", "dockerfile"),
-    ("Containerfile.", "dockerfile"),
+/// is a Dockerfile, and only spelled so: `dockerfile.rs` is source code.
+const PREFIX_FALLBACK: &[(&str, PrefixCase, &str)] = &[
+    (".env.", PrefixCase::Any, "dotenv"),
+    ("Dockerfile.", PrefixCase::Exact, "dockerfile"),
+    ("Containerfile.", PrefixCase::Exact, "dockerfile"),
 ];
+
+/// How a prefix of [`PREFIX_FALLBACK`] is compared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefixCase {
+    /// ASCII case does not matter.
+    Any,
+    /// Only as spelled in the table.
+    Exact,
+}
 
 /// Look up a format by file extension, falling back to a filename match for
 /// dotfiles and extensionless config formats (`.gitignore`, `Dockerfile`,
@@ -100,8 +109,8 @@ const PREFIX_FALLBACK: &[(&str, &str)] = &[
 ///
 /// The fallback consults [`FILENAME_FALLBACK`], then [`PREFIX_FALLBACK`],
 /// only after the extension lookup fails — so a telling extension wins
-/// (`.env.json` is JSON); every lookup is ASCII-case-insensitive on the
-/// filename and on the extension. The format of a `.properties` file has the
+/// (`.env.json` is JSON). The extension and the filename are compared without
+/// regard to ASCII case, a prefix as its entry says. The format of a `.properties` file has the
 /// name of INI but is not the one [`by_name`] gives: see
 /// [`crate::parsers::Properties`].
 #[must_use]
@@ -122,14 +131,19 @@ pub fn detect(path: &Utf8Path) -> Option<&'static dyn Format> {
     let target = FILENAME_FALLBACK
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(basename))
+        .map(|(_, format)| format)
         .or_else(|| {
-            PREFIX_FALLBACK.iter().find(|(prefix, _)| {
+            let (_, _, format) = PREFIX_FALLBACK.iter().find(|(prefix, case, _)| {
+                let start = basename.as_bytes().get(..prefix.len());
                 basename.len() > prefix.len()
-                    && basename.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-            })
-        })
-        .map(|(_, fmt_name)| *fmt_name)?;
-    registry.iter().copied().find(|fmt| fmt.name() == target)
+                    && start.is_some_and(|start| match case {
+                        PrefixCase::Any => start.eq_ignore_ascii_case(prefix.as_bytes()),
+                        PrefixCase::Exact => start == prefix.as_bytes(),
+                    })
+            })?;
+            Some(format)
+        })?;
+    registry.iter().copied().find(|fmt| fmt.name() == *target)
 }
 
 /// The format a document tagged `tag` is read and written in. By the tag, not
