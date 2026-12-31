@@ -516,7 +516,7 @@ fn the_formats_that_are_no_data_say_nothing_of_a_rule_that_checked_no_file() {
     let scratch = scratch();
     let none = serde_json::json!([]);
     for (format, stdout) in [
-        ("console", "diagnostics: []\n".to_owned()),
+        ("console", "no findings\n".to_owned()),
         ("sarif", sarif(&none, &none)),
         (
             "junit",
@@ -604,7 +604,7 @@ fn a_rule_that_checked_no_file_fails_the_run_with_the_gate_that_closed_last() {
             ("format.yml", "t.format", FORMAT_REASON),
         ])
     );
-    // The console prints the errors alone: `diagnostics: []` would read as
+    // The console prints the errors alone: `no findings` would read as
     // "all clear".
     for flags in [&[][..], &["-q"], &["--strict"]] {
         let run = lint(&scratch, flags, &rules, &files);
@@ -622,9 +622,7 @@ fn a_rule_that_checked_no_file_fails_the_run_with_the_gate_that_closed_last() {
         run,
         Run {
             code: 3,
-            stdout: "diagnostics: [{path: bad.yaml, line: 1, col: 1, message: m, severity: error, \
-                     rule_id: t.fires, references: []}]\n"
-                .to_owned(),
+            stdout: "bad.yaml:1:1: error: m [t.fires]\n".to_owned(),
             stderr: unused_line(
                 "t.format",
                 "format.yml",
@@ -1088,7 +1086,7 @@ fn the_first_of_parse_error_rule_error_and_unused_rule_is_the_runs_error() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_result_is_on_the_rule_file_or_directory_as_the_run_knows_it() {
+fn the_result_is_on_the_rule_file_as_the_run_knows_it() {
     let scratch = scratch();
     let elsewhere = Scratch::new(&[("set/glob.yml", ""), ("one.yml", "")]);
     let glob = rule("t.glob", "warn", "format: yaml, glob: \"job/*.yaml\"", ".");
@@ -1104,8 +1102,15 @@ fn the_result_is_on_the_rule_file_or_directory_as_the_run_knows_it() {
     };
     let (file, dir) = (absolute("one.yml"), absolute("set"));
     let reason = "match.glob 'job/*.yaml' matched none of the 1 file(s) of its format";
-    for source in ["glob.yml", "set/glob.yml", "set", &file, &dir] {
-        let path = source.replace('\\', "/");
+    let in_dir = absolute("set/glob.yml");
+    for (source, at) in [
+        ("glob.yml", "glob.yml"),
+        ("set/glob.yml", "set/glob.yml"),
+        ("set", "set/glob.yml"),
+        (&file, &file),
+        (&dir, &in_dir),
+    ] {
+        let path = at.replace('\\', "/");
         let expected = unused_for(&[(&path, "t.glob", reason)]);
         let run = lint_used(&scratch, &[source], &["a.yaml"]);
         assert_eq!((run.code, unused(&run)), (3, expected.clone()), "{source}");
@@ -1124,12 +1129,15 @@ fn the_result_is_on_the_rule_file_or_directory_as_the_run_knows_it() {
     // The project's own directory, which nobody named.
     scratch.write(".dq/rules/glob.yml", &glob);
     let run = lint_used(&scratch, &[], &["a.yaml"]);
-    assert_eq!(unused(&run), unused_for(&[(".dq/rules", "t.glob", reason)]));
+    assert_eq!(
+        unused(&run),
+        unused_for(&[(".dq/rules/glob.yml", "t.glob", reason)])
+    );
 }
 
-/// The current directory as the rule source is `.`, not an empty path.
+/// The current directory as the rule source is no part of the path.
 #[test]
-fn the_result_of_a_rule_from_the_current_directory_is_on_the_dot() {
+fn the_result_of_a_rule_from_the_current_directory_is_on_its_file() {
     // The rule is the only YAML file: `--rules .` loads every one as a rule.
     let glob = rule("t.glob", "warn", "format: json, glob: \"job/*.json\"", ".");
     let scratch = Scratch::new(&[("glob.yml", &glob), ("d.json", "{}\n")]);
@@ -1146,8 +1154,8 @@ fn the_result_of_a_rule_from_the_current_directory_is_on_the_dot() {
             unused(&run),
             place["artifactLocation"]["uri"].clone(),
         ));
-        let result = unused_for(&[(".", "t.glob", reason)]);
-        expected.push((source, result, serde_json::json!(".")));
+        let result = unused_for(&[("glob.yml", "t.glob", reason)]);
+        expected.push((source, result, serde_json::json!("glob.yml")));
     }
     assert_eq!(found, expected);
 }

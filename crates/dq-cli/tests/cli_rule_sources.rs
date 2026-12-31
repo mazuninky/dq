@@ -91,14 +91,21 @@ fn a_rule_that_can_never_apply_is_refused_from_every_source() {
             ("dir/a.yml", &fires("t.good")),
             ("dir/sub/b.yaml", &bad),
         ]);
-        for source in ["bad.yml", "nested.yml", "stream.yml", "dir", "./dir/sub"] {
+        let at = |file: &str| failed(3, &format!("{file}: {message}"));
+        for (source, file) in [
+            ("bad.yml", "bad.yml"),
+            ("nested.yml", "nested.yml"),
+            ("stream.yml", "stream.yml"),
+            ("dir", "dir/sub/b.yaml"),
+            ("./dir/sub", "dir/sub/b.yaml"),
+        ] {
             for command in [["lint", "--rules"], ["check", "--rule"], ["fix", "--rules"]] {
                 let args = [command[0], command[1], source, "thing.yaml"];
-                assert_eq!(scratch.run(&args), failed(3, message), "{args:?}");
+                assert_eq!(scratch.run(&args), at(file), "{args:?}");
                 // Not a rule that raised: nothing to accept.
                 let args = [command[0], "--allow-rule-errors", command[1], source];
                 let run = scratch.run(&[&args[..], &["thing.yaml"]].concat());
-                assert_eq!(run, failed(3, message), "{args:?}");
+                assert_eq!(run, at(file), "{args:?}");
             }
         }
         let inline = ["check", "--inline", &bad, "thing.yaml"];
@@ -106,22 +113,22 @@ fn a_rule_that_can_never_apply_is_refused_from_every_source() {
         // One good source beside it does not make up for it.
         let args = ["lint", "--rules", "dir/a.yml", "--rules", "bad.yml"];
         let run = scratch.run(&[&args[..], &["thing.yaml"]].concat());
-        assert_eq!(run, failed(3, message));
+        assert_eq!(run, at("bad.yml"));
         // Nor does the format of the file, which other rules check.
         scratch.write("doc.json", "{}\n");
         assert_eq!(
             scratch.run(&["lint", "--rules", "bad.yml", "doc.json"]),
-            failed(3, message)
+            at("bad.yml")
         );
         // `rules add DIR` takes no such rule over.
         let args = ["rules", "add", "dir"];
-        assert_eq!(scratch.run(&args), failed(3, message));
+        assert_eq!(scratch.run(&args), at("dir/sub/b.yaml"));
         assert!(!scratch.path(".dq").exists());
         // Found in `.dq/rules`, where `@std` is loaded too.
         scratch.write(".dq/rules/bad.yml", &bad);
         for command in ["lint", "fix"] {
             let run = scratch.run(&[command, "thing.yaml"]);
-            assert_eq!(run, failed(3, message), "{command}");
+            assert_eq!(run, at(".dq/rules/bad.yml"), "{command}");
         }
     }
 }
@@ -139,8 +146,8 @@ fn a_fixture_of_a_rule_that_can_never_apply_errors() {
     assert_eq!(
         run.stdout,
         format!(
-            "ERROR set/empty.test.yml: <file> (rule load error: {})\n\
-             ERROR set/unknown.test.yml: <file> (rule load error: {})\n\
+            "ERROR set/empty.test.yml: <file> (rule load error: set/empty.yml: {})\n\
+             ERROR set/unknown.test.yml: <file> (rule load error: set/unknown.yml: {})\n\
              summary: 0 passed, 0 failed, 2 errored, 2 total\n",
             EMPTY.trim_end(),
             UNKNOWN.trim_end()
@@ -208,7 +215,9 @@ fn an_unknown_format_comes_with_close_names_or_every_name() {
             scratch.run(&["lint", "--rules", "rule.yml", "thing.yaml"]),
             failed(
                 3,
-                &format!("rule t.fires has unknown format '{name}' in match.format ({hint})\n")
+                &format!(
+                    "rule.yml: rule t.fires has unknown format '{name}' in match.format ({hint})\n"
+                )
             )
         );
     }

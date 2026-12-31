@@ -76,7 +76,12 @@ impl RuleSet {
     /// variant. Non-sentinel errors fall through to [`ExecError::Parse`]
     /// unchanged.
     ///
+    /// A [`RuleSource::Local`] is the file `yaml` was read from: each rule has
+    /// it as its [`Rule::file`], and an error names it.
+    ///
     /// # Errors
+    ///
+    /// Each in an [`ExecError::InRuleFile`] for a [`RuleSource::Local`]:
     ///
     /// - The errors above for a document that is not a rule or a list of
     ///   rules, and for an empty list.
@@ -89,44 +94,15 @@ impl RuleSet {
     ///   `reason`, or neither `path` nor `where`, and for `except` in a
     ///   nested rule.
     pub fn from_str(yaml: &str, source: RuleSource) -> Result<Self> {
-        let mut rules = Vec::new();
-        // A document's deserializer can be read only once, so one that is no
-        // rule is read as a list from a second walk, which goes on from the
-        // last such document. It parses nothing until it is asked.
-        let mut second_walk = serde_norway::Deserializer::from_str(yaml);
-        let mut walked = 0;
-        for (document, de) in serde_norway::Deserializer::from_str(yaml).enumerate() {
-            let first = rules.len();
-            let mut item = None;
-            let mut failure = None;
-            match Rule::deserialize(de) {
-                Ok(rule) => rules.push(rule),
-                Err(not_a_rule) => {
-                    let mut list = RuleList::default();
-                    let read = second_walk
-                        .nth(document - walked)
-                        .map(|de| de.deserialize_any(&mut list));
-                    walked = document + 1;
-                    if list.found {
-                        item = Some(list.rules.len());
-                        failure = read.and_then(std::result::Result::err);
-                        rules.append(&mut list.rules);
-                    } else {
-                        failure = Some(not_a_rule);
-                    }
-                }
-            }
-            // Before the failure, which is of a later rule.
-            for rule in &rules[first..] {
-                rule.check_formats()?;
-                rule.check_except()?;
-            }
-            if let Some(err) = failure {
-                let rule_id = recover_rule_id(yaml, document, item);
-                return Err(map_rule_parse_error(err, rule_id, rules.len() + 1));
-            }
+        let file = match &source {
+            // `./b.yml` and `b.yml` are one file, and have one name.
+            RuleSource::Local(file) => Some(file.strip_prefix(".").unwrap_or(file).to_path_buf()),
+            RuleSource::Std(_) | RuleSource::Inline => None,
+        };
+        let mut rules = parse_rules(yaml).map_err(|err| err.in_rule_file(file.as_deref()))?;
+        for rule in &mut rules {
+            rule.file.clone_from(&file);
         }
-        exact_schemas(yaml, &mut rules);
         Ok(Self { source, rules })
     }
 
@@ -278,6 +254,53 @@ impl RuleSet {
             dq_lint::std_ruleset(static_name).expect("namespace verified by list_std_rulesets");
         Self::from_str(yaml, RuleSource::Std(static_name))
     }
+}
+
+/// The rules of `yaml`, as [`RuleSet::from_str`] reads them.
+///
+/// # Errors
+///
+/// Those of [`RuleSet::from_str`], with no file.
+fn parse_rules(yaml: &str) -> Result<Vec<Rule>> {
+    let mut rules = Vec::new();
+    // A document's deserializer can be read only once, so one that is no
+    // rule is read as a list from a second walk, which goes on from the
+    // last such document. It parses nothing until it is asked.
+    let mut second_walk = serde_norway::Deserializer::from_str(yaml);
+    let mut walked = 0;
+    for (document, de) in serde_norway::Deserializer::from_str(yaml).enumerate() {
+        let first = rules.len();
+        let mut item = None;
+        let mut failure = None;
+        match Rule::deserialize(de) {
+            Ok(rule) => rules.push(rule),
+            Err(not_a_rule) => {
+                let mut list = RuleList::default();
+                let read = second_walk
+                    .nth(document - walked)
+                    .map(|de| de.deserialize_any(&mut list));
+                walked = document + 1;
+                if list.found {
+                    item = Some(list.rules.len());
+                    failure = read.and_then(std::result::Result::err);
+                    rules.append(&mut list.rules);
+                } else {
+                    failure = Some(not_a_rule);
+                }
+            }
+        }
+        // Before the failure, which is of a later rule.
+        for rule in &rules[first..] {
+            rule.check_formats()?;
+            rule.check_except()?;
+        }
+        if let Some(err) = failure {
+            let rule_id = recover_rule_id(yaml, document, item);
+            return Err(map_rule_parse_error(err, rule_id, rules.len() + 1));
+        }
+    }
+    exact_schemas(yaml, &mut rules);
+    Ok(rules)
 }
 
 /// Reads a document that is a list of rules.
@@ -621,6 +644,39 @@ mod tests {
     const RULE_A: &str = "id: a.one\ndescription: A1\nseverity: error\nmatch:\n  format: yaml\ncheck:\n  jq: '.'\n  message: m\n";
     const RULE_B: &str = "id: a.two\ndescription: A2\nseverity: warn\nmatch:\n  format: json\ncheck:\n  jq: '.'\n  message: m\n";
     const RULE_C: &str = "id: a.three\ndescription: A3\nseverity: info\nmatch:\n  format: yaml\ncheck:\n  jq: '.'\n  message: m\n";
+
+    #[test]
+    fn a_rule_has_the_file_it_is_from_and_its_errors_name_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = Utf8Path::from_path(tmp.path()).expect("utf-8");
+        let rule = |id: &str, jq: &str| {
+            format!(
+                "id: {id}\ndescription: d\nseverity: warn\nmatch: {{format: yaml}}\n\
+                 check: {{jq: '{jq}', message: m}}\n"
+            )
+        };
+        let (a, b) = (dir.join("a.yml"), dir.join("b.yml"));
+        std::fs::write(&a, rule("a", ".x")).expect("write");
+        std::fs::write(&b, rule("b", ".[")).expect("write");
+
+        let set = RuleSet::from_path(dir).expect("rules");
+        let files: Vec<_> = set.rules.iter().map(|rule| rule.file.clone()).collect();
+        assert_eq!(files, [Some(a), Some(b.clone())]);
+        assert!(matches!(&set.source, RuleSource::Local(source) if source == dir));
+        let err = crate::Evaluator::new(vec![set]).expect_err("must not compile");
+        assert_eq!(err.kind_name(), "rule_compile");
+        let start = format!("{b}: rule b failed to compile: ");
+        assert!(err.to_string().starts_with(&start), "{err}");
+
+        std::fs::write(&b, "id: b\n").expect("write");
+        let err = RuleSet::from_path(dir).expect_err("must not load");
+        assert_eq!(err.kind_name(), "parse");
+        let start = format!("{b}: rule #1 failed to parse: ");
+        assert!(err.to_string().starts_with(&start), "{err}");
+
+        let inline = RuleSet::from_str("id: b\n", RuleSource::Inline).expect_err("no rule");
+        assert!(inline.to_string().starts_with("rule parse error: "));
+    }
 
     #[test]
     fn schema_files_are_beside_the_rule_file_and_those_of_nested_rules_too() {

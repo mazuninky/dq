@@ -84,7 +84,9 @@ fn refused(uri: &str) -> (i32, String, String) {
     (
         3,
         String::new(),
-        format!("rule t.r schema failed to compile: external $ref is not supported: {uri}\n"),
+        format!(
+            "r.yml: rule t.r schema failed to compile: external $ref is not supported: {uri}\n"
+        ),
     )
 }
 
@@ -244,7 +246,7 @@ fn an_external_ref_never_reaches_the_network() {
             (
                 3,
                 String::new(),
-                format!("rule t.r schema failed to compile: {meta_schema}\n"),
+                format!("r.yml: rule t.r schema failed to compile: {meta_schema}\n"),
             ),
         ),
     ] {

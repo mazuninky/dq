@@ -846,7 +846,8 @@ fn a_rule_that_did_not_run_leaves_a_clean_report_in_every_format() {
         ".wanted[]",
         "name {{ .value }}",
     );
-    // An ordinary rule that finds nothing prints the report to expect.
+    // An ordinary rule that finds nothing prints the report to expect. The
+    // console alone tells that no rule checked a file.
     let clean = plain("t.cross", "error", "empty");
     let scratch = Scratch::new(&[
         ("r.yml", &rule),
@@ -856,8 +857,12 @@ fn a_rule_that_did_not_run_leaves_a_clean_report_in_every_format() {
     ]);
     for format in [None, Some("sarif"), Some("junit"), Some("tap")] {
         let flags: Vec<&str> = format.into_iter().flat_map(|f| ["-F", f]).collect();
-        let expected = lint(&scratch, &flags, &["clean.yml"], &["a.yaml"]);
+        let mut expected = lint(&scratch, &flags, &["clean.yml"], &["a.yaml"]);
         assert_eq!(expected.code, 0, "{format:?} {expected:?}");
+        if format.is_none() {
+            assert_eq!(expected.stdout, "no findings\n");
+            expected.stdout = "nothing checked\n".to_owned();
+        }
         let run = lint(&scratch, &flags, &["r.yml"], &["a.yaml"]);
         assert_eq!(run, expected, "{format:?}");
 

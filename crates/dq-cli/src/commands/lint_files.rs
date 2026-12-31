@@ -459,7 +459,7 @@ pub(crate) fn place_of(path: &Utf8Path, root: &Utf8Path) -> Option<Utf8PathBuf> 
 
 /// `path` from `root`, both absolute, with `.` and `..` resolved by their
 /// letters; `None` when it is not below.
-fn below(path: &Utf8Path, root: &Utf8Path) -> Option<Utf8PathBuf> {
+pub(crate) fn below(path: &Utf8Path, root: &Utf8Path) -> Option<Utf8PathBuf> {
     let mut clean = Utf8PathBuf::new();
     for component in path.components() {
         match component {

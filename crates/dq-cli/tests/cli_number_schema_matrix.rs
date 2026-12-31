@@ -487,7 +487,7 @@ fn a_non_finite_bound_does_not_compile() {
                 3,
                 "",
                 format!(
-                    "rule t.num schema failed to compile: {spelled} is not of type \"number\"\n"
+                    "rule.yml: rule t.num schema failed to compile: {spelled} is not of type \"number\"\n"
                 )
                 .as_str()
             ),

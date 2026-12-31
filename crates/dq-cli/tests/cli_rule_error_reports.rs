@@ -213,8 +213,7 @@ fn error_tap(n: usize) -> String {
     )
 }
 
-const FINDING_CONSOLE: &str = "diagnostics: [{path: pod.yaml, line: 1, col: 1, message: is a pod, \
-     severity: error, rule_id: t.fires, references: []}]\n";
+const FINDING_CONSOLE: &str = "pod.yaml:1:1: error: is a pod [t.fires]\n";
 
 /// The SARIF log of a run whose results are `ids` (`t.fires`,
 /// `lint.rule_error`), each with a descriptor of its own.
@@ -341,13 +340,13 @@ fn rules_toon(counts: Counts) -> String {
 fn printed() -> Vec<Printed> {
     vec![
         // The console lists findings only, and nothing when there are none:
-        // `diagnostics: []` would read as "all clear".
+        // `no findings` would read as "all clear".
         Printed {
             format: "console",
             both: FINDING_CONSOLE.to_owned(),
             error_only: String::new(),
             finding_only: FINDING_CONSOLE.to_owned(),
-            nothing: "diagnostics: []\n".to_owned(),
+            nothing: "nothing checked\n".to_owned(),
         },
         Printed {
             format: "json",
@@ -1114,7 +1113,7 @@ fn rule_source_errors_show_a_hostile_id_format_and_directory_escaped() {
         (
             "unknown.yml",
             format!(
-                "rule {shown_id} has unknown format 'yaml\\x1b[32m\\x0a\\u202e\\x9b' in \
+                "unknown.yml: rule {shown_id} has unknown format 'yaml\\x1b[32m\\x0a\\u202e\\x9b' in \
                  match.format (formats: json, yaml, toml, jsonl, hcl, ini, dotenv, csv, tsv, \
                  dockerfile, ignore-list, markdown, frontmatter, xml)\n"
             ),
@@ -1122,13 +1121,13 @@ fn rule_source_errors_show_a_hostile_id_format_and_directory_escaped() {
         (
             "close.yml",
             format!(
-                "rule {shown_id} has unknown format 'yaml\\x1b' in match.format \
+                "close.yml: rule {shown_id} has unknown format 'yaml\\x1b' in match.format \
                  (did you mean: yaml)\n"
             ),
         ),
         (
             "empty.yml",
-            format!("rule {shown_id}: match.format lists no format\n"),
+            format!("empty.yml: rule {shown_id}: match.format lists no format\n"),
         ),
     ] {
         let run = lint(rules);

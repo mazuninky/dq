@@ -28,7 +28,8 @@ pub(crate) enum Place {
     /// The file it was raised on.
     File(Utf8PathBuf),
     /// No one file: the last step of a rule over several files, from this
-    /// rule source ([`crate::commands::rule_coverage::source_path`]).
+    /// rule file ([`crate::commands::rule_coverage::RuleCoverage::rule_file`]);
+    /// `None` when it is from none.
     Rule(Option<Utf8PathBuf>),
 }
 

@@ -4,7 +4,7 @@
 //! CLI's reporters and exit-code mapper) can produce diagnostics with a
 //! stable category string via [`ExecError::kind_name`].
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use thiserror::Error;
 
 /// Result alias for the `dq-exec` crate. Mirrors the `dq-core` /
@@ -22,6 +22,19 @@ pub type Result<T> = std::result::Result<T, ExecError>;
 /// that requires them.
 #[derive(Debug, Error)]
 pub enum ExecError {
+    /// Any other variant about a rule from a file, with that file: the text
+    /// is the path and then the error's own.
+    ///
+    /// It is no `source` of this one: the text says all of it, and a chain
+    /// would print it twice.
+    #[error("{path}: {}", .error.text_in_file())]
+    InRuleFile {
+        /// The rule file, as the loader found it.
+        path: Utf8PathBuf,
+        /// What is wrong with the rule.
+        error: Box<ExecError>,
+    },
+
     /// A rule YAML document failed to deserialize against the [`crate::rule::Rule`]
     /// schema (typo in a field name, missing required field, type mismatch).
     /// `hint` is a short human-readable summary; `source` is the underlying
@@ -304,15 +317,38 @@ fn format_hint(did_you_mean: &[String]) -> String {
 }
 
 impl ExecError {
+    /// This error with the rule file it is in, when the rule is from one: an
+    /// [`ExecError::InRuleFile`]. One that names its file already stays.
+    pub(crate) fn in_rule_file(self, file: Option<&Utf8Path>) -> Self {
+        match (self, file) {
+            (err @ Self::InRuleFile { .. }, _) | (err, None) => err,
+            (err, Some(path)) => Self::InRuleFile {
+                path: path.to_path_buf(),
+                error: Box::new(err),
+            },
+        }
+    }
+
+    /// The text of this error after the path of the rule file: `rule #1
+    /// failed to parse` needs no `rule parse error` before it there.
+    fn text_in_file(&self) -> String {
+        match self {
+            Self::Parse { hint, .. } => hint.clone(),
+            _ => self.to_string(),
+        }
+    }
+
     /// Stable, lowercase string identifying the error category.
     ///
     /// Used by the CLI's exit-code mapper and by JSON output formats that
     /// want a stable key independent of the diagnostic message. Each
     /// variant resolves to a snake-case identifier that is part of the
-    /// public CLI contract.
+    /// public CLI contract; [`ExecError::InRuleFile`] to that of the error it
+    /// holds.
     #[must_use]
     pub fn kind_name(&self) -> &'static str {
         match self {
+            Self::InRuleFile { error, .. } => error.kind_name(),
             Self::Parse { .. } => "parse",
             Self::RuleCompile { .. } => "rule_compile",
             Self::UnknownRule { .. } => "unknown_rule",
@@ -369,6 +405,32 @@ mod tests {
             hint: "missing 'id' field".to_owned(),
         };
         assert_eq!(err.kind_name(), "parse");
+    }
+
+    #[test]
+    fn an_error_in_a_rule_file_starts_with_the_file_and_keeps_its_kind() {
+        let parse = ExecError::Parse {
+            source: sample_yaml_error(),
+            hint: "rule #1 failed to parse: bad".to_owned(),
+        };
+        let err = parse.in_rule_file(Some("rules/b.yml".into()));
+        assert_eq!(err.to_string(), "rules/b.yml: rule #1 failed to parse: bad");
+        assert_eq!(err.kind_name(), "parse");
+        // Once: the file stays the one it was found in.
+        let err = err.in_rule_file(Some("other.yml".into()));
+        assert_eq!(err.to_string(), "rules/b.yml: rule #1 failed to parse: bad");
+
+        let no_format = || ExecError::NoFormat {
+            rule_id: "a.b".to_owned(),
+        };
+        assert_eq!(
+            no_format().in_rule_file(Some("b.yml".into())).to_string(),
+            "b.yml: rule a.b: match.format lists no format"
+        );
+        assert_eq!(
+            no_format().in_rule_file(None).to_string(),
+            no_format().to_string()
+        );
     }
 
     #[test]

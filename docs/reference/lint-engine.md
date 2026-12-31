@@ -230,8 +230,7 @@ outer rule.
   included: `"rules": [{"id": "org.no-debug", "files": 112}]`. `-v` prints them on
   stderr. The console, SARIF, JUnit and TAP do not carry them.
 - **`--require-used`** (`lint`, `check`) makes a rule that checked no file an
-  error: a result under `lint.unused_rule`, severity `error`, at the rule file or
-  directory, a line on stderr, under `-q` too, and exit 3. The message names the
+  error: a result under `lint.unused_rule`, severity `error`, at the rule file, a line on stderr, under `-q` too, and exit 3. The message names the
   gate that closed last:
 
 ```
@@ -286,7 +285,7 @@ one.
   the number on stderr. The console, JUnit and TAP do not list it.
 - **An entry that covers nothing is an error**, so that an exception does not
   outlive its reason: a result under `lint.unused_exception`, severity `error`, at
-  the rule file or directory, a line on stderr, and exit 3. dq says so when `path`
+  the rule file, a line on stderr, and exit 3. dq says so when `path`
   is a plain file name and the rule saw all of that file: no document left out by
   `--doc N`, none on which the check raised, no embedded text it could not read. In
   every other case (a glob, an entry with only `where`, a file outside the run) it
@@ -325,6 +324,20 @@ pub struct Diagnostic { rule_id, severity, message, file: Option<Utf8PathBuf>,
 Serialised for reporters as `{path, line, col, message, severity, rule_id,
 references}` inside `{"diagnostics": [...]}` — the shape the SARIF, JUnit
 and TAP reporters consume ([cli.md](cli.md#output-formats--f)).
+
+The console prints a line for each finding, the form compilers use, so editors and CI
+find the place and `grep` finds the file:
+
+```
+k8s/web.yaml:12:5: error: image web:latest has no fixed tag [org.no-latest]
+jobs/api.hcl:3:1: warn: no `kill_timeout` [org.kill-timeout]
+```
+
+`PATH:LINE:COL: SEVERITY: MESSAGE [RULE]`, whatever the message holds: line breaks and
+control characters are escaped. References are left to `dq explain` and the data formats.
+A run without findings prints `no findings` when some rule checked a file, and `nothing
+checked` when none did, as with `--staged` and nothing staged; a run that fails for
+another reason prints neither. A script should ask for `-F json`.
 
 ### Message templates
 

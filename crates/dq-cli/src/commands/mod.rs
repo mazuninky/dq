@@ -34,6 +34,7 @@ pub mod query;
 pub mod rule_coverage;
 pub mod rule_errors;
 pub mod rule_exceptions;
+pub(crate) mod rule_file;
 pub mod rules;
 pub mod select;
 pub mod self_cmd;

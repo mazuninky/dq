@@ -6,13 +6,15 @@
 //! line is YAML flow (`{a: [1, '{{ .p }}']}`): a string in it is quoted
 //! where YAML would not read it back as written. When `use_color` is `true`,
 //! object keys are coloured cyan and the type tag (`null`, `bool`, ...) green;
+//! the findings of `lint` and `check` are a line each, as compilers print them,
+//! the severity alone coloured;
 //! when `use_color` is `false`, no ANSI escapes are emitted under any
 //! conditions, regardless of the surrounding TTY state.
 
 use std::borrow::Cow;
 use std::io::Write;
 
-use super::Reporter;
+use super::{Reporter, diagnostic_path};
 
 /// Console reporter.
 ///
@@ -85,11 +87,61 @@ impl ConsoleReporter {
             scalar => self.write_result(scalar, w),
         }
     }
+
+    /// `finding` as `PATH:LINE:COL: SEVERITY: MESSAGE [RULE]`, from the
+    /// severity on when it is about no file. One line whatever its texts hold,
+    /// for `grep` and for a CI that reads the log.
+    fn write_finding(self, finding: &serde_json::Value, w: &mut dyn Write) -> std::io::Result<()> {
+        let text = |key: &str| escape_control(finding[key].as_str().unwrap_or_default());
+        if let Some(path) = diagnostic_path(finding) {
+            let (line, col) = (&finding["line"], &finding["col"]);
+            write!(w, "{}:{line}:{col}: ", escape_control(path))?;
+        }
+        let severity = text("severity");
+        match severity_color(&severity).filter(|_| self.use_color) {
+            Some(color) => write!(w, "{color}{severity}\x1b[0m")?,
+            None => w.write_all(severity.as_bytes())?,
+        }
+        writeln!(w, ": {} [{}]", text("message"), text("rule_id"))
+    }
+}
+
+fn severity_color(severity: &str) -> Option<&'static str> {
+    match severity {
+        "error" => Some("\x1b[31m"),
+        "warn" => Some("\x1b[33m"),
+        "info" => Some("\x1b[36m"),
+        _ => None,
+    }
 }
 
 impl Reporter for ConsoleReporter {
     fn report(&self, value: &serde_json::Value, w: &mut dyn Write) -> anyhow::Result<()> {
         self.write_top(&dq_core::Value::from_serde_json(value), w)?;
+        Ok(())
+    }
+
+    /// A line per finding (`references` are left to the data formats), and one
+    /// that says so when there is none.
+    fn report_findings(
+        &self,
+        envelope: &serde_json::Value,
+        nothing_checked: bool,
+        w: &mut dyn Write,
+    ) -> anyhow::Result<()> {
+        let findings = envelope["diagnostics"].as_array();
+        let findings = findings.map(Vec::as_slice).unwrap_or_default();
+        for finding in findings {
+            self.write_finding(finding, w)?;
+        }
+        if findings.is_empty() {
+            let none = if nothing_checked {
+                "nothing checked"
+            } else {
+                "no findings"
+            };
+            writeln!(w, "{none}")?;
+        }
         Ok(())
     }
 
@@ -125,7 +177,7 @@ impl Reporter for ConsoleReporter {
 /// `c2 9b`. A C1 control is escaped for the same reason as ESC: U+009B
 /// starts a terminal control sequence on its own.
 ///
-/// The invisible direction controls (U+200E LRM, U+200F RLM, U+202A–U+202E
+/// The invisible direction controls (U+061C ALM, U+200E LRM, U+200F RLM, U+202A–U+202E
 /// embeddings and overrides, U+2066–U+2069 isolates — the characters of
 /// Trojan Source) and the separators U+2028 / U+2029 print as `\uNNNN`, four
 /// lowercase hex digits, as a YAML double-quoted string reads them
@@ -174,13 +226,13 @@ fn is_escaped_control(c: char) -> bool {
     matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}')
 }
 
-/// A bidi control that changes the order a terminal shows text in (LRM,
-/// RLM, the embeddings, overrides and isolates) or a line / paragraph
+/// A bidi control that changes the order a terminal shows text in (ALM,
+/// LRM, RLM, the embeddings, overrides and isolates) or a line / paragraph
 /// separator.
 fn is_invisible_layout(c: char) -> bool {
     matches!(
         c,
-        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}'
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}'
     )
 }
 
@@ -287,6 +339,64 @@ fn flow_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn findings(list: serde_json::Value, nothing_checked: bool, use_color: bool) -> String {
+        let envelope = serde_json::json!({ "diagnostics": list });
+        let mut out = Vec::new();
+        ConsoleReporter::new(use_color)
+            .report_findings(&envelope, nothing_checked, &mut out)
+            .expect("report");
+        String::from_utf8(out).expect("utf-8")
+    }
+
+    #[test]
+    fn a_finding_is_a_line() {
+        let list = serde_json::json!([
+            { "path": "jobs/api.hcl", "line": 12, "col": 5, "message": "port 443 needs a reason",
+              "severity": "error", "rule_id": "org.no-low-ports", "references": ["https://a"] },
+            { "line": 1, "col": 1, "message": "no file", "severity": "warn", "rule_id": "b" },
+        ]);
+        assert_eq!(
+            findings(list.clone(), false, false),
+            "jobs/api.hcl:12:5: error: port 443 needs a reason [org.no-low-ports]\n\
+             warn: no file [b]\n"
+        );
+        assert_eq!(
+            findings(list, false, true),
+            "jobs/api.hcl:12:5: \x1b[31merror\x1b[0m: port 443 needs a reason \
+             [org.no-low-ports]\n\x1b[33mwarn\x1b[0m: no file [b]\n"
+        );
+    }
+
+    #[test]
+    fn a_finding_stays_on_its_line_whatever_it_holds() {
+        let list = serde_json::json!([
+            { "path": "a\nb", "line": 1, "col": 2, "message": "x\r\ny\u{2028}\u{61c}\u{1b}[2Kz",
+              "severity": "info", "rule_id": "r\n1" },
+        ]);
+        assert_eq!(
+            findings(list, false, false),
+            "a\\x0ab:1:2: info: x\\x0d\\x0ay\\u2028\\u061c\\x1b[2Kz [r\\x0a1]\n"
+        );
+    }
+
+    #[test]
+    fn no_finding_is_said_in_words() {
+        let none = serde_json::json!([]);
+        assert_eq!(findings(none.clone(), false, true), "no findings\n");
+        assert_eq!(findings(none, true, true), "nothing checked\n");
+    }
+
+    #[test]
+    fn a_document_with_diagnostics_prints_as_the_document_it_is() {
+        assert_eq!(
+            render(
+                &serde_json::json!({ "diagnostics": [{ "message": "m" }] }),
+                false
+            ),
+            "diagnostics: [{message: m}]\n"
+        );
+    }
 
     #[test]
     fn report_value_spells_non_finite_floats_the_yaml_way() {

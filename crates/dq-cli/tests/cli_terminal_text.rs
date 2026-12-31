@@ -323,7 +323,7 @@ fn json_carries_the_raw_message_and_the_console_escapes_it() {
         "tests:\n  - name: c\n    input: |\n      a: 1\n    expected:\n      violations: []\n",
     )
     .expect("seed fixture");
-    let message = "rule load error: rule t.a\nb check is empty (need one of jq, schema, \
+    let message = "rule load error: r.yml: rule t.a\nb check is empty (need one of jq, schema, \
                    schema_file, extract+nested, collect+jq)";
 
     let out = run(dir, &["--no-color", "-F", "json", "test", "."]);

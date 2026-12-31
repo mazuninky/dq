@@ -56,6 +56,7 @@ use crate::commands::rule_errors::{self, Place, RuleErrors};
 use crate::commands::rule_exceptions::{
     self, ExceptionCoverage, UnusedExceptions, suppressed_list,
 };
+use crate::commands::rule_file::error_from;
 use crate::error::{InvalidInput, LintFail, LintWarnStrict, NothingCheckedFail, position_note};
 use crate::output::{OutputFormat, Reporter};
 
@@ -143,6 +144,7 @@ pub(crate) fn run(
         require_used,
     } = what;
 
+    let cwd = working_dir();
     let loader_args = LoaderArgs {
         rules,
         cwd: rules_dir,
@@ -156,13 +158,13 @@ pub(crate) fn run(
             (err @ ExecError::UnknownRule { .. }, Some(file)) => {
                 anyhow::Error::new(InvalidInput::new(format!("'{file}': rules: {err}")))
             }
-            (err, _) => anyhow::Error::new(err),
+            (err, _) => error_from(&cwd, &dir)(err),
         })?;
     rulesets.extend(extra);
     let sources = rule_sources(&rulesets);
     require_used.ensure_covers_any(&sources)?;
 
-    let evaluator = Evaluator::new(rulesets).map_err(anyhow::Error::new)?;
+    let evaluator = Evaluator::new(rulesets).map_err(error_from(&cwd, &dir))?;
 
     // Phase 5 (`add-ir-foundation`): load plugins from `--plugins <DIR>` once
     // up front and reuse the runtime / handles across every file. When the
@@ -260,7 +262,8 @@ pub(crate) fn run(
     let reported = if console && diagnostics.is_empty() && failed {
         Ok(())
     } else {
-        reporter.report(&envelope, out)
+        let no_file_checked = !plugins_ran && coverage.is_no_rule_run();
+        reporter.report_findings(&envelope, no_file_checked, out)
     };
     if let Err(err) = reported {
         coverage.log_not_run(allow_rule_errors);
@@ -613,7 +616,7 @@ struct Report<'a> {
     structured: bool,
     /// `--allow-rule-errors`: rule errors are logged as warnings instead.
     allow_rule_errors: bool,
-    /// [`LintRun::dir`]: what the paths of the rule sources are shown from.
+    /// [`LintRun::dir`]: what the files of the rules are named from.
     dir: &'a Utf8Path,
 }
 
@@ -681,7 +684,7 @@ impl Report<'_> {
         for raised in rule_errors {
             let place = match raised.file {
                 Some(file) => Place::File(file),
-                None => Place::Rule(self.coverage.source_path(rule, self.dir)),
+                None => Place::Rule(self.coverage.rule_file(rule, self.dir)),
             };
             self.record_run_error(place, raised.error);
         }
