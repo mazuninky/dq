@@ -417,3 +417,26 @@ fn a_change_of_the_schema_of_a_rule_alone_checks_every_file() {
         }
     }
 }
+
+/// The same for a schema that is in the rules only by way of a linked
+/// directory.
+#[cfg(unix)]
+#[test]
+fn a_change_of_a_schema_behind_a_linked_directory_checks_every_file() {
+    const RULE: &str = "{id: t.schema, description: d, severity: error, \
+                        match: {format: yaml, glob: 'data/**'}, check: {schema_file: s.json}}\n";
+    let repo = Repo::standard(&[("data/a.yaml", "a: 1\n")]);
+    repo.write("shared/s.yml", RULE);
+    repo.write("shared/s.json", "{\"type\": \"object\"}\n");
+    std::os::unix::fs::symlink("../../shared", repo.path(".dq/rules/shared")).expect("link");
+    repo.commit("a linked directory of rules");
+    repo.lint(&["--changed", "HEAD"]).is(0, &[]);
+
+    repo.write("shared/s.json", "{\"required\": [\"b\"]}\n");
+    repo.lint(&["--changed", "HEAD"])
+        .is(4, &["t.schema data/a.yaml:1"]);
+    repo.add();
+    for args in [&["--staged"][..], &["--changed", "HEAD"]] {
+        repo.lint(args).is(4, &["t.schema data/a.yaml:1"]);
+    }
+}

@@ -8,13 +8,43 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+## [2026.53.3] - 2026-12-31
+
 ### Added
 
 - `override` in `.dq/config.yaml` turns a single rule off or gives it another
   severity, for runs of `dq lint` over the repository.
+- `min_version` in `.dq/config.yaml`: an older dq ends with exit 6 and says which
+  version is asked for and how to get it.
+- `dq test` reads inputs in every format dq reads. It took YAML, JSON, Markdown, HCL
+  and Dockerfile only.
+
+### Changed
+
+- `dq test` reports a rule that no case has seen fire as an error, a rule file without a
+  fixture included.
+- `schema_file` is looked up beside the rule that names it, as documented. In a
+  directory of rules it was looked up in the directory given: move a schema at the top
+  of such a set beside the rules in its subdirectories, a copy for each. Where both
+  places have a file of that name, the one beside the rule counts now.
+- `dq rules add` takes the JSON schemas along that the rules name, and for `@std/NS`
+  and a single file the fixtures. `dq lint` ended with exit 5 after `dq rules add @std/openapi`.
+
+### Removed
+
+- `markdown.table-header-required` and `markdown.table-pipes-aligned`. They could never
+  fire: the Markdown reader gives every table a header and evens out its rows. A copy
+  made with `dq rules add` keeps them; delete the two files there.
 
 ### Fixed
 
+- `dq self update` works. It looked for the binary at the root of the archive, which
+  holds a directory, and ended with "Could not find the required path in the
+  archive". Releases up to 2026.53.2 have the fault themselves, so update from them
+  once through Homebrew or the install script. `--dry-run` looks for the binary in the
+  archive too, and `--to` takes a version without `v`.
+- Only the dq that `PATH` leads to brings the installed skill up to date. Any newer
+  binary did, from wherever it was started.
 - A line break in a value of `.dq/config.yaml` prints as `\x0a` in the error about it,
   not as a line of its own.
 

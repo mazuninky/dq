@@ -9,3 +9,13 @@ tests:
       See [the docs](https://example.com) for details.
     expected:
       violations: []
+  - name: a url the reader does not link is flagged
+    input: |
+      # Build
+
+      The health check is http://build_agent.internal/health on port 80.
+    expected:
+      violations:
+        - rule: markdown.no-bare-urls
+          message_contains: build_agent.internal
+          line: 3

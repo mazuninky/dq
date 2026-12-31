@@ -24,8 +24,8 @@
 //!   size cap), 5 on network errors (incl. the
 //!   `dq-checksums.txt` download), 6 when the target binary path is
 //!   read-only by the current user (with a `sudo dq self update` hint), 7 on
-//!   atomic-replace failure. `--dry-run` runs the same gate and stops before
-//!   extraction.
+//!   atomic-replace failure. `--dry-run` does all of it but the
+//!   replacement.
 
 mod checksum;
 
@@ -52,6 +52,11 @@ const USER_AGENT: &str = "dq-self-check";
 /// User-Agent `dq self update` sends on every request (the API listing and
 /// the asset download) — the value `self_update` 0.44 hard-coded for GitHub.
 const SELF_UPDATE_USER_AGENT: &str = "rust/self-update";
+/// Where the binary is in a release archive: `.github/workflows/release.yml`
+/// packs one directory, named as the archive is. `self_update` fills in the
+/// version without the `v` of the tag, and the name with the `.exe` of
+/// Windows.
+const BIN_PATH_IN_ARCHIVE: &str = "dq-{{ version }}-{{ target }}/{{ bin }}";
 /// Connect timeout of `dq self check` — ureq 2's default, kept explicit
 /// because ureq 3 has no connect timeout by default.
 const SELF_CHECK_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -280,8 +285,9 @@ pub(crate) fn version_is_newer(a: &str, b: &str) -> bool {
 
 /// Run `dq self update` — download the configured release artifact, verify
 /// its SHA-256 against the release's `dq-checksums.txt` and atomically
-/// replace the running binary. With `--dry-run`, stop after the
-/// verification and report what would be installed to `out`.
+/// replace the running binary. With `--dry-run`, stop once
+/// the binary was found in the archive and report what would be installed to
+/// `out`.
 ///
 /// Once the binary is replaced, the new one updates the installed skill
 /// ([`skill_step`]); whatever comes of that is no error of this command.
@@ -295,7 +301,8 @@ pub(crate) fn version_is_newer(a: &str, b: &str) -> bool {
 /// - [`ChecksumError`] (exit 4) when the archive fails the checksum gate;
 ///   nothing is extracted or replaced.
 /// - [`dq_core::Error::Io`] (exit 5) for network errors.
-/// - [`dq_core::Error::WriteIo`] (exit 7) for atomic-replace failures.
+/// - [`dq_core::Error::WriteIo`] (exit 7) when the binary is not in the archive or
+///   cannot be replaced.
 pub fn run_update(
     args: &SelfUpdateArgs,
     env: &Environment,
@@ -346,7 +353,7 @@ enum UpdateOutcome {
 /// installed with `--to`, may not know `dq skill`: like any other failure,
 /// that is a warning. As root in another user's home directory (`sudo dq
 /// self update`) nothing is done: the files would be root's. That user's
-/// first run of the new dq updates the skill.
+/// first run of the new dq updates the skill, if `PATH` leads to it.
 ///
 /// # Errors
 ///
@@ -433,9 +440,9 @@ fn run_gated_update(
             }
             Ok(UpdateOutcome::UpToDate)
         }
-        // The gate stops a dry run by rejecting the verified archive; that
-        // rejection is the success path.
-        (Err(_), Some(Verdict::Verified { archive, sha256 })) if dry_run => {
+        // A dry run is stopped by rejecting the binary that was found in the
+        // verified archive; that rejection is the success path.
+        (Err(_), Some(Verdict::Verified { archive, sha256 })) if lock(&gate).dry_run_done => {
             writeln!(
                 out,
                 "would install {archive} over {}",
@@ -461,6 +468,8 @@ struct GateState {
     checksums_url: Option<String>,
     /// The gate's decision; `None` until the archive was downloaded.
     verdict: Option<Verdict>,
+    /// A dry run came as far as it goes: the binary was in the archive.
+    dry_run_done: bool,
 }
 
 /// The checksum gate's decision on a downloaded archive.
@@ -476,10 +485,10 @@ enum Verdict {
     Failed(anyhow::Error),
 }
 
-/// Reason the gate hands `self_update` to stop a dry run after a
-/// successful verification. Never shown: [`run_gated_update`] turns it
+/// Reason handed to `self_update` to stop a dry run once the binary is
+/// extracted. Never shown: [`run_gated_update`] turns it
 /// into the dry-run report.
-const DRY_RUN_STOP: &str = "dry run: verified, not installing";
+const DRY_RUN_STOP: &str = "dry run: found, not installing";
 
 /// Cap on the size of `dq-checksums.txt` (one short line per target).
 const CHECKSUMS_MAX_BYTES: u64 = 64 * 1024;
@@ -495,9 +504,10 @@ fn lock(gate: &Mutex<GateState>) -> MutexGuard<'_, GateState> {
 /// sidecar is never taken for the archive) and records where the release's
 /// `dq-checksums.txt` lives. The `verify_archive` hook runs after the
 /// download and before extraction: it fetches `dq-checksums.txt`, checks the
-/// archive against it and records the verdict in `gate`. A refusal — or a
-/// successful verification under `dry_run` — aborts the update with nothing
-/// extracted.
+/// archive against it and records the verdict in `gate`. A refusal aborts the
+/// update with nothing extracted. Under `dry_run` the `verify_binary` hook,
+/// which runs when the binary was found in the archive and extracted next to
+/// it, aborts it before anything is replaced.
 fn install_checksum_gate(
     builder: &mut self_update::backends::github::UpdateBuilder,
     gate: &Arc<Mutex<GateState>>,
@@ -517,9 +527,6 @@ fn install_checksum_gate(
         let checksums_url = lock(&hook_gate).checksums_url.clone();
         let verdict = archive_verdict(archive_path, checksums_url.as_deref());
         let result = match &verdict {
-            Verdict::Verified { .. } if dry_run => Err(
-                self_update::errors::Error::archive_verification_rejected(DRY_RUN_STOP),
-            ),
             Verdict::Verified { .. } => Ok(()),
             Verdict::Refused(refusal) => Err(
                 self_update::errors::Error::archive_verification_rejected(refusal.to_string()),
@@ -531,6 +538,15 @@ fn install_checksum_gate(
         lock(&hook_gate).verdict = Some(verdict);
         result
     });
+    if dry_run {
+        let stop_gate = Arc::clone(gate);
+        builder.verify_binary(move |_| {
+            lock(&stop_gate).dry_run_done = true;
+            Err(self_update::errors::Error::verification_rejected(
+                DRY_RUN_STOP,
+            ))
+        });
+    }
 }
 
 /// The release archive for `target`: `self_update`'s own matching
@@ -653,7 +669,8 @@ fn fetch_checksums(url: &str) -> Result<Vec<u8>, ChecksumsFetchError> {
 }
 
 /// The GitHub-backend builder `dq self update` runs, pinned to `tag` when
-/// `--to` was given. Split out of [`run_update`] so the request shape can be
+/// `--to` was given, with or without the `v` that every release tag starts
+/// with. Split out of [`run_update`] so the request shape can be
 /// checked against a local server without replacing the running binary.
 fn update_builder(tag: Option<&str>) -> self_update::backends::github::UpdateBuilder {
     let mut builder = self_update::backends::github::Update::configure();
@@ -661,6 +678,7 @@ fn update_builder(tag: Option<&str>) -> self_update::backends::github::UpdateBui
         .repo_owner(GITHUB_REPO_OWNER)
         .repo_name(GITHUB_REPO_NAME)
         .bin_name("dq")
+        .bin_path_in_archive(BIN_PATH_IN_ARCHIVE)
         .current_version(env!("CARGO_PKG_VERSION"))
         .target(self_update::get_target())
         .show_download_progress(false)
@@ -672,7 +690,8 @@ fn update_builder(tag: Option<&str>) -> self_update::backends::github::UpdateBui
             SELF_UPDATE_USER_AGENT,
         );
     if let Some(tag) = tag {
-        builder.release_tag(tag);
+        let v = if tag.starts_with('v') { "" } else { "v" };
+        builder.release_tag(format!("{v}{tag}"));
     }
     builder
 }
@@ -944,7 +963,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // `run_update` and the live-API smoke test for `run_check` are gated
+    // The real update and the live-API smoke test for `run_check` are gated
     // behind `#[ignore]` because they hit the network (api.github.com and
     // the release artifact host). They are NOT part of the default test
     // run — opt in with `cargo test --package dq-cli -- --ignored self_cmd`.
@@ -963,9 +982,10 @@ mod tests {
     // `ensure_writable_install_dir` helper is covered indirectly by the
     // integration test below. The checksum gate is driven end to end through
     // [`run_gated_update`] (the `gated_release` tests): every refusal stops
-    // before extraction, and the dry run stops after verification, so no
+    // before extraction, and the dry run stops after it, so no
     // binary is replaced; a successful replacement is of a stand-in binary.
-    // Still untested: `run_update` itself (`current_exe`).
+    // Still untested: `run_update` itself (`current_exe`). The real releases
+    // are tried by `a_copy_of_this_binary_is_updated_from_real_github_releases`.
     // ---------------------------------------------------------------------
 
     /// Minimal one-shot HTTP server backed by a `TcpListener`. Reads the
@@ -1344,15 +1364,95 @@ mod tests {
         (dir, path)
     }
 
+    /// `entry` of `dir` as a release archive, and its `dq-checksums.txt`.
+    fn pack(dir: &std::path::Path, entry: &str) -> (Vec<u8>, String) {
+        let tar = std::process::Command::new("tar")
+            .args(["-czf", "archive.tar.gz", entry])
+            // No `._dq` beside it on macOS.
+            .env("COPYFILE_DISABLE", "1")
+            .current_dir(dir)
+            .status()
+            .expect("run tar");
+        assert!(tar.success());
+        let archive = std::fs::read(dir.join("archive.tar.gz")).expect("archive");
+        let target = self_update::get_target();
+        let sums = format!("{}  dq-99999.0.0-{target}.tar.gz\n", sha256_hex(&archive));
+        (archive, sums)
+    }
+
+    /// The directory `release.yml` packs everything in.
+    fn release_dir() -> String {
+        format!("dq-99999.0.0-{}", self_update::get_target())
+    }
+
+    /// [`pack`], of a dq that is no program, in the directory `dir`.
+    fn pack_dq_in(dir: &str) -> (Vec<u8>, String) {
+        let built = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(built.path().join(dir)).expect("mkdir");
+        let name = format!("dq{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(built.path().join(dir).join(name), "the new dq").expect("write");
+        pack(built.path(), dir)
+    }
+
+    /// An archive that holds the binary elsewhere: the update fails, and a
+    /// dry run says so before it does.
+    #[test]
+    fn an_archive_of_another_layout_is_a_failure_that_names_the_path() {
+        for dry_run in [false, true] {
+            let (archive, sums) = pack_dq_in("elsewhere");
+            let (mut builder, _) = gated_release(&archive, Sums::Served(&sums));
+            let (_dir, installed) = installed_binary();
+            builder.bin_install_path(&installed);
+            let mut out: Vec<u8> = Vec::new();
+            let err = run_gated_update(&mut builder, dry_run, &installed, &mut out)
+                .expect_err("no dq where it should be");
+            assert_eq!(
+                crate::exit_code::exit_code_for_error(&err),
+                crate::exit_code::WRITE_FAILED,
+                "{err:#}"
+            );
+            let path = format!("{}/dq{}", release_dir(), std::env::consts::EXE_SUFFIX);
+            let text = format!("{err:#}");
+            assert!(text.contains(&path), "names {path}: {text}");
+            assert!(out.is_empty(), "nothing on stdout: {out:?}");
+            assert_eq!(std::fs::read(&installed).expect("read"), b"installed");
+        }
+    }
+
+    /// `--to` takes a version with and without the `v` of the tag.
+    #[test]
+    fn a_version_without_v_asks_for_the_same_tag() {
+        for version in ["v2026.53.1", "2026.53.1"] {
+            let path = "/repos/mazuninky/dq/releases/tags/v2026.53.1";
+            let (url, request) =
+                spawn_one_shot_http_at(path, http_response("404 Not Found", &[], "{}"));
+            let mut builder = update_builder(Some(version));
+            builder
+                .api_base_url(url.strip_suffix(path).expect("the path"))
+                .no_confirm(true);
+            builder
+                .build()
+                .expect("builder is valid")
+                .update()
+                .expect_err("404");
+            let raw = String::from_utf8(request.join().expect("thread")).expect("ASCII");
+            assert!(
+                raw.starts_with(&format!("GET {path} ")),
+                "{version}: {raw:?}"
+            );
+        }
+    }
+
     #[test]
     fn dry_run_verifies_and_reports_without_replacing() {
-        let sha = checksum::sha256_hex(b"archive bytes");
+        let (archive, _) = pack_dq_in(&release_dir());
+        let sha = checksum::sha256_hex(&archive);
         let target = self_update::get_target();
         let sums = format!(
             "{zero}  dq-99999.0.0-other-target.tar.gz\n{sha}  dq-99999.0.0-{target}.tar.gz\n",
             zero = "0".repeat(64),
         );
-        let (mut builder, archive_name) = gated_release("archive bytes", Sums::Served(&sums));
+        let (mut builder, archive_name) = gated_release(&archive, Sums::Served(&sums));
         let (_dir, installed) = installed_binary();
         builder.bin_install_path(&installed);
         let mut out: Vec<u8> = Vec::new();
@@ -1621,21 +1721,10 @@ mod tests {
     fn after_a_replacement_the_new_binary_updates_the_skill() {
         let (_home, env, _dir) = home_with_skill();
         let built = tempfile::tempdir().expect("tempdir");
-        script(&built.path().join("dq"), "echo noise; exit 0");
-        let tar = std::process::Command::new("tar")
-            .args(["-czf", "archive.tar.gz", "dq"])
-            // No `._dq` beside it on macOS.
-            .env("COPYFILE_DISABLE", "1")
-            .current_dir(built.path())
-            .status()
-            .expect("run tar");
-        assert!(tar.success());
-        let archive = std::fs::read(built.path().join("archive.tar.gz")).expect("archive");
-        let sums = format!(
-            "{}  dq-99999.0.0-{}.tar.gz\n",
-            sha256_hex(&archive),
-            self_update::get_target()
-        );
+        let name = release_dir();
+        std::fs::create_dir(built.path().join(&name)).expect("mkdir");
+        script(&built.path().join(&name).join("dq"), "echo noise; exit 0");
+        let (archive, sums) = pack(built.path(), &name);
         let (mut builder, _) = gated_release(&archive, Sums::Served(&sums));
         let (dir, installed) = installed_binary();
         builder.bin_install_path(&installed);
@@ -1648,6 +1737,79 @@ mod tests {
             (String::new(), String::new())
         );
         assert_eq!(ran(dir.path()), "skill update --quiet\n");
+    }
+
+    /// The archive is the one the packing step of `release.yml` makes, run
+    /// here on stand-ins: when its layout and [`BIN_PATH_IN_ARCHIVE`] part,
+    /// no released dq could update itself.
+    #[test]
+    #[cfg(unix)]
+    fn the_binary_is_found_where_the_release_workflow_packs_it() {
+        let workflow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.github/workflows/release.yml");
+        let text = std::fs::read(&workflow).expect("read release.yml");
+        let document = dq_core::by_name("yaml")
+            .expect("registered")
+            .parse(&text)
+            .expect("release.yml is YAML");
+        let mut json: Vec<u8> = Vec::new();
+        dq_core::by_name("json")
+            .expect("registered")
+            .write(&document, &mut json)
+            .expect("as JSON");
+        let workflow: serde_json::Value = serde_json::from_slice(&json).expect("JSON");
+        let build = &workflow["jobs"]["build"];
+        let targets = build["strategy"]["matrix"]["include"]
+            .as_array()
+            .expect("a matrix");
+        assert!(!targets.is_empty());
+        for target in targets {
+            // What the step below is run for.
+            assert_eq!(target["archive"], "tar.gz", "{target}");
+            assert_eq!(target["bin"], "dq", "{target}");
+        }
+        let pack = build["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .find(|step| step["name"] == "Package (tar.gz)")
+            .and_then(|step| step["run"].as_str())
+            .expect("the step that packs the archive");
+
+        let target = self_update::get_target();
+        let checkout = tempfile::tempdir().expect("tempdir");
+        for (path, content) in [
+            (format!("target/{target}/release/dq"), "the new dq"),
+            ("LICENSE".to_owned(), "license"),
+            ("README.md".to_owned(), "readme"),
+            ("dist/_docs/man/dq.1".to_owned(), "man"),
+            ("dist/_docs/completions/dq.bash".to_owned(), "completions"),
+        ] {
+            let path = checkout.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, content).expect("write");
+        }
+        let packed = std::process::Command::new("bash")
+            .args(["-c", pack])
+            .env("VERSION", "99999.0.0")
+            .env("TARGET", target)
+            .env("BIN", "dq")
+            .env("COPYFILE_DISABLE", "1")
+            .current_dir(checkout.path())
+            .output()
+            .expect("run bash");
+        let name = format!("dq-99999.0.0-{target}.tar.gz");
+        let archive = std::fs::read(checkout.path().join("dist").join(&name))
+            .unwrap_or_else(|err| panic!("no {name}: {err}; the step said {packed:?}"));
+
+        let sums = format!("{}  {name}\n", sha256_hex(&archive));
+        let (mut builder, _) = gated_release(&archive, Sums::Served(&sums));
+        let (_dir, installed) = installed_binary();
+        builder.bin_install_path(&installed);
+        let outcome = run_gated_update(&mut builder, false, &installed, &mut Vec::new())
+            .expect("the binary is where the code looks for it");
+        assert_eq!(outcome, UpdateOutcome::Replaced);
+        assert_eq!(std::fs::read(&installed).expect("read"), b"the new dq");
     }
 
     /// Whatever the new binary comes to, the update went well: its first
@@ -2038,6 +2200,40 @@ mod tests {
             buf.is_empty(),
             "no output should be written on 404; got: {buf:?}",
         );
+    }
+
+    /// The real releases, to be run by hand before a new one: a copy of this
+    /// test binary is replaced by the latest dq, and that one by the dq of a
+    /// tag. Nothing outside a temporary directory is written.
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "downloads two releases from github.com — opt-in via `cargo test -- --ignored`"]
+    fn a_copy_of_this_binary_is_updated_from_real_github_releases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let installed = dir.path().join("dq");
+        std::fs::copy(std::env::current_exe().expect("own path"), &installed).expect("copy");
+        for tag in [None, Some("v2026.53.1")] {
+            let mut builder = update_builder(tag);
+            builder
+                // Older than any release, so that the latest is always newer.
+                .current_version("0.0.0")
+                .bin_install_path(&installed)
+                .no_confirm(true);
+            let outcome = run_gated_update(&mut builder, false, &installed, &mut Vec::new())
+                .unwrap_or_else(|err| panic!("{tag:?}: {err:#}"));
+            assert_eq!(outcome, UpdateOutcome::Replaced, "{tag:?}");
+            let output = std::process::Command::new(&installed)
+                .arg("--version")
+                .env("HOME", dir.path())
+                .output()
+                .expect("run the installed dq");
+            let said = String::from_utf8(output.stdout).expect("UTF-8");
+            let version = said.trim_end().strip_prefix("dq ").expect("a version");
+            match tag {
+                Some(tag) => assert_eq!(format!("v{version}"), tag),
+                None => assert!(version_is_newer(version, "2026.53.1"), "{version}"),
+            }
+        }
     }
 
     #[test]

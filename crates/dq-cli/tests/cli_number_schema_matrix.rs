@@ -1158,17 +1158,16 @@ fn a_divisor_below_f64_shows_the_rule_author_only_what_they_wrote() {
 }
 
 /// `dq test` reads each fixture input with dq's reader for its format: a
-/// YAML stream of several documents is an error naming the count, and TOML
-/// is still not a fixture format. Both are errored cases (exit 4), the
-/// others in the file still run.
+/// YAML stream of several documents is an error naming the count, an errored
+/// case (exit 4), and the others in the file, a TOML one among them, still run.
 #[test]
-fn dq_test_errors_on_a_yaml_stream_and_a_toml_input() {
+fn dq_test_errors_on_a_yaml_stream_and_runs_a_toml_input() {
     let rule = "id: t.nan\ndescription: x\nseverity: error\nmatch: { format: [yaml, toml] }\n\
                 check:\n  jq: 'select(.x | isnan) | .x'\n  message: 'x is {{ . }}'\n";
     let cases = "tests:\n  - name: stream\n    input: |\n      x: 1\n      ---\n      \
                  x: .nan\n    expected:\n      violations: []\n  - name: toml\n    \
                  format: toml\n    input: |\n      x = nan\n    expected:\n      \
-                 violations: []\n  - name: nan\n    input: |\n      x: .NaN\n    expected:\n      \
+                 violations:\n        - rule: t.nan\n  - name: nan\n    input: |\n      x: .NaN\n    expected:\n      \
                  violations:\n        - rule: t.nan\n          message_contains: \"x is .nan\"\n";
     let dir = dir_with(&[("r/nan.yml", rule), ("r/nan.test.yml", cases)]);
     let (code, stdout, stderr) = run_in(dir.path(), &["test", "r"]);
@@ -1178,12 +1177,10 @@ fn dq_test_errors_on_a_yaml_stream_and_a_toml_input() {
             4,
             "ERROR r/nan.test.yml: stream (yaml parse error: a fixture input holds one document, \
              this one holds 2)\n\
-             ERROR r/nan.test.yml: toml (format not yet supported in test runner: toml \
-             (supported: yaml, json, markdown, hcl, dockerfile; add it to SUPPORTED in \
-             test_runner::parse_input if dq_core::by_name reads it))\n\
+             ok r/nan.test.yml: toml\n\
              ok r/nan.test.yml: nan\n\
-             summary: 1 passed, 0 failed, 2 errored, 3 total\n",
-            "lint reported 2 error-severity diagnostic(s)\n"
+             summary: 2 passed, 0 failed, 1 errored, 3 total\n",
+            "lint reported 1 error-severity diagnostic(s)\n"
         )
     );
 }

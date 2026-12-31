@@ -55,7 +55,7 @@ pub use over_files::{FileFacts, MissingFacts, RunError, RunEvaluation, RunFacts,
 pub use rule::{
     Check, CollectSource, Rule, RuleCheck, RuleException, RuleFix, RuleLoc, RuleMatch, SchemaNotes,
 };
-pub use ruleset::{RuleSet, RuleSource};
+pub use ruleset::{FoundSchema, RuleSet, RuleSource};
 pub use test_runner::{
     ExpectedOutcome, ExpectedViolation, RuleTestCase, RuleTestFile, RuleTestInput, RuleTester,
     TestOutcome,

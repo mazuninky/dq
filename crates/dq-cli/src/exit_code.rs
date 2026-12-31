@@ -119,6 +119,11 @@ pub fn exit_code_for_error(err: &anyhow::Error) -> i32 {
     if err.downcast_ref::<LintWarnStrict>().is_some() {
         return GENERIC;
     }
+    // The config of the rules is fine, and this dq is too old for it: the
+    // caller has to run another one.
+    if let Some(ConfigError::OldDq { .. }) = err.downcast_ref::<ConfigError>() {
+        return INVALID_INPUT;
+    }
     // A rule raised, ran on no file, or excepts what is not there; the config
     // of the rules says what is not so: the family of a rule that does not
     // compile.

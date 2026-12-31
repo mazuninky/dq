@@ -389,6 +389,7 @@ mod links {
             ("rules/a.yml", FIRES),
             ("rules/a.test.yml", FIXTURE),
             ("rules/set/b.yml", &fires("t.set")),
+            ("rules/set/b.test.yml", &FIXTURE.replace("t.fires", "t.set")),
         ]);
         scratch.link("..", "rules/set/up");
         scratch.link(".", "rules/set/here");
@@ -407,7 +408,8 @@ mod links {
             (run.code, run.stdout.as_str()),
             (
                 0,
-                "ok rules/set/up/a.test.yml: thing\nsummary: 1 passed, 0 failed, 0 errored, 1 total\n"
+                "ok rules/set/b.test.yml: thing\nok rules/set/up/a.test.yml: thing\n\
+                 summary: 2 passed, 0 failed, 0 errored, 2 total\n"
             )
         );
     }
@@ -444,7 +446,8 @@ mod links {
              FAIL set/b/r.test.yml: thing\n  \
                missing: rule=t.fires\n  \
                extra: rule=t.other message=\"is a thing\" line=1\n\
-             summary: 1 passed, 1 failed, 0 errored, 2 total\n"
+             ERROR set/b/r.yml: rule t.other has no case that expects a finding\n\
+             summary: 1 passed, 1 failed, 1 errored, 3 total\n"
         );
         assert_eq!(run.code, 4);
         // A linked rule beside its linked fixture.
@@ -1242,8 +1245,6 @@ mod links {
                 scratch.link("../out/00", "set/next");
                 ids.reverse();
             }
-            // The base of a `schema_file` is the directory of the run.
-            scratch.write("set/s.json", "{\"type\": \"string\"}");
             let run = scratch.run(&["test", "set"]);
             assert_eq!(
                 (run.code, run.stdout.lines().last(), run.stderr.as_str()),
@@ -1257,8 +1258,16 @@ mod links {
             assert_eq!(found(&scratch, &LINT_SET), ids, "{dir}");
             for flags in [&[][..], &["--symlink", "--force"]] {
                 let run = scratch.run(&[&["rules", "add", "set"], flags].concat());
-                assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{dir}");
-                scratch.write(".dq/rules/s.json", "{\"type\": \"string\"}");
+                assert_eq!(run.code, 0, "{dir}: {}", run.stderr);
+                // Under `--symlink` each of the 60 schemas is copied, and said
+                // to be; nothing else is said.
+                let schemas = if flags.is_empty() { 0 } else { 60 };
+                assert_eq!(run.stderr.lines().count(), schemas, "{}", run.stderr);
+                assert!(
+                    run.stderr.lines().all(|line| line.contains("schema file")),
+                    "{}",
+                    run.stderr
+                );
                 assert_eq!(found(&scratch, &["lint", "thing.yaml"]), ids, "{dir}");
             }
         }

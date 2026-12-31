@@ -104,12 +104,15 @@ fn a_path_that_implies_no_format_takes_the_first_of_match_format() {
     let rules = stream(&[rule("t.json", "json", ""), rule("t.yaml", "yaml", "")]);
     let got = run_cases(
         &rules,
-        &[case(
-            "path: deploy/Thingfile, input: '{\"name\": \"\"}'",
-            &["t.json"],
-        )],
+        &[
+            case(
+                "path: deploy/Thingfile, input: '{\"name\": \"\"}'",
+                &["t.json"],
+            ),
+            case("path: a.yaml, input: '{\"name\": \"\"}'", &["t.yaml"]),
+        ],
     );
-    assert_eq!(got, ["pass"]);
+    assert_eq!(got, ["pass", "pass"]);
 }
 
 #[test]
@@ -121,6 +124,7 @@ fn a_path_with_a_format_no_rule_takes_is_an_error_and_no_path_is_not() {
             case("path: Dockerfile, input: 'FROM a:1'", &[]),
             case("path: a.yaml, format: json, input: '{}'", &[]),
             case("format: json, input: '{\"name\": \"\"}'", &[]),
+            case(EMPTY_NAME, &["t.yaml"]),
         ],
     );
     assert_eq!(
@@ -128,6 +132,7 @@ fn a_path_with_a_format_no_rule_takes_is_an_error_and_no_path_is_not() {
         [
             tests_nothing("dockerfile", "yaml"),
             tests_nothing("json", "yaml"),
+            "pass".to_owned(),
             "pass".to_owned()
         ]
     );
@@ -266,7 +271,17 @@ fn a_nested_schema_in_a_list_keeps_the_literals_of_its_numbers() {
         list(&[rule("t.other", "yaml", ""), composite.clone()]),
         stream(&[rule("t.other", "yaml", ""), list(&[composite])]),
     ] {
-        assert_eq!(outcomes(&rules, &cases), ["pass", "pass"], "{rules}");
+        let mut cases = cases.to_vec();
+        if rules.contains("t.other") {
+            cases.push(
+                r#"name: other, input: '{name: "", items: []}', expected: { violations: [{ rule: t.other }] }"#,
+            );
+        }
+        assert_eq!(
+            outcomes(&rules, &cases),
+            vec!["pass"; cases.len()],
+            "{rules}"
+        );
     }
 }
 
@@ -282,18 +297,24 @@ fn a_glob_needs_no_path_in_a_format_no_rule_takes() {
          extract: '{EXTRACT}'\n  message: outer\n  nested:\n{inner}"
     );
     let foreign = case("format: json, input: '{}'", &[]);
+    let fires = |ids: &[&str]| case(&format!("path: k8s/a.yaml, {EMPTY_NAME}"), ids);
+    let item_fires = case(
+        "path: k8s/a.yaml, input: 'items: [\"name: \\\"\\\"\"]'",
+        &["t.inner"],
+    );
     let got: Vec<(&str, Vec<String>)> = [
-        ("one globbed rule", globbed("t.one")),
+        ("one globbed rule", globbed("t.one"), fires(&["t.one"])),
         (
             "two globbed rules",
             list(&[globbed("t.one"), globbed("t.two")]),
+            fires(&["t.one", "t.two"]),
         ),
-        ("a nested glob", nested),
+        ("a nested glob", nested, item_fires),
     ]
     .into_iter()
-    .map(|(what, rules)| (what, run_cases(&rules, std::slice::from_ref(&foreign))))
+    .map(|(what, rules, fires)| (what, run_cases(&rules, &[foreign.clone(), fires])))
     .collect();
-    let pass = || vec!["pass".to_owned()];
+    let pass = || vec!["pass".to_owned(), "pass".to_owned()];
     assert_eq!(
         got,
         [
@@ -312,13 +333,15 @@ fn a_format_no_rule_takes_is_refused_before_the_input_of_a_path_is_read() {
         &[
             case("path: Dockerfile, input: 'kind: Pod'", &[]),
             case("path: a.toml, input: 'a = 1'", &[]),
+            case("path: a.yaml, input: '{\"name\": \"\"}'", &["t.yaml"]),
         ],
     );
     assert_eq!(
         got,
         [
             tests_nothing("dockerfile", "yaml"),
-            tests_nothing("toml", "yaml")
+            tests_nothing("toml", "yaml"),
+            "pass".to_owned()
         ]
     );
 }
@@ -326,9 +349,15 @@ fn a_format_no_rule_takes_is_refused_before_the_input_of_a_path_is_read() {
 #[test]
 fn a_broken_input_in_a_format_a_rule_takes_reports_its_parse_error() {
     let rules = rule("t.json", "json", "");
-    let got = run_cases(&rules, &[case("path: a.json, input: '{'", &[])]);
+    let got = run_cases(
+        &rules,
+        &[
+            case("path: a.json, input: '{'", &[]),
+            case("path: b.json, input: '{\"name\": \"\"}'", &["t.json"]),
+        ],
+    );
     assert!(
-        got.len() == 1 && got[0].starts_with("json parse error: "),
+        got.len() == 2 && got[0].starts_with("json parse error: ") && got[1] == "pass",
         "{got:?}"
     );
 }

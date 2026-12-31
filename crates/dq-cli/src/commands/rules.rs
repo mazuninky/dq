@@ -3,10 +3,14 @@
 //! `list` walks every `@std/<ns>` ruleset plus `<cwd>/.dq/rules/` (if
 //! present) and emits a JSON-shaped array through the configured reporter.
 //!
-//! `add @std/<ns>` materialises the embedded per-file rule YAML under
-//! `./.dq/rules/<ns>/`. `--symlink` swaps the copy for a Unix symlink (and
-//! falls back to copy on Windows with a warning); `--force` overwrites
-//! existing destination files.
+//! `add @std/<ns>` materialises the embedded per-file rule YAML, its fixtures
+//! and the schemas its rules name under `./.dq/rules/<ns>/`. `--symlink` swaps
+//! the copy for a Unix symlink (and falls back to copy on Windows with a
+//! warning); `--force` overwrites existing destination files.
+//!
+//! `add PATH` takes along the schemas the rules name. They are copied under
+//! `--symlink` too: a rule refuses a schema that a link has outside its
+//! directory, so a set of links would not load.
 //!
 //! `add` follows `.dq` and `.dq/rules` where they are links to directories,
 //! and no link under `.dq/rules`: one in the way of a file counts as an
@@ -31,7 +35,7 @@ use std::path::{Path, PathBuf};
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use dq_exec::rule_dir::{self, WalkedFile};
-use dq_exec::{RuleSet, RuleSource};
+use dq_exec::{FoundSchema, RuleSet, RuleSource};
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::cli::{RulesAddArgs, RulesListArgs};
@@ -119,11 +123,13 @@ pub fn run_list(
 /// # Errors
 ///
 /// - `InvalidInput` (exit 6) for unknown `@std/<ns>` namespaces, for a source
-///   whose name makes no directory of its own under `.dq/rules`, for
+///   whose name makes no directory of its own under `.dq/rules`, for a
+///   `schema_file` with a `..` in it, for
 ///   destination collisions (without `--force`), and for a source that is the
 ///   destination, inside it or around it. Nothing is written then.
 /// - `dq_exec::ExecError` for a `.dq` or `.dq/rules` that cannot be resolved
-///   or is no directory, and for a source directory that does not load.
+///   or is no directory, for a source directory that does not load, and for
+///   a schema its rules name that is not there or that they may not name.
 /// - `dq_core::Error::Io` (exit 5) when the source cannot be read, or what is
 ///   at the destination not looked at.
 /// - `dq_core::Error::WriteIo` (exit 7) when a file or a directory cannot be
@@ -148,8 +154,13 @@ fn run_add_in_cwd(args: &RulesAddArgs, cwd: &Utf8Path) -> anyhow::Result<()> {
             ))
         })?;
         let dest = ruleset_dir(&rules_dir, name, Utf8Path::new(&args.ruleset))?;
-        let files: Vec<NewFile> = files
+        // Without its fixtures `dq test` has nothing to test the copy with, and
+        // without its schemas a rule does not load. They come first: a failure
+        // half way leaves no rule without its schema.
+        let files: Vec<NewFile> = dq_lint::std_schema_files(name)
             .iter()
+            .chain(files)
+            .chain(dq_lint::std_test_files(name).unwrap_or_default())
             .map(|(name, text)| NewFile {
                 target: dest.join(name),
                 from: Origin::Embedded(text),
@@ -177,19 +188,29 @@ fn run_add_in_cwd(args: &RulesAddArgs, cwd: &Utf8Path) -> anyhow::Result<()> {
     let source = fs::canonicalize(&candidate).map_err(|err| io_error(&candidate, err))?;
     // The destination namespace is the path's file stem (file case) or
     // directory name (dir case).
-    let (dest, files) = if candidate.is_file() {
+    let (dest, mut files, rules) = if candidate.is_file() {
         // Text, as a rule is.
         fs::read_to_string(&candidate).map_err(|source| io_error(&candidate, source))?;
         let name = candidate.file_stem().unwrap_or("local");
         let dest = ruleset_dir(&rules_dir, name, &candidate)?;
-        let file = NewFile {
-            target: dest.join(candidate.file_name().unwrap_or("rules.yml")),
+        let new_file = |path: &Utf8Path, real: PathBuf| NewFile {
+            target: dest.join(path.file_name().unwrap_or("rules.yml")),
             from: Origin::File {
-                found: candidate.as_std_path().to_path_buf(),
-                real: source.clone(),
+                found: path.as_std_path().to_path_buf(),
+                real,
+                is_schema: false,
             },
         };
-        (dest, vec![file])
+        let mut files = vec![new_file(&candidate, source.clone())];
+        // Without it `dq test` has nothing to test the rule with.
+        if let Some(fixture) = rule_dir::fixture_path(&candidate)
+            && (fixture.is_file() || fixture.is_symlink())
+        {
+            let real = fs::canonicalize(&fixture).map_err(|err| io_error(&fixture, err))?;
+            files.push(new_file(&fixture, real));
+        }
+        // One that does not load is added as it is, and `dq lint` says why.
+        (dest, files, RuleSet::from_path(&candidate).ok())
     } else {
         // Directory: copy every entry that matches the rule-file extension
         // allow-list. We reuse `RuleSet::from_walk` for parsing-only
@@ -199,10 +220,19 @@ fn run_add_in_cwd(args: &RulesAddArgs, cwd: &Utf8Path) -> anyhow::Result<()> {
         let dest = ruleset_dir(&rules_dir, name, &candidate)?;
         let walked = rule_dir::files_under(&candidate, rule_dir::DanglingLinks::Refuse)
             .map_err(anyhow::Error::new)?;
-        let _validated = RuleSet::from_walk(&candidate, &walked).map_err(error_from(cwd, cwd))?;
+        let rules = RuleSet::from_walk(&candidate, &walked).map_err(error_from(cwd, cwd))?;
         let files = directory_files(&candidate, walked, &dest)?;
-        (dest, files)
+        (dest, files, Some(rules))
     };
+    if let Some(rules) = rules {
+        let base = if candidate.is_file() {
+            candidate.parent().unwrap_or(&candidate)
+        } else {
+            &candidate
+        };
+        let schemas = rules.find_schema_files().map_err(error_from(cwd, cwd))?;
+        add_schemas(&mut files, schemas, base, &dest)?;
+    }
     rule_dir::project_dir(cwd).map_err(anyhow::Error::new)?;
     ensure_inside(&rules_dir, &dest, &files)?;
     ensure_apart(&candidate, &source, &dest, &files)?;
@@ -276,6 +306,8 @@ enum Origin {
         /// The file itself, by an absolute path without a link: that is what
         /// is copied, or what the link leads to.
         real: PathBuf,
+        /// Whether a rule names it as its schema: it is always copied then.
+        is_schema: bool,
     },
 }
 
@@ -346,10 +378,67 @@ fn directory_files(
             from: Origin::File {
                 real: real.clone(),
                 found: file.location.clone(),
+                is_schema: false,
             },
         });
     }
     Ok(files)
+}
+
+/// Add `schemas`, which rules under `base` name, to the `files` for `dest`:
+/// each where the rule looks for it there, once. They come before the rest, so
+/// that a failure half way leaves no rule without its schema.
+///
+/// # Errors
+///
+/// `InvalidInput` for a path with a `..`: what is before it need not be there
+/// in `dest`.
+fn add_schemas(
+    files: &mut Vec<NewFile>,
+    schemas: Vec<FoundSchema>,
+    base: &Utf8Path,
+    dest: &Utf8Path,
+) -> anyhow::Result<()> {
+    let mut targets: HashSet<Utf8PathBuf> = files.iter().map(|file| file.target.clone()).collect();
+    // `Rule::file` has no `./` before it.
+    let base = base.strip_prefix(".").unwrap_or(base);
+    let mut added = Vec::new();
+    for schema in schemas {
+        let FoundSchema {
+            rule_file,
+            name,
+            path,
+            real,
+        } = schema;
+        let refused = |why: &str| {
+            anyhow::Error::new(InvalidInput::new(format!(
+                "cannot add {rule_file}: its schema_file '{name}' {why}"
+            )))
+        };
+        let mut target = match rule_file.strip_prefix(base) {
+            Ok(rule) => dest.join(rule.parent().unwrap_or(Utf8Path::new(""))),
+            Err(_) => return Err(refused("is not in what is added")),
+        };
+        for part in name.components() {
+            match part {
+                Utf8Component::CurDir => {}
+                Utf8Component::Normal(part) => target.push(part),
+                _ => return Err(refused("has a '..' in it")),
+            }
+        }
+        if targets.insert(target.clone()) {
+            added.push(NewFile {
+                target,
+                from: Origin::File {
+                    found: path.into_std_path_buf(),
+                    real: real.into_std_path_buf(),
+                    is_schema: true,
+                },
+            });
+        }
+    }
+    files.splice(0..0, added);
+    Ok(())
 }
 
 /// Refuse to add `source` to `dest` where the one, links followed, is the
@@ -378,7 +467,7 @@ fn ensure_apart(
         return Err(refused());
     }
     for file in files {
-        let Origin::File { found, real } = &file.from else {
+        let Origin::File { found, real, .. } = &file.from else {
             continue;
         };
         let target = own_path(file.target.as_std_path());
@@ -425,6 +514,10 @@ fn link_chain(path: &Path) -> Vec<PathBuf> {
 /// looked at. What else is there stays.
 fn materialise(dest: &Utf8Path, files: &[NewFile], args: &RulesAddArgs) -> anyhow::Result<()> {
     let links = links_in_the_way(dest, files, args.force)?;
+    let is_embedded = |file: &NewFile| matches!(file.from, Origin::Embedded(_));
+    if args.symlink && files.iter().any(is_embedded) {
+        tracing::warn!("--symlink ignored for embedded @std/* source; copying instead");
+    }
     let contents = files
         .iter()
         .map(|file| contents(file, args.symlink))
@@ -455,28 +548,32 @@ enum Contents {
 /// `symlink` gives a link on Unix with an on-disk source. In every other case
 /// (embedded `@std/*` source on any platform, or non-Unix platform with any
 /// source) there is none to make: the user asked for one and is warned that a
-/// copy takes its place.
+/// copy takes its place, for `@std/*` by the caller.
 fn contents(file: &NewFile, symlink: bool) -> anyhow::Result<Contents> {
     match &file.from {
-        Origin::Embedded(text) => {
-            if symlink {
-                tracing::warn!(
-                    target = %file.target,
-                    "--symlink ignored for embedded @std/* source; copying instead"
-                );
-            }
-            Ok(Contents::Bytes {
-                bytes: Cow::Borrowed(text.as_bytes()),
-                permissions: None,
-            })
-        }
+        Origin::Embedded(text) => Ok(Contents::Bytes {
+            bytes: Cow::Borrowed(text.as_bytes()),
+            permissions: None,
+        }),
         #[cfg(unix)]
-        Origin::File { real, .. } if symlink => {
+        Origin::File {
+            real,
+            is_schema: false,
+            ..
+        } if symlink => {
             fs::File::open(real).map_err(|source| std_io_error(real, source))?;
             Ok(Contents::LinkTo(real.clone()))
         }
-        Origin::File { real, .. } => {
-            if symlink {
+        Origin::File {
+            real, is_schema, ..
+        } => {
+            if symlink && *is_schema {
+                tracing::warn!(
+                    target = %file.target,
+                    "--symlink ignored for a schema file, which a rule reads only from its own \
+                     directory; copying instead"
+                );
+            } else if symlink {
                 tracing::warn!(
                     target = %file.target,
                     "--symlink not supported on this platform; copying instead"
@@ -967,6 +1064,124 @@ mod tests {
             dest.join("no-latest-tag.yml").is_file(),
             "rule file must be materialised",
         );
+    }
+
+    #[test]
+    fn every_std_set_works_once_added() {
+        for ns in dq_lint::list_std_rulesets() {
+            let (_t, cwd) = temp_cwd();
+            let args = RulesAddArgs {
+                ruleset: format!("@std/{ns}"),
+                force: false,
+                symlink: false,
+            };
+            run_add_in_cwd(&args, &cwd).expect(ns);
+            let added = dq_exec::RuleTester::run_dir(&cwd.join(".dq/rules")).expect(ns);
+            let embedded = dq_exec::RuleTester::run_std(ns).expect(ns);
+            assert_eq!(added.len(), embedded.len(), "{ns}");
+            for outcome in added {
+                assert!(
+                    matches!(outcome, dq_exec::TestOutcome::Pass { .. }),
+                    "{ns}: {outcome:?}"
+                );
+            }
+            let set = RuleSet::from_path(&cwd.join(".dq/rules")).expect(ns);
+            if let Err(err) = dq_exec::Evaluator::new(vec![set]) {
+                panic!("{ns}: {err}");
+            }
+        }
+    }
+
+    /// A rule with the check `schema_file: name`.
+    fn rule_with_schema(name: &str) -> String {
+        format!(
+            "{{id: t.s, description: d, severity: error, match: {{format: yaml}}, \
+             check: {{schema_file: {name}}}}}"
+        )
+    }
+
+    fn add(cwd: &Utf8Path, ruleset: &str, symlink: bool) -> anyhow::Result<()> {
+        let args = RulesAddArgs {
+            ruleset: ruleset.to_owned(),
+            force: false,
+            symlink,
+        };
+        run_add_in_cwd(&args, cwd)
+    }
+
+    #[test]
+    fn add_takes_the_schemas_the_rules_name() {
+        for symlink in [false, true] {
+            let (_t, cwd) = temp_cwd();
+            let set = cwd.join("set");
+            fs::create_dir_all(set.join("sub/deep")).expect("directories");
+            for (name, text) in [
+                ("a.yml", rule_with_schema("./s.json")),
+                ("b.yml", rule_with_schema("s.json")),
+                ("sub/c.yml", rule_with_schema("deep/s.json")),
+                ("s.json", "{}".to_owned()),
+                ("sub/deep/s.json", "{}".to_owned()),
+                ("other.json", "{}".to_owned()),
+            ] {
+                fs::write(set.join(name), text).expect(name);
+            }
+            for (source, schemas) in [
+                ("set", &["set/s.json", "set/sub/deep/s.json"][..]),
+                ("set/sub/c.yml", &["c/deep/s.json"]),
+            ] {
+                add(&cwd, source, symlink).expect(source);
+                for schema in schemas {
+                    let schema = cwd.join(".dq/rules").join(schema);
+                    assert!(schema.is_file() && !schema.is_symlink(), "{schema}");
+                }
+            }
+            assert!(!cwd.join(".dq/rules/set/other.json").exists());
+            let added = RuleSet::from_path(&cwd.join(".dq/rules")).expect("rules");
+            // A rule that two links lead to is one rule.
+            assert_eq!(added.rules.len(), if symlink { 3 } else { 4 });
+            dq_exec::Evaluator::new(vec![added]).expect("the schemas are there");
+        }
+    }
+
+    #[test]
+    fn add_refuses_a_schema_it_cannot_take_before_it_writes() {
+        for (name, expected) in [
+            ("gone.json", "set/a.yml: io error reading "),
+            ("../out.json", "set/a.yml: rule t.s schema_file escapes "),
+            (
+                "/out.json",
+                "set/a.yml: rule t.s schema_file path is absolute",
+            ),
+            ("sub/../s.json", "cannot add "),
+        ] {
+            let (_t, cwd) = temp_cwd();
+            fs::create_dir_all(cwd.join("set/sub")).expect("directories");
+            fs::write(cwd.join("set/a.yml"), rule_with_schema(name)).expect("rule");
+            fs::write(cwd.join("set/s.json"), "{}").expect("schema");
+            fs::write(cwd.join("out.json"), "{}").expect("schema");
+            for source in ["set", "set/a.yml"] {
+                let err = add(&cwd, source, false).expect_err(name).to_string();
+                assert!(err.starts_with(expected), "{source}: {err}");
+                assert!(!cwd.join(".dq").exists(), "{source}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn add_takes_the_fixture_of_a_rule_file() {
+        let (_t, cwd) = temp_cwd();
+        fs::create_dir(cwd.join("set")).expect("directory");
+        for name in ["a.yml", "a.test.yml", "a.test.yaml", "b.yml", "b.test.yml"] {
+            fs::write(cwd.join("set").join(name), name).expect("write");
+        }
+        add(&cwd, "set/a.yml", false).expect("with a fixture");
+        assert_eq!(names(&cwd.join(".dq/rules/a")), ["a.test.yml", "a.yml"]);
+        fs::remove_file(cwd.join("set/b.test.yml")).expect("remove");
+        add(&cwd, "set/b.yml", false).expect("without one");
+        assert_eq!(names(&cwd.join(".dq/rules/b")), ["b.yml"]);
+        // A fixture alone is added as it is.
+        add(&cwd, "set/a.test.yml", false).expect("a fixture");
+        assert_eq!(names(&cwd.join(".dq/rules/a.test")), ["a.test.yml"]);
     }
 
     #[test]

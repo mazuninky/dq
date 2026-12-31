@@ -29,7 +29,8 @@ pub enum SelfCommand {
 /// Arguments for `dq self update`.
 #[derive(Debug, Args)]
 pub struct SelfUpdateArgs {
-    /// Specific version tag (e.g. `v0.2.0`) to install. Defaults to latest.
+    /// Specific version tag (e.g. `v0.2.0`, or without the `v`) to install.
+    /// Defaults to latest.
     ///
     /// Sideways downgrades are allowed — passing a version older than the
     /// current binary just installs that older release.
@@ -37,8 +38,8 @@ pub struct SelfUpdateArgs {
     pub to: Option<String>,
 
     /// Download the release and verify its SHA-256 against the release's
-    /// `dq-checksums.txt`, then report what would be installed; replace
-    /// nothing.
+    /// `dq-checksums.txt`, look for the binary in it, then report what would
+    /// be installed; replace nothing.
     #[arg(long)]
     pub dry_run: bool,
 

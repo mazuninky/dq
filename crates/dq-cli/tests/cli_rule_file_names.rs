@@ -244,7 +244,9 @@ fn rules_add_names_the_file_that_does_not_load() {
     for (why, bad, text, code, fails) in broken() {
         let scratch = Scratch::new(&[("set/a.yml", FINE), ("set/deep/b.yml", &bad)]);
         let run = scratch.run(&["rules", "add", "set"]);
-        if fails == Fails::Compiling {
+        // A schema is taken along, so it has to be where the rule can read
+        // it; nothing else is compiled.
+        if fails == Fails::Compiling && !why.starts_with("a schema file ") {
             assert_eq!(run.code, 0, "{why}: {run:?}");
             continue;
         }

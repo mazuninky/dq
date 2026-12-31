@@ -22,6 +22,7 @@ use serde_norway::Value as YamlValue;
 use crate::error::{ExecError, Result};
 use crate::rule::{Check, CheckParseError, Rule};
 use crate::rule_dir::{self, WalkedFile};
+use crate::schema_check::resolve_schema_file_path;
 
 /// Provenance marker for a [`RuleSet`].
 ///
@@ -103,7 +104,12 @@ impl RuleSet {
         for rule in &mut rules {
             rule.file.clone_from(&file);
         }
-        Ok(Self { source, rules })
+        let mut set = Self { source, rules };
+        if let RuleSource::Local(file) = &set.source {
+            let dir = directory_of(file);
+            set.look_for_schemas_in(&dir);
+        }
+        Ok(set)
     }
 
     /// Load rules from a file or a directory tree.
@@ -183,49 +189,67 @@ impl RuleSet {
     /// The files the `check.schema_file` of the rules name, those of nested
     /// rules too, there or not. None for rules that are not on the disk.
     pub fn schema_files(&self) -> Vec<Utf8PathBuf> {
-        let Some(dir) = crate::schema_check::schema_dir(&self.source) else {
-            return Vec::new();
-        };
-        let named = self.rules.iter().filter_map(|rule| {
-            let mut check = &rule.check;
-            while let Check::Composite { nested, .. } = check {
-                check = &nested.check;
-            }
-            match check {
-                Check::SchemaFile { schema_file, .. } => Some(dir.join(schema_file)),
-                _ => None,
-            }
-        });
-        named.collect()
+        let named = self.rules.iter().filter_map(schema_named_by);
+        named.map(|(_, dir, name)| dir.join(name)).collect()
     }
 
-    /// Load the rule file at `location`, which the caller calls `path`.
+    /// The files of [`RuleSet::schema_files`], each found on the disk as when
+    /// its rule is compiled.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecError::Io`] for one that is not there, and
+    /// [`ExecError::SchemaFileAbsolutePath`] or
+    /// [`ExecError::SchemaFileEscapesRuleDir`] for one a rule may not name, in
+    /// an [`ExecError::InRuleFile`].
+    pub fn find_schema_files(&self) -> Result<Vec<FoundSchema>> {
+        let mut found = Vec::new();
+        for rule in &self.rules {
+            let (Some((named_by, dir, name)), Some(rule_file)) =
+                (schema_named_by(rule), &rule.file)
+            else {
+                continue;
+            };
+            let real = resolve_schema_file_path(&named_by.id, name, Some(dir))
+                .map_err(|err| err.in_rule_file(Some(rule_file)))?;
+            found.push(FoundSchema {
+                rule_file: rule_file.clone(),
+                name: name.to_path_buf(),
+                path: dir.join(name),
+                real,
+            });
+        }
+        Ok(found)
+    }
+
+    /// Make `dir` the [`Rule::schema_dir`] of every rule, nested ones too.
+    fn look_for_schemas_in(&mut self, dir: &Utf8Path) {
+        for mut rule in &mut self.rules {
+            rule.schema_dir = Some(dir.to_path_buf());
+            while let Check::Composite { nested, .. } = &mut rule.check {
+                rule = nested;
+                rule.schema_dir = Some(dir.to_path_buf());
+            }
+        }
+    }
+
+    /// Load the rule file at `location`, which the caller calls `path`: a walk
+    /// finds a file under a name that may go by way of more links than a system
+    /// follows. A `schema_file` is looked up at `location`; one that is not
+    /// UTF-8 is no base for it, and the directory of `path` is.
     ///
     /// # Errors
     ///
     /// [`ExecError::Io`] on `path` when it cannot be read, and the errors of
     /// [`RuleSet::from_str`].
-    fn from_file(path: &Utf8Path, location: &Path) -> Result<Self> {
+    pub(crate) fn from_file(path: &Utf8Path, location: &Path) -> Result<Self> {
         let yaml = std::fs::read_to_string(location).map_err(|source| ExecError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::from_str(&yaml, RuleSource::Local(path.to_path_buf()))
-    }
-
-    /// Load the rule file a walk found.
-    ///
-    /// Its source is where it is, for a `schema_file` beside it: the links on
-    /// its path may be more than a system follows. A location that is not
-    /// UTF-8 is no base for a `schema_file` in any case.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`RuleSet::from_path`] for a file.
-    pub(crate) fn from_walked(path: &Utf8Path, location: &Path) -> Result<Self> {
-        let mut set = Self::from_file(path, location)?;
+        let mut set = Self::from_str(&yaml, RuleSource::Local(path.to_path_buf()))?;
         if let Some(location) = Utf8Path::from_path(location) {
-            set.source = RuleSource::Local(location.to_path_buf());
+            set.look_for_schemas_in(&directory_of(location));
         }
         Ok(set)
     }
@@ -254,6 +278,38 @@ impl RuleSet {
             dq_lint::std_ruleset(static_name).expect("namespace verified by list_std_rulesets");
         Self::from_str(yaml, RuleSource::Std(static_name))
     }
+}
+
+/// A schema file a rule names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundSchema {
+    /// The [`Rule::file`] of the rule, or of the composite it is nested in.
+    pub rule_file: Utf8PathBuf,
+    /// Its `check.schema_file`: the path from the rule file's directory.
+    pub name: Utf8PathBuf,
+    /// Where that leads, links as they are.
+    pub path: Utf8PathBuf,
+    /// The file itself, by an absolute path without a link.
+    pub real: Utf8PathBuf,
+}
+
+/// The rule that has a `check.schema_file`, `rule` or the innermost nested in
+/// it, with the directory it is looked up in and its path from there.
+fn schema_named_by(mut rule: &Rule) -> Option<(&Rule, &Utf8Path, &Utf8Path)> {
+    while let Check::Composite { nested, .. } = &rule.check {
+        rule = nested;
+    }
+    match (&rule.check, &rule.schema_dir) {
+        (Check::SchemaFile { schema_file, .. }, Some(dir)) => Some((rule, dir, schema_file)),
+        _ => None,
+    }
+}
+
+/// The directory `file` is in. That of a bare `rule.yml` is the current one:
+/// its parent `""` names none.
+fn directory_of(file: &Utf8Path) -> Utf8PathBuf {
+    let parent = file.parent().filter(|dir| !dir.as_str().is_empty());
+    parent.map_or_else(|| Utf8PathBuf::from("."), Utf8Path::to_path_buf)
 }
 
 /// The rules of `yaml`, as [`RuleSet::from_str`] reads them.
@@ -676,6 +732,49 @@ mod tests {
 
         let inline = RuleSet::from_str("id: b\n", RuleSource::Inline).expect_err("no rule");
         assert!(inline.to_string().starts_with("rule parse error: "));
+    }
+
+    /// A rule in a directory of a walk, and the rule nested in another, look
+    /// for the schema where their file is.
+    #[test]
+    fn a_rule_of_a_directory_has_its_schema_beside_it() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let dir = Utf8Path::from_path(temp.path()).expect("UTF-8 path");
+        let dir = dir.canonicalize_utf8().expect("the directory itself");
+        let rule = |id: &str, check: &str| {
+            format!(
+                "{{id: {id}, description: d, severity: error, match: {{format: yaml}}, \
+                 check: {check}}}"
+            )
+        };
+        let nested = rule("n", "{schema_file: ./n.json}");
+        let composite = format!("{{extract: ., message: m, nested: {nested}}}");
+        std::fs::create_dir_all(dir.join("set/sub")).expect("directories");
+        std::fs::write(
+            dir.join("set/sub/a.yml"),
+            rule("a", "{schema_file: s.json}"),
+        )
+        .expect("rule");
+        std::fs::write(dir.join("set/sub/b.yml"), rule("b", &composite)).expect("rule");
+        // Not where the walk begins.
+        std::fs::write(dir.join("set/s.json"), "{").expect("schema");
+
+        let load = || RuleSet::from_path(&dir.join("set")).expect("rules");
+        let missing = crate::Evaluator::new(vec![load()]).expect_err("no schema");
+        let place = dir.join("set/sub/s.json");
+        assert!(
+            missing
+                .to_string()
+                .contains(&format!("io error reading {place}: ")),
+            "{missing}"
+        );
+        for name in ["s.json", "n.json"] {
+            std::fs::write(dir.join("set/sub").join(name), "{}").expect("schema");
+        }
+        crate::Evaluator::new(vec![load()]).expect("both schemas are there");
+        let files = load().schema_files();
+        let files: Vec<_> = files.iter().flat_map(|f| f.canonicalize_utf8()).collect();
+        assert_eq!(files, [place, dir.join("set/sub/n.json")]);
     }
 
     #[test]

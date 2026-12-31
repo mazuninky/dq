@@ -114,7 +114,8 @@ fn main() {
     };
     // As at a process exit, where nobody is left to be told of a failure.
     let _ = stdout.flush();
-    let first_run = dq::skill::FirstRun::after(&cli.command, !cfg!(debug_assertions));
+    let exe = std::env::current_exe().ok();
+    let first_run = dq::skill::FirstRun::after(&cli.command, !cfg!(debug_assertions), exe);
     first_run.update_skill(&dq::skill::Edition::embedded());
     std::process::exit(code);
 }

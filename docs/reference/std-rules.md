@@ -1,7 +1,7 @@
 # The `@std` rule library
 
 `dq-lint` embeds a standard library of rules into the binary at compile time.
-Today it holds **66 rules in 9 namespaces**. Each rule is a YAML file under
+Today it holds **64 rules in 9 namespaces**. Each rule is a YAML file under
 `crates/dq-lint/rules/<namespace>/` with a `*.test.yml` fixture beside it;
 JSON Schema sidecars (`*.schema.json`) live there too.
 
@@ -72,15 +72,14 @@ reference comment-preserving fix — sets `license: "UNLICENSED"` unless the
 package is private], `no-deprecated-fields` [warn], `has-engines` [info],
 `has-repository` [info].
 
-**`markdown`** (19, Markdown tree): `code-blocks-yaml-valid` [error,
+**`markdown`** (17, Markdown tree): `code-blocks-yaml-valid` [error,
 composite: YAML code blocks must parse], `frontmatter-required-fields`
 [error], `heading-order` [error], `no-empty-headings` [error],
 `no-empty-links` [error], `single-h1` [error], `code-blocks-have-lang`
 [warn], `frontmatter-date-format` [warn], `image-alt-required` [warn],
 `no-bare-urls` [warn], `no-duplicate-headings` [warn],
 `no-empty-paragraphs` [warn], `no-multiple-blank-lines` [warn],
-`no-trailing-spaces-in-headings` [warn], `table-header-required` [warn],
-`table-pipes-aligned` [warn], `code-block-fenced` [info],
+`no-trailing-spaces-in-headings` [warn], `code-block-fenced` [info],
 `link-text-not-here` [info], `no-inline-html` [info]. A finding points at
 the line of the block it is about, counted from the start of the file
 (frontmatter included); `code-blocks-yaml-valid` points at the YAML error's

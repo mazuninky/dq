@@ -11,3 +11,12 @@ tests:
       ![alt](https://example.com/img.png)
     expected:
       violations: []
+  - name: paragraph of a space entity is flagged
+    input: |
+      Intro.
+
+      &#32;
+    expected:
+      violations:
+        - rule: markdown.no-empty-paragraphs
+          line: 3

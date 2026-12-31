@@ -22,7 +22,7 @@ override:
   org.no-debug: warn
 ```
 
-Files named alone, `dq check` and `dq fix` do not read it.
+`min_version: 2026.53.3` makes an older dq stop with exit 6 and say what to install. Files named alone, `dq check` and `dq fix` do not read the config.
 
 ## Auto-binding
 
@@ -44,7 +44,7 @@ Rule sources accepted:
 
 ## Standard rulesets
 
-66 rules across these namespaces:
+64 rules across these namespaces:
 
 | Namespace          | Focus                                                         | Example rule ids                                                                                  |
 |--------------------|---------------------------------------------------------------|---------------------------------------------------------------------------------------------------|
@@ -258,6 +258,8 @@ A rule with `match.glob` needs a `path` in every case of a format it takes: the 
 ```
 
 The input's format is `format:` if given, else the one the name of `path` implies, else the first of the rule's `match.format`.
+
+Every rule needs a case that expects a finding of it: `dq test` reports one without as an error, a rule file without a fixture included. `format` takes any format dq reads; without it the name in `path` decides.
 
 Run all fixture suites:
 

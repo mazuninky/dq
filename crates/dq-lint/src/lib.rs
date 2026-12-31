@@ -186,7 +186,7 @@ mod tests {
             ("dockerfile", 4),
             ("github-actions", 4),
             ("npm", 6),
-            ("markdown", 18),
+            ("markdown", 17),
             ("jsonschema", 3),
             ("terraform", 8),
             ("openapi", 6),

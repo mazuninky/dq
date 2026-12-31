@@ -537,14 +537,20 @@ fn warnings(stderr: &[u8]) -> String {
         .collect()
 }
 
-/// Stage one rule and a fixture whose single case expects no violation
-/// on `spec: x`.
-fn stage_raising_fixture(rule: &str) -> TempDir {
+/// A case [`RAISES_IN_CHECK`] fires on.
+const CHECK_FIRES: &str = "  - name: no template\n    input: 'spec: {}'\n    expected:\n      violations: [{rule: local.raises-in-check}]\n";
+
+/// A case [`RAISES_IN_FILTER`] fires on.
+const FILTER_FIRES: &str = "  - name: no image\n    input: 'spec: {containers: [{name: a}]}'\n    expected:\n      violations: [{rule: local.raises-in-filter}]\n";
+
+/// Stage one rule and a fixture: a case that expects no violation on
+/// `spec: x`, then `fires`.
+fn stage_raising_fixture(rule: &str, fires: &str) -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("rule.yml"), rule).expect("write rule");
     std::fs::write(
         dir.path().join("rule.test.yml"),
-        "tests:\n  - name: wrong-type spec\n    input: |\n      kind: Pod\n      spec: x\n    expected:\n      violations: []\n",
+        format!("tests:\n  - name: wrong-type spec\n    input: |\n      kind: Pod\n      spec: x\n    expected:\n      violations: []\n{fires}"),
     )
     .expect("write fixture");
     dir
@@ -552,7 +558,7 @@ fn stage_raising_fixture(rule: &str) -> TempDir {
 
 #[test]
 fn test_fails_a_case_whose_check_raises() {
-    let dir = stage_raising_fixture(RAISES_IN_CHECK);
+    let dir = stage_raising_fixture(RAISES_IN_CHECK, CHECK_FIRES);
     dq().current_dir(dir.path())
         .args(["--no-color", "test", "."])
         .assert()
@@ -560,14 +566,15 @@ fn test_fails_a_case_whose_check_raises() {
         .stdout(concat!(
             "FAIL ./rule.test.yml: wrong-type spec\n",
             "  raised: rule=local.raises-in-check check.jq: jq runtime error: cannot index \"x\" with \"template\"\n",
-            "summary: 0 passed, 1 failed, 0 errored, 1 total\n",
+            "ok ./rule.test.yml: no template\n",
+            "summary: 1 passed, 1 failed, 0 errored, 2 total\n",
         ))
         .stderr("lint reported 1 error-severity diagnostic(s)\n");
 }
 
 #[test]
 fn test_fails_a_case_whose_filter_raises() {
-    let dir = stage_raising_fixture(RAISES_IN_FILTER);
+    let dir = stage_raising_fixture(RAISES_IN_FILTER, FILTER_FIRES);
     dq().current_dir(dir.path())
         .args(["--no-color", "test", "."])
         .assert()
@@ -575,13 +582,14 @@ fn test_fails_a_case_whose_filter_raises() {
         .stdout(concat!(
             "FAIL ./rule.test.yml: wrong-type spec\n",
             "  raised: rule=local.raises-in-filter match.filter: jq runtime error: cannot index \"x\" with \"containers\"\n",
-            "summary: 0 passed, 1 failed, 0 errored, 1 total\n",
+            "ok ./rule.test.yml: no image\n",
+            "summary: 1 passed, 1 failed, 0 errored, 2 total\n",
         ));
 }
 
 #[test]
 fn test_json_and_tap_name_the_raised_rule() {
-    let dir = stage_raising_fixture(RAISES_IN_CHECK);
+    let dir = stage_raising_fixture(RAISES_IN_CHECK, CHECK_FIRES);
     let assert = dq()
         .current_dir(dir.path())
         .args(["--no-color", "-F", "json", "test", "."])
@@ -600,7 +608,7 @@ fn test_json_and_tap_name_the_raised_rule() {
             "raised": [
                 "rule=local.raises-in-check check.jq: jq runtime error: cannot index \"x\" with \"template\"",
             ],
-        }]})
+        }, {"fixture": "./rule.test.yml", "name": "no template", "outcome": "pass"}]})
     );
     dq().current_dir(dir.path())
         .args(["--no-color", "-F", "tap", "test", "."])
@@ -608,12 +616,13 @@ fn test_json_and_tap_name_the_raised_rule() {
         .code(4)
         .stdout(concat!(
             "TAP version 13\n",
-            "1..1\n",
+            "1..2\n",
             "not ok 1 - ./rule.test.yml: wrong-type spec\n",
             "  ---\n",
             "  raised:\n",
             "    - \"rule=local.raises-in-check check.jq: jq runtime error: cannot index \\\"x\\\" with \\\"template\\\"\"\n",
             "  ...\n",
+            "ok 2 - ./rule.test.yml: no template\n",
         ));
 }
 
@@ -655,7 +664,9 @@ fn test_tap_yaml_blocks_parse_back_to_the_json_lists() {
     write("a-raises.yml", RAISES_IN_CHECK);
     write(
         "a-raises.test.yml",
-        "tests:\n  - name: wrong-type spec\n    input: |\n      kind: Pod\n      spec: x\n    expected:\n      violations: []\n",
+        &format!(
+            "tests:\n  - name: wrong-type spec\n    input: |\n      kind: Pod\n      spec: x\n    expected:\n      violations: []\n{CHECK_FIRES}"
+        ),
     );
     write("b-fires.yml", FIRES_WITH_AWKWARD_MESSAGE);
     write(
@@ -671,7 +682,8 @@ fn test_tap_yaml_blocks_parse_back_to_the_json_lists() {
     let json: serde_json::Value =
         serde_json::from_slice(&json_out.get_output().stdout).expect("JSON stdout");
     let results = json["results"].as_array().expect("results array");
-    assert_eq!(results.len(), 2);
+    assert_eq!(results.len(), 3);
+    let results: Vec<_> = results.iter().filter(|r| r["outcome"] != "pass").collect();
 
     let tap_out = dq()
         .current_dir(dir.path())
@@ -682,7 +694,7 @@ fn test_tap_yaml_blocks_parse_back_to_the_json_lists() {
     let blocks = tap_yaml_blocks(&tap);
     assert_eq!(blocks.len(), 2, "one YAML block per failed case:\n{tap}");
 
-    for (i, (block, result)) in blocks.iter().zip(results).enumerate() {
+    for (i, (block, result)) in blocks.iter().zip(&results).enumerate() {
         let path = dir.path().join(format!("block{i}.yaml"));
         std::fs::write(&path, block).expect("write block");
         let parsed = dq()

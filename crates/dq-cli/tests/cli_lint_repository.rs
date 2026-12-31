@@ -15,6 +15,8 @@ mod console;
 mod environment;
 #[path = "lint_repository/listing.rs"]
 mod listing;
+#[path = "lint_repository/min_version.rs"]
+mod min_version;
 #[path = "lint_repository/names.rs"]
 mod names;
 #[path = "lint_repository/opening.rs"]

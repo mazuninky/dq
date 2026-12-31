@@ -101,7 +101,7 @@ fn repository_run(args: &LintArgs, selection: Selection<'_>) -> anyhow::Result<L
     let cwd = current_dir()?;
     let git = Git::open(&cwd)?;
     let mut files = RunFiles::of_repository(&git, selection)?;
-    let config = LintConfig::load(&mut files)?;
+    let config = LintConfig::load(&mut files, env!("CARGO_PKG_VERSION"))?;
 
     let root = git.root().to_owned();
     let (rules, rules_named_in, rules_dir) = if !args.rules.is_empty() {
@@ -181,11 +181,10 @@ fn rule_places(rules: &[String], dir: &Utf8Path, root: &Utf8Path) -> Vec<Utf8Pat
     let mut paths = Vec::new();
     for rule in rules.iter().filter(|rule| !rule.starts_with("@std/")) {
         let path = dir.join(rule);
-        // A directory holds the schema files of its rules. A rule file that does
-        // not load ends the run later on, when the rules are loaded.
-        if path.is_file()
-            && let Ok(set) = RuleSet::from_path(&path)
-        {
+        // A directory may have its rules, and the schema files beside them, by
+        // way of a link. A rule file that does not load ends the run later on,
+        // when the rules are loaded.
+        if let Ok(set) = RuleSet::from_path(&path) {
             paths.extend(set.schema_files());
         }
         paths.push(path);

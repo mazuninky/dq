@@ -7,35 +7,37 @@
 //! [`RuleTester::run_std`] does the same over the fixtures embedded in
 //! `dq-lint` for one `@std/<namespace>` (`dq test @std/k8s`).
 //!
+//! A rule with no finding that a case expects is an error: nobody has seen it
+//! fire, and one that never does looks the same as one that finds nothing. In a
+//! directory, other YAML ([`YamlHolds`]) is passed over, but not below a
+//! `.dq/rules`, where `dq lint` loads every YAML file.
+//!
 //! The comparison policy is described in design D10: every expected
 //! violation must match at least one actual diagnostic, and every actual
 //! diagnostic must be matched by some expected entry. Order does not
 //! matter; flexibility comes from `message_contains` /
 //! `message_equals` / `line` / `path` filters in the expected entries.
 //!
-//! ## Format-input parsing scope
+//! ## How an input is read
 //!
-//! The runner parses a fixture's `input:` text with dq's own reader for
-//! the format, as `dq check` reads a file: `yaml`, `json`, `markdown`
-//! (CommonMark + GFM AST), `hcl` (so the `@std/terraform` ruleset can ship
-//! with co-located fixtures) and `dockerfile`. Any other format produces a
-//! [`TestOutcome::Error`] with a "format not yet supported in test runner"
-//! message — that message intentionally points future authors at the
-//! `dq_core::by_name` registry, since adding a format here is a one-word
-//! change.
+//! The runner reads a fixture's `input:` with dq's own reader for the format,
+//! as `dq check` reads a file, in every format dq has. YAML and JSON go
+//! through the readers that record no positions, so a `line` in them is 1.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use dq_core::Format;
 use serde::Deserialize;
+use serde::de::{EnumAccess, IgnoredAny, MapAccess, SeqAccess, VariantAccess, Visitor};
 
 use crate::diagnostic::Diagnostic;
 use crate::error::Result;
-use crate::evaluator::{Evaluation, Evaluator};
+use crate::evaluator::{Evaluator, RuleError};
 use crate::over_files::{MissingFacts, RunOutcome, file_key};
-use crate::rule::{Check, Rule, present};
-use crate::rule_dir;
+use crate::rule::{Check, Rule, format_names, present};
+use crate::rule_dir::{self, WalkedFile};
 use crate::ruleset::{RuleSet, RuleSource};
 
 /// Top-level fixture file shape.
@@ -227,17 +229,32 @@ pub enum TestOutcome {
         raised: Vec<String>,
     },
     /// The runner couldn't even attempt the comparison — fixture parse
-    /// error, missing rule file, unsupported format, etc. The `error`
-    /// string carries a fixture-author-facing description.
+    /// error, missing rule file, unknown format, etc. — or a rule has no
+    /// case that expects a finding. The `error` string carries a
+    /// fixture-author-facing description.
     Error {
-        /// Fixture file that produced this outcome.
+        /// Fixture file that produced this outcome; the rule file for a rule
+        /// without such a case, and for a rule file without a fixture that
+        /// does not load.
         fixture: Utf8PathBuf,
-        /// Test case name (or `"<file>"` when the failure happened
-        /// before per-case parsing).
-        name: String,
+        /// Test case name, or `"<file>"` when the failure happened
+        /// before per-case parsing. `None` when `error` itself names the
+        /// rule it is about.
+        name: Option<String>,
         /// Human-readable description of the runner-level failure.
         error: String,
     },
+}
+
+impl TestOutcome {
+    /// The file the outcome is reported for.
+    fn file(&self) -> &Utf8Path {
+        match self {
+            Self::Pass { fixture, .. }
+            | Self::Fail { fixture, .. }
+            | Self::Error { fixture, .. } => fixture,
+        }
+    }
 }
 
 /// Stateless namespace for the runner.
@@ -246,7 +263,13 @@ pub struct RuleTester;
 
 impl RuleTester {
     /// Walk `dir` recursively, links followed, and execute every
-    /// `*.test.yml` / `*.test.yaml` fixture found (in any case).
+    /// `*.test.yml` / `*.test.yaml` fixture found (in any case). Every rule
+    /// of a rule file there that no case expects a finding of is a
+    /// [`TestOutcome::Error`], and so is a rule file that does not load. Any
+    /// other YAML without a fixture is passed over, and counted in the log:
+    /// with a warning when it cannot be read as YAML, since a rule may be in
+    /// it. Below a `.dq/rules` every YAML file is a rule file. The outcomes are
+    /// in the order of the names of the files.
     ///
     /// # Errors
     ///
@@ -256,22 +279,77 @@ impl RuleTester {
     ///   Per-fixture failures are reported as [`TestOutcome::Error`] entries
     ///   — they don't bubble up.
     pub fn run_dir(dir: &Utf8Path) -> Result<Vec<TestOutcome>> {
+        let files = rule_dir::files_under(dir, rule_dir::DanglingLinks::RefuseRules)?;
         // A fixture that several links lead to runs once per link: the rule
-        // it tests is the one beside the link.
+        // it tests is the one beside the link. A rule file is one file under
+        // all its links, so what they test of it counts together.
         let mut outcomes = Vec::new();
-        for file in rule_dir::files_under(dir, rule_dir::DanglingLinks::RefuseRules)? {
+        let mut unseen: UnseenRules<PathBuf> = UnseenRules::default();
+        for file in &files {
             if let Some(fixture) = Utf8Path::from_path(&file.path)
                 && rule_dir::is_fixture_file(fixture)
             {
-                outcomes.extend(run_fixture(fixture, &file.location));
+                let mut run = run_fixture(fixture, &file.location);
+                outcomes.append(&mut run.outcomes);
+                if let Some(rule_file) = run.rule_file {
+                    unseen.record(rule_file, run.unseen);
+                }
             }
         }
+        let of_lint = files_of_lint(dir, &files)?;
+        let mut checked = HashSet::new();
+        let mut without_rule = 0_usize;
+        let mut unreadable = 0_usize;
+        for file in &files {
+            let Some(path) = Utf8Path::from_path(&file.path) else {
+                continue;
+            };
+            if !rule_dir::is_rule_file(path) {
+                continue;
+            }
+            let real = file.real()?;
+            if !checked.insert(real.clone()) {
+                continue;
+            }
+            // A file the system does not let us read may be a rule: loading it
+            // says why.
+            if !unseen.has_fixture(&real)
+                && !of_lint.contains(&real)
+                && let Ok(text) = std::fs::read(&file.location)
+            {
+                match YamlHolds::of(&text) {
+                    YamlHolds::ARule => {}
+                    YamlHolds::NoRule => {
+                        without_rule += 1;
+                        continue;
+                    }
+                    YamlHolds::Unreadable(why) => {
+                        unreadable += 1;
+                        let path = dq_core::one_line(path.as_str());
+                        tracing::info!("passed over {path}: {why}");
+                        continue;
+                    }
+                }
+            }
+            outcomes
+                .extend(unseen.outcomes(&real, path, || RuleSet::from_file(path, &file.location)));
+        }
+        if without_rule > 0 {
+            tracing::info!("passed over {without_rule} YAML file(s) that hold no rule");
+        }
+        if unreadable > 0 {
+            tracing::warn!(
+                "passed over {unreadable} file(s) that cannot be read as YAML; -v names them"
+            );
+        }
+        outcomes.sort_by(|a, b| a.file().cmp(b.file()));
         Ok(outcomes)
     }
 
     /// Execute every fixture embedded for the standard rule namespace
     /// `namespace` (`"k8s"`, without the `@std/` prefix), in file-name
-    /// order, against the embedded rules — what [`RuleTester::run_dir`]
+    /// order, against the embedded rules, and check that a case expects a
+    /// finding of each of these — what [`RuleTester::run_dir`]
     /// does on `crates/dq-lint/rules/<namespace>/`, without the source
     /// tree. Outcomes name a fixture `@std/<namespace>/<file>.test.yml`.
     ///
@@ -288,40 +366,291 @@ impl RuleTester {
         else {
             return Err(crate::loader::unknown_rule(&arg));
         };
-        let mut fixtures: Vec<(&str, &str)> = dq_lint::std_test_files(namespace)
-            .unwrap_or_default()
-            .to_vec();
-        fixtures.sort_unstable_by_key(|(name, _)| *name);
         let mut outcomes = Vec::new();
-        for (name, text) in fixtures {
+        let mut unseen: UnseenRules<Utf8PathBuf> = UnseenRules::default();
+        for (name, text) in dq_lint::std_test_files(namespace).unwrap_or_default() {
             let label = Utf8PathBuf::from(format!("{arg}/{name}"));
-            outcomes.extend(run_std_fixture(namespace, &label, text));
+            let mut run = run_std_fixture(namespace, &label, text);
+            outcomes.append(&mut run.outcomes);
+            if let Some(rule_file) = run.rule_file {
+                unseen.record(rule_file, run.unseen);
+            }
         }
+        for (name, text) in dq_lint::std_rule_files(namespace).unwrap_or_default() {
+            let label = Utf8PathBuf::from(format!("{arg}/{name}"));
+            outcomes.extend(unseen.outcomes(&label, &label, || {
+                RuleSet::from_str(text, RuleSource::Std(namespace))
+            }));
+        }
+        outcomes.sort_by(|a, b| a.file().cmp(b.file()));
         Ok(outcomes)
+    }
+}
+
+/// The rule files among `files`, found under `dir`, that `dq lint` loads in the
+/// project they belong to, by where they really are: those below a `.dq/rules`.
+fn files_of_lint(dir: &Utf8Path, files: &[WalkedFile]) -> Result<HashSet<PathBuf>> {
+    let is_below = |path: &Path| {
+        let parts: Vec<_> = path.components().map(Component::as_os_str).collect();
+        parts.windows(2).any(|two| two == [".dq", "rules"])
+    };
+    // A walk names a directory once, so what a link in `.dq/rules` leads to may
+    // have another name in `files`. What there is to warn about has been said.
+    let project = dir.join(".dq").join("rules");
+    let linked = if project.is_dir() {
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            rule_dir::files_under(&project, rule_dir::DanglingLinks::RefuseRules)
+        })?
+    } else {
+        Vec::new()
+    };
+    let below = files
+        .iter()
+        .filter(|file| is_below(&file.path) || is_below(&file.location));
+    below
+        .chain(&linked)
+        .filter(|file| Utf8Path::from_path(&file.path).is_some_and(rule_dir::is_rule_file))
+        .map(WalkedFile::real)
+        .collect()
+}
+
+/// What came of one fixture. `K` tells a rule file from every other.
+struct FixtureRun<K> {
+    outcomes: Vec<TestOutcome>,
+    /// The rule file it tests, when there is one.
+    rule_file: Option<K>,
+    /// The rules with no finding that a case expects. Empty when the fixture
+    /// could not run: that is reported, and what its cases expect is not known.
+    unseen: Vec<InFile>,
+}
+
+impl<K> FixtureRun<K> {
+    /// The run of `fixture` over `rule_file` that gave `ran`, as
+    /// [`run_fixture_text`] does.
+    fn new(fixture: &Utf8Path, rule_file: Option<K>, ran: RanCases) -> Self {
+        let (outcomes, unseen) =
+            ran.unwrap_or_else(|error| (file_error(fixture, error), Vec::new()));
+        Self {
+            outcomes,
+            rule_file,
+            unseen,
+        }
+    }
+}
+
+/// The outcomes of the cases of a fixture and the rules with no finding that one
+/// of them expects, or why no case ran.
+type RanCases = std::result::Result<(Vec<TestOutcome>, Vec<InFile>), String>;
+
+/// A rule by its place in its file, where several may share an id.
+#[derive(PartialEq, Eq)]
+struct InFile {
+    index: usize,
+    id: String,
+}
+
+impl InFile {
+    fn all_of(rules: Vec<Rule>) -> impl Iterator<Item = Self> {
+        let rules = rules.into_iter().enumerate();
+        rules.map(|(index, rule)| Self { index, id: rule.id })
+    }
+}
+
+/// The rules with no finding that a case expects, by the rule file, over the
+/// fixtures of each.
+struct UnseenRules<K>(HashMap<K, Vec<InFile>>);
+
+impl<K> Default for UnseenRules<K> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<K: std::hash::Hash + Eq> UnseenRules<K> {
+    /// Add a fixture of `rule_file` that leaves the rules `unseen`.
+    fn record(&mut self, rule_file: K, unseen: Vec<InFile>) {
+        self.0
+            .entry(rule_file)
+            .and_modify(|before| before.retain(|rule| unseen.contains(rule)))
+            .or_insert(unseen);
+    }
+
+    /// Whether a fixture of `rule_file` has been recorded.
+    fn has_fixture(&self, rule_file: &K) -> bool {
+        self.0.contains_key(rule_file)
+    }
+
+    /// One [`TestOutcome::Error`] on `path` per rule of `rule_file` nobody saw
+    /// fire. `load` reads the file when no fixture has; one that does not load
+    /// is the error then.
+    fn outcomes(
+        &self,
+        rule_file: &K,
+        path: &Utf8Path,
+        load: impl FnOnce() -> Result<RuleSet>,
+    ) -> Vec<TestOutcome> {
+        let loaded: Vec<InFile>;
+        let unseen = match self.0.get(rule_file) {
+            Some(unseen) => unseen,
+            None => match load() {
+                Ok(set) => {
+                    loaded = InFile::all_of(set.rules).collect();
+                    &loaded
+                }
+                Err(err) => return file_error(path, format!("rule load error: {err}")),
+            },
+        };
+        let error = |rule: &InFile| TestOutcome::Error {
+            fixture: path.to_path_buf(),
+            name: None,
+            error: format!("rule {} has no case that expects a finding", rule.id),
+        };
+        unseen.iter().map(error).collect()
+    }
+}
+
+/// What the text of a YAML file holds.
+#[derive(Debug, PartialEq, Eq)]
+enum YamlHolds {
+    /// A rule, right or wrong: a document, or an item of a list that is one, is
+    /// a mapping with `check` or `match` and one more of the keys every rule
+    /// has. Many other files have an `id` and a `description`.
+    ARule,
+    NoRule,
+    /// Nobody can tell: it is not UTF-8, or does not parse and no rule comes
+    /// before that. Says what is wrong.
+    Unreadable(String),
+}
+
+impl YamlHolds {
+    fn of(text: &[u8]) -> Self {
+        let text = match std::str::from_utf8(text) {
+            Ok(text) => text,
+            Err(err) => return Self::Unreadable(format!("it is not UTF-8: {err}")),
+        };
+        for document in serde_norway::Deserializer::from_str(text) {
+            match Shape::deserialize(document) {
+                Ok(Shape::Rule | Shape::List { with_rule: true }) => return Self::ARule,
+                Ok(Shape::List { with_rule: false } | Shape::Other) => {}
+                Err(err) => return Self::Unreadable(err.to_string()),
+            }
+        }
+        Self::NoRule
+    }
+}
+
+/// What a YAML node is, as far as [`YamlHolds`] asks. Reads any node, a
+/// mapping with a key twice too: only the syntax can be an error.
+enum Shape {
+    Rule,
+    List { with_rule: bool },
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Shape {
+    fn deserialize<D: serde::Deserializer<'de>>(node: D) -> std::result::Result<Self, D::Error> {
+        node.deserialize_any(ShapeVisitor)
+    }
+}
+
+struct ShapeVisitor;
+
+impl<'de> Visitor<'de> for ShapeVisitor {
+    type Value = Shape;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any YAML")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Shape, A::Error> {
+        const RULE_KEYS: [&str; 5] = ["check", "match", "id", "description", "severity"];
+        let mut found: HashSet<&str> = HashSet::new();
+        while let Some((key, IgnoredAny)) = map.next_entry::<serde_norway::Value, _>()? {
+            found.extend(
+                RULE_KEYS
+                    .into_iter()
+                    .filter(|name| key.as_str() == Some(name)),
+            );
+        }
+        let is_rule = found.len() >= 2 && (found.contains("check") || found.contains("match"));
+        Ok(if is_rule { Shape::Rule } else { Shape::Other })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<Shape, A::Error> {
+        let mut with_rule = false;
+        while let Some(item) = items.next_element()? {
+            with_rule |= matches!(item, Shape::Rule);
+        }
+        Ok(Shape::List { with_rule })
+    }
+
+    /// A node with a tag: what the tag is on.
+    fn visit_enum<A: EnumAccess<'de>>(self, tagged: A) -> std::result::Result<Shape, A::Error> {
+        let (IgnoredAny, node) = tagged.variant()?;
+        node.newtype_variant()
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    /// A document of nothing.
+    fn visit_none<E>(self) -> std::result::Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_i128<E>(self, _: i128) -> std::result::Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_u128<E>(self, _: u128) -> std::result::Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Shape, E> {
+        Ok(Shape::Other)
     }
 }
 
 /// Run the fixture file at `location`, found as `fixture`, and emit one
 /// [`TestOutcome`] per test case.
-fn run_fixture(fixture: &Utf8Path, location: &Path) -> Vec<TestOutcome> {
+fn run_fixture(fixture: &Utf8Path, location: &Path) -> FixtureRun<PathBuf> {
     // 1. Locate the parent rule file (same stem minus `.test`).
+    let not_run = |rule_file, error| FixtureRun::new(fixture, rule_file, Err(error));
     let Some(rule_path) = rule_dir::parent_rule_path(fixture) else {
-        return file_error(
-            fixture,
-            format!("could not derive parent rule path from fixture: {fixture}"),
-        );
+        let error = format!("could not derive parent rule path from fixture: {fixture}");
+        return not_run(None, error);
     };
     let rule_location = location.with_file_name(rule_path.file_name().unwrap_or_default());
     if !rule_location.is_file() {
-        return file_error(fixture, format!("rule file not found: {rule_path}"));
+        return not_run(None, format!("rule file not found: {rule_path}"));
     }
+    // As `WalkedFile::real` names it.
+    let rule_file = std::fs::canonicalize(&rule_location).ok();
     let fixture_yaml = match std::fs::read_to_string(location) {
         Ok(s) => s,
-        Err(err) => return file_error(fixture, format!("failed to read fixture: {err}")),
+        Err(err) => return not_run(rule_file, format!("failed to read fixture: {err}")),
     };
-    run_fixture_text(fixture, &fixture_yaml, &rule_path, || {
-        RuleSet::from_walked(&rule_path, &rule_location)
-    })
+    let ran = run_fixture_text(fixture, &fixture_yaml, &rule_path, || {
+        RuleSet::from_file(&rule_path, &rule_location)
+    });
+    FixtureRun::new(fixture, rule_file, ran)
 }
 
 /// Run one embedded `@std/<namespace>` fixture. `fixture` is the
@@ -332,12 +661,11 @@ fn run_std_fixture(
     namespace: &'static str,
     fixture: &Utf8Path,
     fixture_yaml: &str,
-) -> Vec<TestOutcome> {
+) -> FixtureRun<Utf8PathBuf> {
+    let not_run = |rule_file, error| FixtureRun::new(fixture, rule_file, Err(error));
     let Some(rule_path) = rule_dir::parent_rule_path(fixture) else {
-        return file_error(
-            fixture,
-            format!("could not derive parent rule path from fixture: {fixture}"),
-        );
+        let error = format!("could not derive parent rule path from fixture: {fixture}");
+        return not_run(None, error);
     };
     let rule_name = rule_path.file_name().unwrap_or_default();
     let rule_text = dq_lint::std_rule_files(namespace)
@@ -346,87 +674,128 @@ fn run_std_fixture(
         .find(|(name, _)| *name == rule_name)
         .map(|(_, text)| *text);
     let Some(rule_text) = rule_text else {
-        return file_error(fixture, format!("rule file not found: {rule_path}"));
+        return not_run(None, format!("rule file not found: {rule_path}"));
     };
-    run_fixture_text(fixture, fixture_yaml, &rule_path, || {
+    let ran = run_fixture_text(fixture, fixture_yaml, &rule_path, || {
         RuleSet::from_str(rule_text, RuleSource::Std(namespace))
-    })
+    });
+    FixtureRun::new(fixture, Some(rule_path), ran)
 }
 
-/// One [`TestOutcome::Error`] for a fixture that could not run at all.
-fn file_error(fixture: &Utf8Path, error: String) -> Vec<TestOutcome> {
+/// One [`TestOutcome::Error`] for a file that could not be used at all.
+fn file_error(file: &Utf8Path, error: String) -> Vec<TestOutcome> {
     vec![TestOutcome::Error {
-        fixture: fixture.to_path_buf(),
-        name: "<file>".to_owned(),
+        fixture: file.to_path_buf(),
+        name: Some("<file>".to_owned()),
         error,
     }]
 }
 
 /// Parse `fixture_yaml`, load its rule with `load_rule` (`rule_path`
-/// names it in errors) and run every case.
+/// names it in errors) and run every case. Returns the outcomes, and the rules
+/// with no finding that a case expects.
+///
+/// # Errors
+///
+/// What is wrong with the fixture or the rule file, so that no case ran.
 fn run_fixture_text(
     fixture: &Utf8Path,
     fixture_yaml: &str,
     rule_path: &Utf8Path,
     load_rule: impl FnOnce() -> Result<RuleSet>,
-) -> Vec<TestOutcome> {
+) -> RanCases {
     // 2. Parse the fixture.
-    let fixture_file: RuleTestFile = match serde_norway::from_str(fixture_yaml) {
-        Ok(f) => f,
-        Err(err) => return file_error(fixture, format!("fixture parse error: {err}")),
-    };
+    let fixture_file: RuleTestFile = serde_norway::from_str(fixture_yaml)
+        .map_err(|err| format!("fixture parse error: {err}"))?;
 
     // 3. Load the rule and build a one-rule evaluator.
-    let ruleset = match load_rule() {
-        Ok(s) => s,
-        Err(err) => return file_error(fixture, format!("rule load error: {err}")),
-    };
+    let ruleset = load_rule().map_err(|err| format!("rule load error: {err}"))?;
     if ruleset.rules.is_empty() {
-        return file_error(fixture, format!("rule file produced no rules: {rule_path}"));
+        return Err(format!("rule file produced no rules: {rule_path}"));
     }
-    let evaluator = match Evaluator::new(vec![ruleset.clone()]) {
-        Ok(e) => e,
-        Err(err) => return file_error(fixture, format!("rule compile error: {err}")),
-    };
+    let evaluator = Evaluator::new(vec![ruleset.clone()])
+        .map_err(|err| format!("rule compile error: {err}"))?;
     // 4. Execute each test case.
+    let mut seen = vec![false; ruleset.rules.len()];
     let mut outcomes = Vec::new();
     for case in fixture_file.tests {
-        outcomes.push(run_case(fixture, &evaluator, &ruleset.rules, case));
+        outcomes.push(run_case(
+            fixture,
+            &evaluator,
+            &ruleset.rules,
+            case,
+            &mut seen,
+        ));
     }
-    outcomes
+    let rules = InFile::all_of(ruleset.rules).zip(seen);
+    let unseen = rules.filter_map(|(rule, seen)| (!seen).then_some(rule));
+    Ok((outcomes, unseen.collect()))
 }
 
 /// Execute one [`RuleTestCase`] against `evaluator`, which `rules` compiled
-/// into.
+/// into, and note in `seen`, one for each of them, which had a finding that the
+/// case expects.
+///
+/// An expected finding that is missing, or of a case that does not run, counts
+/// for every rule that could report it: the case says itself that it failed.
 fn run_case(
     fixture: &Utf8Path,
     evaluator: &Evaluator,
     rules: &[Rule],
     case: RuleTestCase,
+    seen: &mut [bool],
 ) -> TestOutcome {
+    let mut see_all_of = |expected: &ExpectedViolation| {
+        for (rule, seen) in rules.iter().zip(&mut *seen) {
+            *seen |= rule.id == expected.rule || rule.reports_as(&expected.rule);
+        }
+    };
+    let expected = &case.expected.violations;
     let found =
         case_files(&case, rules).and_then(|files| evaluate_files(fixture, evaluator, &files));
-    match found {
-        Ok(actual) => compare(
-            fixture.to_path_buf(),
-            case.name,
-            &case.expected.violations,
-            &actual,
-            case.files.is_some(),
-        ),
-        Err(error) => TestOutcome::Error {
-            fixture: fixture.to_path_buf(),
-            name: case.name,
-            error,
-        },
+    let found = match found {
+        Ok(found) => found,
+        Err(error) => {
+            expected.iter().for_each(see_all_of);
+            return TestOutcome::Error {
+                fixture: fixture.to_path_buf(),
+                name: Some(case.name),
+                error,
+            };
+        }
+    };
+    let matched = match_expected(expected, &found.diagnostics);
+    for (expected, matched) in expected.iter().zip(&matched) {
+        if matched.is_none() {
+            see_all_of(expected);
+        }
     }
+    for index in matched.iter().flatten() {
+        seen[found.diagnostics[*index].0] = true;
+    }
+    compare(
+        fixture.to_path_buf(),
+        case.name,
+        expected,
+        &matched,
+        &found,
+        case.files.is_some(),
+    )
+}
+
+/// What the rules found in the files of a case.
+#[derive(Default)]
+struct Found {
+    /// Each with the place of its rule among those of the evaluator.
+    diagnostics: Vec<(usize, Diagnostic)>,
+    rule_errors: Vec<RuleError>,
 }
 
 /// One input of a case.
 struct CaseFile<'a> {
     /// `None` is the path of the fixture file.
     path: Option<&'a Utf8Path>,
-    format: String,
+    format: &'static dyn Format,
     input: &'a str,
     /// A rule takes the format. The input is not read otherwise: only a rule
     /// over several files has such a file, which it can but name.
@@ -443,37 +812,40 @@ fn evaluate_files(
     fixture: &Utf8Path,
     evaluator: &Evaluator,
     files: &[CaseFile<'_>],
-) -> std::result::Result<Evaluation, String> {
-    let mut all = Evaluation::default();
+) -> std::result::Result<Found, String> {
+    let mut all = Found::default();
     let mut facts = evaluator.run_facts();
     for file in files {
-        let mut gathered = facts.file(file.path.unwrap_or(fixture), &file.format);
+        let format_name = file.format.name();
+        let mut gathered = facts.file(file.path.unwrap_or(fixture), format_name);
         // Not every reader keeps the text, which says what lines there are.
         gathered.set_text(file.input.as_bytes());
         if file.taken {
-            let doc = parse_input(file.input, &file.format).map_err(|err| match file.path {
+            let doc = parse_input(file.input, file.format).map_err(|err| match file.path {
                 Some(path) if files.len() > 1 => format!("{path}: {err}"),
                 _ => err,
             })?;
             // The document as the format's reader produced it, positions
-            // included: where the reader records them (Dockerfile), a
+            // included: where the reader records them (Dockerfile, HCL), a
             // `loc.pointer` resolves to the `line:col` `dq lint` reports, so a
             // fixture's `line:` holds; elsewhere (the span-less YAML and JSON
             // readers) it falls through to `(1, 1)`.
             // A case without a `path` runs under the fixture's, which the
             // `path` of an `except` entry is not about.
             let mut one = match file.path {
-                Some(path) => evaluator.evaluate(path, &doc.as_ir(), &file.format),
-                None => evaluator.evaluate_unnamed(fixture, &doc.as_ir(), &file.format),
+                Some(path) => evaluator.evaluate(path, &doc.as_ir(), format_name),
+                None => evaluator.evaluate_unnamed(fixture, &doc.as_ir(), format_name),
             };
-            all.diagnostics.append(&mut one.diagnostics);
+            let rules = one.found.iter().enumerate();
+            let rules = rules.flat_map(|(rule, found)| std::iter::repeat_n(rule, *found));
+            all.diagnostics.extend(rules.zip(one.diagnostics));
             all.rule_errors.append(&mut one.rule_errors);
             all.rule_errors
                 .append(&mut gathered.add_document(&doc.as_ir()));
         }
         facts.add(gathered);
     }
-    for mut over_files in facts.evaluate() {
+    for over_files in facts.evaluate() {
         if let RunOutcome::NotRun(missing) = &over_files.outcome {
             for missing in missing {
                 if let MissingFacts::NoFile { source, .. } = missing {
@@ -486,7 +858,9 @@ fn evaluate_files(
                 }
             }
         }
-        all.diagnostics.append(&mut over_files.diagnostics);
+        let diagnostics = over_files.diagnostics.into_iter();
+        all.diagnostics
+            .extend(diagnostics.map(|diagnostic| (over_files.rule, diagnostic)));
         let errors = over_files.rule_errors.into_iter();
         all.rule_errors.extend(errors.map(|raised| raised.error));
     }
@@ -508,7 +882,7 @@ fn case_files<'a>(
         let format = input_format(path, case.format.as_deref(), rules)?;
         // Before the input is read, so a case no rule can apply to does not
         // fail on a reader that no rule asked for.
-        check_case_tests_rules(path, &format, rules)?;
+        check_case_tests_rules(path, format.name(), rules)?;
         return Ok(vec![CaseFile {
             path,
             format,
@@ -532,12 +906,14 @@ fn case_files<'a>(
         }
         // A rule over several files may name a file it does not read.
         if !several {
-            check_case_tests_rules(Some(path), &format, rules)
+            check_case_tests_rules(Some(path), format.name(), rules)
                 .map_err(|err| format!("{path}: {err}"))?;
         }
         inputs.push(CaseFile {
             path: Some(path),
-            taken: rules.iter().any(|rule| takes(rule, &format)),
+            taken: rules
+                .iter()
+                .any(|rule| rule.match_.takes_format(format.name())),
             format,
             input: &file.input,
         });
@@ -545,35 +921,39 @@ fn case_files<'a>(
     Ok(inputs)
 }
 
-/// The format to read an input at `path` in, `format` being the one it is
-/// given.
+/// The format to read an input at `path` in, `name` being the one it is given.
+/// As on the command line, the format of a `.properties` file goes by the name
+/// of INI, given or not.
 ///
 /// # Errors
 ///
-/// Those of [`check_case_path`].
+/// Those of [`check_case_path`], and a name that is of no format.
 fn input_format(
     path: Option<&Utf8Path>,
-    format: Option<&str>,
+    name: Option<&str>,
     rules: &[Rule],
-) -> std::result::Result<String, String> {
+) -> std::result::Result<&'static dyn Format, String> {
     if let Some(path) = path {
         check_case_path(path)?;
     }
     let implied = path.and_then(dq_core::detect);
-    Ok(match (format, implied) {
-        (Some(format), _) => format.to_owned(),
-        (None, Some(implied)) => implied.name().to_owned(),
+    let name = match (name, implied) {
+        (Some(name), _) => name,
+        (None, Some(implied)) => return Ok(implied),
         (None, None) => rules
             .first()
             .and_then(|rule| rule.match_.format.first())
-            .cloned()
-            .unwrap_or_else(|| "yaml".to_owned()),
-    })
-}
-
-/// Whether `rule`, or a source of it, reads files of the format `format`.
-fn takes(rule: &Rule, format: &str) -> bool {
-    rule.match_.takes_format(format)
+            .map_or("yaml", String::as_str),
+    };
+    implied
+        .filter(|format| format.name() == name)
+        .or_else(|| dq_core::by_name(name))
+        .ok_or_else(|| {
+            format!(
+                "unknown format '{name}' (formats: {})",
+                format_names().join(", ")
+            )
+        })
 }
 
 fn is_over_files(rule: &Rule) -> bool {
@@ -595,7 +975,7 @@ fn check_case_tests_rules(
     rules: &[Rule],
 ) -> std::result::Result<(), String> {
     if path.is_some() {
-        if rules.iter().any(|rule| takes(rule, format)) {
+        if rules.iter().any(|rule| rule.match_.takes_format(format)) {
             return Ok(());
         }
         let mut names: Vec<&str> = Vec::new();
@@ -615,7 +995,7 @@ fn check_case_tests_rules(
             rule.id
         ));
     }
-    let mut taking = rules.iter().filter(|rule| takes(rule, format));
+    let mut taking = rules.iter().filter(|rule| rule.match_.takes_format(format));
     match taking.find_map(glob_of) {
         Some((id, glob)) => Err(format!(
             "the case needs a `path`: rule {id} has match.glob '{glob}', which would be matched \
@@ -659,80 +1039,74 @@ fn glob_of(rule: &Rule) -> Option<(&str, &str)> {
     }
 }
 
-/// Parse a fixture's `input:` text under `format` with dq's own reader
-/// for it ([`dq_core::by_name`]), so a fixture's input is the value
-/// `dq check` sees in a file: a YAML `.nan` is a number, not `null`, and
-/// `18446744073709551617` keeps its digits. `markdown` gives the AST
-/// (CommonMark and GFM) the `@std/markdown` rules check; `hcl` and
-/// `dockerfile` give their parsers' shapes, a Dockerfile with the
-/// positions its instructions start at. A YAML stream of more than one
-/// document, and a format the runner does not read, yield an
-/// `Err(message)` for the caller to surface as a [`TestOutcome::Error`].
-fn parse_input(input: &str, format: &str) -> std::result::Result<dq_core::Document, String> {
-    const SUPPORTED: [&str; 5] = ["yaml", "json", "markdown", "hcl", "dockerfile"];
-    if !SUPPORTED.contains(&format) {
-        return Err(format!(
-            "format not yet supported in test runner: {format} (supported: yaml, json, markdown, hcl, dockerfile; add it to SUPPORTED in test_runner::parse_input if dq_core::by_name reads it)",
-        ));
-    }
-    let parser =
-        dq_core::by_name(format).ok_or_else(|| format!("{format} format not registered"))?;
-    let doc = parser.parse(input.as_bytes()).map_err(|err| {
+/// Parse a fixture's `input:` text with `format`, dq's own reader, so a
+/// fixture's input is the value `dq check` sees in a file: a YAML `.nan` is a
+/// number, not `null`, and `18446744073709551617` keeps its digits. A YAML
+/// stream of more than one document yields an `Err(message)` for the caller to
+/// surface as a [`TestOutcome::Error`].
+fn parse_input(input: &str, format: &dyn Format) -> std::result::Result<dq_core::Document, String> {
+    let name = format.name();
+    let doc = format.parse(input.as_bytes()).map_err(|err| {
         let place = err
             .place()
             .map(|(line, col)| format!(" (line {line}, column {col})"))
             .unwrap_or_default();
-        format!("{format} parse error: {err}{place}")
+        format!("{name} parse error: {err}{place}")
     })?;
     if let Some(documents) = doc.values() {
         return Err(format!(
-            "{format} parse error: a fixture input holds one document, this one holds {}",
+            "{name} parse error: a fixture input holds one document, this one holds {}",
             documents.len()
         ));
     }
     Ok(doc)
 }
 
-/// Compare what a case expects with what the rules found. The report names the
-/// file of a finding when the case has `several_files`.
+/// For each of `expected`, the place in `actual` of the finding it is met by:
+/// the first that no other before it has.
+fn match_expected(
+    expected: &[ExpectedViolation],
+    actual: &[(usize, Diagnostic)],
+) -> Vec<Option<usize>> {
+    let mut taken = vec![false; actual.len()];
+    let mut find = |expected: &ExpectedViolation| {
+        let mut free = actual
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !taken[*index]);
+        let (index, _) = free.find(|(_, (_, found))| matches_expected(expected, found))?;
+        taken[index] = true;
+        Some(index)
+    };
+    expected.iter().map(&mut find).collect()
+}
+
+/// Compare what a case expects with what the rules found, `matched` by
+/// [`match_expected`]. The report names the file of a finding when the case has
+/// `several_files`.
 fn compare(
     fixture: Utf8PathBuf,
     name: String,
     expected: &[ExpectedViolation],
-    evaluation: &Evaluation,
+    matched: &[Option<usize>],
+    found: &Found,
     several_files: bool,
 ) -> TestOutcome {
-    let actual = &evaluation.diagnostics;
-    let mut actual_matched = vec![false; actual.len()];
-    let mut missing: Vec<String> = Vec::new();
-    for exp in expected {
-        let mut found = false;
-        for (idx, diag) in actual.iter().enumerate() {
-            if actual_matched[idx] {
-                continue;
-            }
-            if matches_expected(exp, diag) {
-                actual_matched[idx] = true;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            missing.push(describe_expected(exp));
-        }
-    }
-    let extra: Vec<String> = actual
+    let missing: Vec<String> = expected
+        .iter()
+        .zip(matched)
+        .filter(|(_, matched)| matched.is_none())
+        .map(|(expected, _)| describe_expected(expected))
+        .collect();
+    let extra: Vec<String> = found
+        .diagnostics
         .iter()
         .enumerate()
-        .filter(|(i, _)| !actual_matched[*i])
-        .map(|(_, d)| describe_actual(d, several_files))
+        .filter(|(index, _)| !matched.contains(&Some(*index)))
+        .map(|(_, (_, diagnostic))| describe_actual(diagnostic, several_files))
         .collect();
 
-    let raised: Vec<String> = evaluation
-        .rule_errors
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+    let raised: Vec<String> = found.rule_errors.iter().map(ToString::to_string).collect();
 
     if missing.is_empty() && extra.is_empty() && raised.is_empty() {
         TestOutcome::Pass { fixture, name }
@@ -815,6 +1189,10 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let path = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).expect("UTF-8 temp path");
         (temp, path)
+    }
+
+    fn format_of(name: &str) -> &'static dyn Format {
+        dq_core::by_name(name).expect(name)
     }
 
     /// A minimal rule that flags any object with `name == ""`.
@@ -909,7 +1287,7 @@ tests:
         write_rule_and_fixture(&dir, RULE_NAME_NOT_EMPTY, fixture);
 
         let outcomes = RuleTester::run_dir(&dir).expect("run");
-        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes.len(), 2, "the second: no case expects a finding");
         match &outcomes[0] {
             TestOutcome::Fail { missing, extra, .. } => {
                 assert!(missing.is_empty());
@@ -993,7 +1371,8 @@ tests:
 
     #[test]
     fn dockerfile_input_goes_through_the_dockerfile_parser() {
-        let doc = parse_input("FROM alpine\nRUN [\"sh\"]\n", "dockerfile").expect("parse");
+        let doc =
+            parse_input("FROM alpine\nRUN [\"sh\"]\n", format_of("dockerfile")).expect("parse");
         let value = doc.value();
         assert_eq!(
             value.to_serde_json(),
@@ -1002,10 +1381,10 @@ tests:
                 {"instruction": "RUN", "arguments": ["sh"], "line": 2},
             ])
         );
-        let err = parse_input("FOO x\n", "dockerfile").expect_err("unknown instruction");
+        let err = parse_input("FOO x\n", format_of("dockerfile")).expect_err("unknown instruction");
         assert!(err.contains("dockerfile parse error"), "got: {err}");
         assert!(err.ends_with(" (line 1, column 1)"), "got: {err}");
-        let err = parse_input("a: 1\nя: @\n", "yaml").expect_err("no token");
+        let err = parse_input("a: 1\nя: @\n", format_of("yaml")).expect_err("no token");
         assert_eq!(
             err,
             "yaml parse error: parse error: found character that cannot start any token, while \
@@ -1014,37 +1393,352 @@ tests:
     }
 
     #[test]
-    fn unsupported_format_in_test_case_yields_error_outcome() {
-        let (_t, dir) = tempdir_utf8();
-        // Use a format that the test runner does NOT have a parse arm for.
-        // M11 Phase 5 wired up `hcl`; pick something we have not extended
-        // yet so the negative path stays exercised.
-        let fixture = r#"
-tests:
-  - name: unsupported format
-    format: ini
-    input: ""
-    expected:
-      violations: []
-"#;
-        write_rule_and_fixture(&dir, RULE_NAME_NOT_EMPTY, fixture);
+    fn a_case_is_read_in_every_format_there_is() {
+        for (keys, input) in [
+            ("format: toml", "a = 1"),
+            ("path: x/Cargo.toml", "a = 1"),
+            ("format: ini", "a = 1"),
+            ("format: dotenv", "a=1"),
+            ("path: .env.local", "a=1"),
+            ("format: xml", "<a/>"),
+            ("format: csv", "a,b"),
+            ("format: ignore-list", "a"),
+        ] {
+            let rule = RULE_NAME_NOT_EMPTY
+                .replace(
+                    "format: yaml",
+                    "format: [yaml, toml, ini, dotenv, xml, csv, ignore-list]",
+                )
+                .replace("select(.name == \"\") | .", "select(. != null) | \"x\"");
+            let case = format!(
+                "  - {{ name: c, {keys}, input: '{input}', \
+                 expected: {{ violations: [{{ rule: test.name-not-empty }}] }} }}\n"
+            );
+            assert_eq!(outcomes_of(&rule, &case), ["pass"], "{keys}");
+        }
+    }
 
-        let outcomes = RuleTester::run_dir(&dir).expect("run");
-        assert_eq!(outcomes.len(), 1);
-        match &outcomes[0] {
-            TestOutcome::Error { error, .. } => {
-                assert!(
-                    error.contains("not yet supported"),
-                    "expected unsupported-format message, got: {error}",
-                );
+    /// Both readers go by the name `ini`; only that of `.properties` reads `\t`
+    /// as a tab.
+    #[test]
+    fn a_properties_file_is_known_by_its_path() {
+        let rule = RULE_NAME_NOT_EMPTY
+            .replace("format: yaml", "format: ini")
+            .replace(".name == \"\"", ".[\"\"].a == \"x\\ty\"");
+        let cases: String = [
+            "path: a.properties",
+            "path: a.properties, format: ini",
+            "path: a.ini",
+            "format: ini",
+        ]
+        .map(|keys| {
+            format!(
+                "  - {{ name: c, {keys}, input: 'a=x\\ty', \
+                 expected: {{ violations: [{{ rule: test.name-not-empty }}] }} }}\n"
+            )
+        })
+        .concat();
+        assert_eq!(outcomes_of(&rule, &cases), ["pass", "pass", "fail", "fail"]);
+    }
+
+    #[test]
+    fn a_format_nobody_has_is_an_error_that_names_the_others() {
+        for keys in ["format: tml", "format: tml, path: a.yaml"] {
+            let case = format!("  - {{ name: c, {keys}, input: '', expected: {{}} }}\n");
+            let outcomes = outcomes_of(RULE_NAME_NOT_EMPTY, &case);
+            assert_eq!(outcomes.len(), 1);
+            let error = &outcomes[0];
+            assert!(
+                error.starts_with("unknown format 'tml' (formats: "),
+                "{error}"
+            );
+            for name in format_names() {
+                assert!(error.contains(name), "no {name}: {error}");
             }
-            other => panic!("expected Error outcome, got {other:?}"),
+        }
+    }
+
+    /// Every outcome of `files`, `(name, text)`, as `file: name: error`.
+    fn errors_in(files: &[(&str, &str)]) -> Vec<String> {
+        let (_t, dir) = tempdir_utf8();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).expect("write");
+        }
+        let outcomes = RuleTester::run_dir(&dir).expect("run").into_iter();
+        let errors = outcomes.filter_map(|outcome| match outcome {
+            TestOutcome::Error {
+                fixture,
+                name,
+                error,
+            } => {
+                let file = fixture.strip_prefix(&dir).expect("below the directory");
+                Some(format!("{file}: {name:?}: {error}").replace(dir.as_str(), "DIR"))
+            }
+            _ => None,
+        });
+        errors.collect()
+    }
+
+    fn rule_named(id: &str) -> String {
+        RULE_NAME_NOT_EMPTY.replace("test.name-not-empty", id)
+    }
+
+    fn case_expecting(id: &str) -> String {
+        format!(
+            "tests: [{{ name: c, input: '{{}}', expected: {{ violations: [{{ rule: {id} }}] }} }}]"
+        )
+    }
+
+    #[test]
+    fn a_rule_no_case_expects_a_finding_of_is_an_error() {
+        let several = format!("{}---{}", rule_named("a.one"), rule_named("a.two"));
+        let clean = "tests: [{ name: c, input: '{}', expected: {} }]";
+        assert_eq!(
+            errors_in(&[
+                ("a.yml", &several),
+                ("a.test.yml", &case_expecting("a.two")),
+                ("b.yml", &rule_named("b.none")),
+                ("c.yml", &rule_named("c.empty")),
+                ("c.test.yml", "tests: []"),
+                ("d.yml", &rule_named("d.clean")),
+                ("d.test.yml", clean),
+                // It fails, and says so itself.
+                ("e.yml", &rule_named("e.fails")),
+                ("e.test.yml", &case_expecting("e.fails")),
+                // The id is that of a rule in another file.
+                ("f.yml", &rule_named("f.other")),
+                ("f.test.yml", &case_expecting("b.none")),
+            ]),
+            [
+                "a.yml: None: rule a.one has no case that expects a finding",
+                "b.yml: None: rule b.none has no case that expects a finding",
+                "c.yml: None: rule c.empty has no case that expects a finding",
+                "d.yml: None: rule d.clean has no case that expects a finding",
+                "f.yml: None: rule f.other has no case that expects a finding",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_used_is_one_error() {
+        let errors = errors_in(&[
+            // The fixture says what is wrong, and nobody knows what it expects.
+            ("a.yml", &rule_named("a.a")),
+            ("a.test.yml", "tests: ["),
+            ("b.yml", "id: b.b"),
+            ("b.test.yml", &case_expecting("b.b")),
+            ("c.yml", "{id: c.c, check: {}}"),
+            // A fixture belongs to it, so it is no other YAML.
+            ("d.yml", "# later"),
+            ("d.test.yml", &case_expecting("d.d")),
+        ]);
+        for (error, start) in errors.iter().zip([
+            "a.test.yml: Some(\"<file>\"): fixture parse error: ",
+            "b.test.yml: Some(\"<file>\"): rule load error: DIR",
+            "c.yml: Some(\"<file>\"): rule load error: DIR",
+            "d.test.yml: Some(\"<file>\"): rule load error: DIR",
+        ]) {
+            assert!(error.starts_with(start), "no {start:?}: {error}");
+        }
+        assert_eq!(errors.len(), 4, "{errors:?}");
+    }
+
+    #[test]
+    fn yaml_with_a_check_or_a_match_and_one_more_key_holds_a_rule() {
+        for text in [
+            "{id: a, check: {}}",
+            "{description: d, match: {}}",
+            "{match: {}, check: {}}",
+            "[1, {severity: x, match: a}]",
+            "a: 1\n---\n- {id: a, check: 1}",
+            "{id: a, id: b, check: 1}",
+            "!rule {id: a, check: 1}",
+            // The rule comes before what is wrong.
+            "{id: a, check: 1}\n---\n[",
+        ] {
+            assert_eq!(YamlHolds::of(text.as_bytes()), YamlHolds::ARule, "{text}");
+        }
+        for text in [
+            "id: a",
+            "check: a",
+            "{check: a, check: b}",
+            "{id: a, description: d, severity: error}",
+            "a: {id: a, check: 1}",
+            "[[{id: a, check: 1}]]",
+            "{1: a, [b]: c, id: a}",
+            "[1, -1, 1.5, true, ~, a, !t x, 18446744073709551616, 0x1, .inf]",
+            "",
+            "# nothing",
+            "~",
+            "---\n",
+            "a: 1\n---\n",
+        ] {
+            assert_eq!(YamlHolds::of(text.as_bytes()), YamlHolds::NoRule, "{text}");
+        }
+        for text in [
+            &b"[\n---\n{id: a, check: 1}"[..],
+            b"{id: a, check: 1",
+            b"{{ if .Values.a }}\nb: 1\n{{ end }}",
+            b"{id: a, check: \xff}",
+            b"\xff\xfei\0d\0",
+        ] {
+            let holds = YamlHolds::of(text);
+            assert!(matches!(holds, YamlHolds::Unreadable(_)), "{holds:?}");
         }
     }
 
     #[test]
+    fn yaml_that_holds_no_rule_is_passed_over() {
+        let errors = errors_in(&[
+            ("compose.yml", "services: {a: {image: b}}"),
+            (
+                "hooks.yaml",
+                "- {id: a, description: d, entry: e, language: system}",
+            ),
+            ("template.yaml", "{{ if .Values.a }}"),
+            ("a.yml", &rule_named("a.a")),
+        ]);
+        assert_eq!(
+            errors,
+            ["a.yml: None: rule a.a has no case that expects a finding"]
+        );
+    }
+
+    #[test]
+    fn every_yaml_file_below_the_rules_of_a_project_has_to_load() {
+        let (_t, dir) = tempdir_utf8();
+        let rules = dir.join("sub").join(".dq").join("rules");
+        std::fs::create_dir_all(&rules).expect("directory");
+        std::fs::write(dir.join("out.yml"), b"id: \xff").expect("write");
+        std::fs::write(rules.join("latin.yml"), b"id: \xff").expect("write");
+        std::fs::write(rules.join("quote.yml"), "id: 'a").expect("write");
+        std::fs::write(rules.join("typo.yml"), "{idd: a, chek: {}}").expect("write");
+        for from in [&dir, &rules] {
+            let outcomes = RuleTester::run_dir(from).expect("run");
+            let files: Vec<_> = outcomes.iter().map(|o| o.file().file_name()).collect();
+            let expected = ["latin.yml", "quote.yml", "typo.yml"].map(Some);
+            assert_eq!(files, expected, "{from}: {outcomes:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_link_in_the_rules_of_a_project_leads_to_has_to_load() {
+        let (_t, dir) = tempdir_utf8();
+        std::fs::create_dir_all(dir.join(".dq/rules")).expect("directory");
+        std::fs::create_dir(dir.join("shared")).expect("directory");
+        std::fs::write(dir.join("shared/typo.yml"), "{idd: a, chek: {}}").expect("write");
+        assert_eq!(RuleTester::run_dir(&dir).expect("run").len(), 0);
+        std::os::unix::fs::symlink(dir.join("shared"), dir.join(".dq/rules/shared")).expect("link");
+        assert_eq!(RuleTester::run_dir(&dir).expect("run").len(), 1);
+    }
+
+    #[test]
+    fn rules_that_share_an_id_are_seen_each_by_its_own_finding() {
+        let of =
+            |format: &str| rule_named("a.a").replace("format: yaml", &format!("format: {format}"));
+        let both = format!("{}---{}", of("yaml"), of("json"));
+        let fires = |format: &str| {
+            format!(
+                "{{ name: c, format: {format}, input: '{{\"name\": \"\"}}', \
+                 expected: {{ violations: [{{ rule: a.a }}] }} }}"
+            )
+        };
+        let run = |cases: &str| {
+            let fixture = format!("tests: [{cases}]");
+            errors_in(&[("a.yml", &both), ("a.test.yml", &fixture)])
+        };
+        assert_eq!(
+            run(&fires("yaml")),
+            ["a.yml: None: rule a.a has no case that expects a finding"]
+        );
+        let cases = format!("{}, {}", fires("yaml"), fires("json"));
+        assert_eq!(run(&cases), [""; 0]);
+    }
+
+    #[test]
+    fn a_rule_is_not_seen_by_a_nested_one_with_its_id() {
+        let rules = "
+id: a.outer
+description: d
+severity: error
+match: {format: yaml}
+check:
+  extract: '[{value: .a, format: \"json\", anchor: \"\"}]'
+  message: m
+  nested: {id: a.leaf, description: d, severity: error, match: {format: json}, check: {jq: '.[]', message: m}}
+---
+id: a.leaf
+description: d
+severity: error
+match: {format: yaml}
+check: {jq: 'select(.never)', message: m}
+";
+        let case = "tests: [{ name: c, input: 'a: \"[1]\"', \
+                    expected: { violations: [{ rule: a.leaf }] } }]";
+        assert_eq!(
+            errors_in(&[("a.yml", rules), ("a.test.yml", case)]),
+            ["a.yml: None: rule a.leaf has no case that expects a finding"]
+        );
+    }
+
+    #[test]
+    fn a_composite_is_seen_by_the_ids_its_findings_have() {
+        let composite = "
+id: a.outer
+description: d
+severity: error
+match: {format: yaml}
+check:
+  extract: .
+  message: m
+  nested: {id: a.leaf, description: d, severity: error, match: {format: json}, check: {jq: ., message: m}}
+";
+        for (id, seen) in [
+            ("a.leaf", true),
+            ("a.outer.parse-failed", true),
+            ("a.leaf.parse-failed", false),
+            ("a.other", false),
+        ] {
+            let errors = errors_in(&[("a.yml", composite), ("a.test.yml", &case_expecting(id))]);
+            assert_eq!(errors.is_empty(), seen, "{id}: {errors:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cases_of_every_link_to_a_rule_file_count_together() {
+        let (_t, dir) = tempdir_utf8();
+        write_rule_and_fixture(
+            &dir,
+            &format!("{}---{}", rule_named("a.one"), rule_named("a.two")),
+            &case_expecting("a.one"),
+        );
+        for (link, id) in [("x", Some("a.two")), ("y", None)] {
+            std::fs::create_dir(dir.join(link)).expect("directory");
+            std::os::unix::fs::symlink(
+                dir.join("name-not-empty.yml"),
+                dir.join(link).join("r.yml"),
+            )
+            .expect("link");
+            if let Some(id) = id {
+                std::fs::write(dir.join(link).join("r.test.yml"), case_expecting(id))
+                    .expect("fixture");
+            }
+        }
+        let outcomes = RuleTester::run_dir(&dir).expect("run");
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o, TestOutcome::Fail { .. }))
+        );
+    }
+
+    #[test]
     fn yaml_and_json_inputs_read_as_check_reads_them() {
-        let doc = parse_input("x: .nan\ny: 18446744073709551617\n", "yaml").expect("yaml");
+        let doc =
+            parse_input("x: .nan\ny: 18446744073709551617\n", format_of("yaml")).expect("yaml");
         let value = doc.value();
         let dq_core::Value::Map(map) = value else {
             panic!("expected a map: {value:?}");
@@ -1055,15 +1749,15 @@ tests:
             map.get("y"),
             Some(&dq_core::Value::BigInt("18446744073709551617".into()))
         );
-        let doc = parse_input(r#"{"y": 18446744073709551617}"#, "json").expect("json");
+        let doc = parse_input(r#"{"y": 18446744073709551617}"#, format_of("json")).expect("json");
         assert!(matches!(doc.value(), dq_core::Value::Map(map)
             if map.get("y") == Some(&dq_core::Value::BigInt("18446744073709551617".into()))));
-        let err = parse_input("a: 1\n---\nb: 2\n", "yaml").expect_err("stream");
+        let err = parse_input("a: 1\n---\nb: 2\n", format_of("yaml")).expect_err("stream");
         assert!(
             err.contains("holds one document, this one holds 2"),
             "{err}"
         );
-        let err = parse_input("a: [", "yaml").expect_err("broken");
+        let err = parse_input("a: [", format_of("yaml")).expect_err("broken");
         assert!(err.starts_with("yaml parse error: "), "{err}");
     }
 
@@ -1098,13 +1792,15 @@ tests:
     }
 
     /// Runs `cases`, the items of a `tests:` list, against `rule` and gives
-    /// each outcome as `pass`, `fail` or the error text.
+    /// the outcome of each as `pass`, `fail` or the error text; not whether
+    /// one expects a finding.
     fn outcomes_of(rule: &str, cases: &str) -> Vec<String> {
         let (_t, dir) = tempdir_utf8();
         write_rule_and_fixture(&dir, rule, &format!("tests:\n{cases}"));
         RuleTester::run_dir(&dir)
             .expect("run")
             .into_iter()
+            .filter(|outcome| !matches!(outcome, TestOutcome::Error { name: None, .. }))
             .map(|outcome| match outcome {
                 TestOutcome::Pass { .. } => "pass".to_owned(),
                 TestOutcome::Fail { .. } => "fail".to_owned(),
@@ -1317,7 +2013,7 @@ tests:
         write_rule_and_fixture(&dir, rule, fixture);
 
         let outcomes = RuleTester::run_dir(&dir).expect("run");
-        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes.len(), 2, "the second: no case expects a finding");
         match &outcomes[0] {
             TestOutcome::Fail {
                 name,

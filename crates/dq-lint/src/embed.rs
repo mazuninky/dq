@@ -447,7 +447,7 @@ static GITHUB_ACTIONS_RULE_FILES: &[(&str, &str)] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// markdown — 19 rules (M11 Phase 4 added the composite `code-blocks-yaml-valid`)
+// markdown — 17 rules (M11 Phase 4 added the composite `code-blocks-yaml-valid`)
 // ---------------------------------------------------------------------------
 
 static MARKDOWN_RULES: &str = concat!(
@@ -484,10 +484,6 @@ static MARKDOWN_RULES: &str = concat!(
     include_str!("../rules/markdown/no-trailing-spaces-in-headings.yml"),
     "\n---\n",
     include_str!("../rules/markdown/single-h1.yml"),
-    "\n---\n",
-    include_str!("../rules/markdown/table-header-required.yml"),
-    "\n---\n",
-    include_str!("../rules/markdown/table-pipes-aligned.yml"),
 );
 
 static MARKDOWN_TESTS: &[(&str, &str)] = &[
@@ -559,14 +555,6 @@ static MARKDOWN_TESTS: &[(&str, &str)] = &[
         "single-h1.test.yml",
         include_str!("../rules/markdown/single-h1.test.yml"),
     ),
-    (
-        "table-header-required.test.yml",
-        include_str!("../rules/markdown/table-header-required.test.yml"),
-    ),
-    (
-        "table-pipes-aligned.test.yml",
-        include_str!("../rules/markdown/table-pipes-aligned.test.yml"),
-    ),
 ];
 
 static MARKDOWN_RULE_FILES: &[(&str, &str)] = &[
@@ -637,14 +625,6 @@ static MARKDOWN_RULE_FILES: &[(&str, &str)] = &[
     (
         "single-h1.yml",
         include_str!("../rules/markdown/single-h1.yml"),
-    ),
-    (
-        "table-header-required.yml",
-        include_str!("../rules/markdown/table-header-required.yml"),
-    ),
-    (
-        "table-pipes-aligned.yml",
-        include_str!("../rules/markdown/table-pipes-aligned.yml"),
     ),
 ];
 

@@ -95,8 +95,10 @@ response (403 with `X-RateLimit-Remaining: 0`) adds a hint to set
 `self update [--to VER] [--dry-run]` downloads the release archive for the
 running platform through the `self_update` crate (the `.tar.gz` / `.zip`
 asset whose name carries the target; `.sha256` and `.sig` sidecars are never
-taken for the archive), checks its SHA-256 and replaces the binary
-atomically. `--to` may also install an older release.
+taken for the archive), checks its SHA-256, takes `dq-<version>-<target>/dq` out of
+it and replaces the binary atomically. `--to` takes a version with or without `v` and
+may also install an older release. Releases up to 2026.53.2 look for the binary at the
+root of the archive and cannot update themselves.
 
 The SHA-256 check runs after the download and before anything is
 extracted. `self update` downloads the release's `dq-checksums.txt` — not
@@ -117,7 +119,8 @@ compromised release. The build-provenance attestation is not checked;
 `gh attestation verify` does that.
 
 `--dry-run` resolves the release, downloads the archive and
-`dq-checksums.txt`, runs the same check, prints the archive it would
+`dq-checksums.txt`, runs the same check, looks for the binary in the archive (exit 7
+when it is not there, as for an update), prints the archive it would
 install, the path it would replace and the verified digest, and replaces
 nothing. It skips the confirmation prompt and the install-directory
 writability probe; when no newer release exists it prints

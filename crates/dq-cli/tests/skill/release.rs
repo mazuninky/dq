@@ -8,6 +8,7 @@
 //!     cargo test -p dq-cli --test cli_skill
 //! ```
 
+use std::ffi::OsString;
 use std::process::Stdio;
 
 use pretty_assertions::assert_eq;
@@ -333,7 +334,14 @@ fn a_reader_that_is_gone_leaves_a_whole_skill() {
         let mut sh = Command::new("/bin/sh");
         sh.env_clear()
             .env("HOME", &home.root)
-            .env("PATH", "/usr/bin:/bin")
+            .env(
+                "PATH",
+                path_of(&[
+                    dq.parent().expect("parent"),
+                    Path::new("/usr/bin"),
+                    Path::new("/bin"),
+                ]),
+            )
             .env("DQ", &dq)
             .current_dir(&home.root)
             .args([
@@ -362,9 +370,11 @@ fn the_output_is_whole_in_a_pipe_and_in_a_file() {
     let text = json!(vec!["some text"; 50_000]).to_string();
     fs::write(home.root.join("l.json"), &text).expect("write");
     let out = fs::File::create(home.root.join("out.json")).expect("create");
-    let mut dq = std::process::Command::new(assert_cmd::cargo::cargo_bin("dq"));
+    let binary = assert_cmd::cargo::cargo_bin("dq");
+    let mut dq = std::process::Command::new(&binary);
     dq.env_clear()
         .env("HOME", &home.root)
+        .env("PATH", binary.parent().expect("parent"))
         .current_dir(&home.root)
         .args(["get", "-F", "jsonl", "l.json", ""])
         .stdin(Stdio::null());
@@ -391,9 +401,11 @@ fn many_ordinary_commands_at_once() {
     let home = home();
     let children: Vec<_> = (0..16)
         .map(|_| {
-            std::process::Command::new(assert_cmd::cargo::cargo_bin("dq"))
+            let dq = assert_cmd::cargo::cargo_bin("dq");
+            std::process::Command::new(&dq)
                 .env_clear()
                 .env("HOME", &home.root)
+                .env("PATH", dq.parent().expect("parent"))
                 .current_dir(&home.root)
                 .args(["get", "a.json", "/a"])
                 .stdin(Stdio::null())
@@ -414,4 +426,205 @@ fn many_ordinary_commands_at_once() {
     home.dq().args(["get", "a.json", "/a"]).assert().success();
     assert_eq!(version(&home), VERSION);
     assert!(!skill(&home).iter().any(|(path, _)| path.contains(".tmp")));
+}
+
+/// Directories outside the home directory: one with a copy of this dq, one
+/// with another dq, which does nothing, and an empty one.
+struct Elsewhere {
+    /// Held for its `Drop`.
+    _tmp: TempDir,
+    root: PathBuf,
+}
+
+impl Elsewhere {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        for dir in ["copy", "other", "empty"] {
+            fs::create_dir(root.join(dir)).expect("mkdir");
+        }
+        // By `cp`: a file this process wrote may still be open for writing
+        // in a child of another test, and Linux does not run such a file.
+        let status = std::process::Command::new("/bin/cp")
+            .arg(installed())
+            .arg(root.join("copy/dq"))
+            .status()
+            .expect("cp");
+        assert!(status.success());
+        fs::write(root.join("other/dq"), "#!/bin/sh\nexit 0\n").expect("write");
+        chmod(&root.join("other/dq"), 0o755);
+        Self { _tmp: tmp, root }
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+}
+
+/// The dq under test, where the build put it.
+pub(super) fn installed() -> PathBuf {
+    let home = Home::new();
+    PathBuf::from(home.dq().get_program())
+}
+
+/// The directory of [`installed`].
+pub(super) fn installed_dir() -> PathBuf {
+    installed().parent().expect("parent").to_owned()
+}
+
+/// A `PATH` of these directories.
+fn path_of(dirs: &[&Path]) -> OsString {
+    std::env::join_paths(dirs).expect("no colon in a directory of the tests")
+}
+
+/// The dq at `program` with `path` for its `PATH`, or with none.
+fn dq_at(home: &Home, program: &Path, path: Option<&OsString>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear().current_dir(&home.root).arg("--no-color");
+    cmd.env("HOME", &home.root);
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
+
+/// Run ordinary commands as the dq at `program` with `path`: each does what
+/// it does where no skill is installed, and the skill stays as it was.
+fn assert_left_alone(program: &Path, path: Option<&OsString>, case: &str) {
+    for args in [
+        &["get", "a.json", "/a"][..],
+        &["get", "a.json", "/b"],
+        &["validate", "bad.json"],
+    ] {
+        let without = home();
+        without.ok(&["remove"]);
+        let expected = without.finish(without.dq().args(args));
+
+        let home = home();
+        let before = tree(&home.root);
+        let said = home.finish(dq_at(&home, program, path).args(args));
+        assert_eq!(said, expected, "{case}: {args:?}");
+        assert_eq!(tree(&home.root), before, "{case}: {args:?}");
+    }
+}
+
+/// Run an ordinary command as the dq at `program` with `path`: the skill is
+/// brought to this version, and the command says what it says.
+fn assert_updates(program: &Path, path: &OsString, case: &str) {
+    let home = home();
+    let said = home.finish(dq_at(&home, program, Some(path)).args(["get", "a.json", "/a"]));
+    assert_eq!(said, (0, "1\n".to_owned(), String::new()), "{case}");
+    assert_eq!(version(&home), VERSION, "{case}");
+}
+
+/// A dq run from a build or download directory is not the installed one.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "cargo test --release -p dq-cli --test cli_skill"
+)]
+fn a_copy_that_path_does_not_lead_to_leaves_the_skill_alone() {
+    let at = Elsewhere::new();
+    let copy = at.dir("copy/dq");
+    for (case, path) in [
+        ("another dq", Some(path_of(&[&at.dir("other")]))),
+        ("the installed dq", Some(path_of(&[&installed_dir()]))),
+        ("no dq", Some(path_of(&[&at.dir("empty")]))),
+        ("an empty PATH", Some(OsString::new())),
+        ("no PATH", None),
+    ] {
+        assert_left_alone(&copy, path.as_ref(), case);
+    }
+    // The same copy, once it is the dq that PATH leads to.
+    let first = path_of(&[&at.dir("copy"), &installed_dir()]);
+    assert_updates(&copy, &first, "the copy first on PATH");
+    assert_left_alone(&installed(), Some(&first), "behind the copy");
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "cargo test --release -p dq-cli --test cli_skill"
+)]
+fn a_second_installation_behind_the_first_leaves_the_skill_alone() {
+    let at = Elsewhere::new();
+    let path = path_of(&[&at.dir("other"), &installed_dir()]);
+    assert_left_alone(&installed(), Some(&path), "behind another dq");
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "cargo test --release -p dq-cli --test cli_skill"
+)]
+fn a_file_named_dq_that_cannot_be_run_is_not_the_first_dq() {
+    let at = Elsewhere::new();
+    let [plain, directory, dangling] = ["plain", "directory", "dangling"].map(|name| at.dir(name));
+    for dir in [&plain, &directory, &dangling] {
+        fs::create_dir(dir).expect("mkdir");
+    }
+    fs::write(plain.join("dq"), "#!/bin/sh\nexit 0\n").expect("write");
+    chmod(&plain.join("dq"), 0o644);
+    fs::create_dir(directory.join("dq")).expect("mkdir");
+    symlink(at.dir("gone"), dangling.join("dq")).expect("symlink");
+    for (case, before) in [
+        ("a file that is not executable", plain),
+        ("a directory", directory),
+        ("a link to nothing", dangling),
+        ("a directory that is not there", at.dir("gone")),
+    ] {
+        let path = path_of(&[&before, &installed_dir()]);
+        assert_updates(&installed(), &path, case);
+    }
+}
+
+/// As brew makes it: a relative link in `bin` to the file of one version.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "cargo test --release -p dq-cli --test cli_skill"
+)]
+fn a_dq_that_path_leads_to_through_a_link_updates_the_skill() {
+    let at = Elsewhere::new();
+    let bin = at.dir("bin");
+    fs::create_dir(&bin).expect("mkdir");
+    symlink("../copy/dq", bin.join("dq")).expect("symlink");
+    let path = path_of(&[&bin]);
+    for (case, program) in [
+        ("started by the link", bin.join("dq")),
+        ("started by the file it leads to", at.dir("copy/dq")),
+    ] {
+        assert_updates(&program, &path, case);
+    }
+    // Started by name, as a shell does it.
+    let home = home();
+    let mut sh = Command::new("/bin/sh");
+    sh.env_clear()
+        .env("HOME", &home.root)
+        .env("PATH", &path)
+        .current_dir(&home.root)
+        .args(["-c", "exec dq get a.json /a"]);
+    let said = home.finish(&mut sh);
+    assert_eq!(said, (0, "1\n".to_owned(), String::new()));
+    assert_eq!(version(&home), VERSION);
+    // Another dq through the same link is not this one.
+    assert_left_alone(&installed(), Some(&path), "the link leads elsewhere");
+}
+
+/// Asked for by name, the skill is written by whatever dq is asked.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "cargo test --release -p dq-cli --test cli_skill"
+)]
+fn skill_update_and_install_of_a_copy_still_write_the_skill() {
+    let at = Elsewhere::new();
+    let path = path_of(&[&at.dir("other")]);
+    for command in ["update", "install"] {
+        let home = home();
+        let (code, _, stderr) =
+            home.finish(dq_at(&home, &at.dir("copy/dq"), Some(&path)).args(["skill", command]));
+        assert_eq!((code, stderr.as_str()), (0, ""), "{command}");
+        assert_eq!(version(&home), VERSION, "{command}");
+    }
 }

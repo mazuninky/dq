@@ -420,7 +420,7 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 **Decisions and reasons**
 
 - **An own command** (owner) instead of `npx skills`: no Node, no network, and the skill is always the one of this version.
-- **The skill is updated on the first run of a new version** (owner), an exception to "one command, one operation, no hidden state". A package manager has no moment for it: Homebrew runs `post_install` in a sandbox with a temporary `HOME`. The exception is narrow: only files dq wrote and nobody edited, only where the user had it installed, only when the version changes, silent, without effect on the exit code, off with `DQ_NO_SKILL_UPDATE` and under `CI`. Turned down: a hint to run a command.
+- **The skill is updated on the first run of a new version** (owner), an exception to "one command, one operation, no hidden state". A package manager has no moment for it: Homebrew runs `post_install` in a sandbox with a temporary `HOME`. The exception is narrow: only files dq wrote and nobody edited, only where the user had it installed, only when the version changes, only by the dq that `PATH` leads to (since 2026-12-31: a build started once from a temporary directory had rewritten the skill of the installed one), silent, without effect on the exit code, off with `DQ_NO_SKILL_UPDATE` and under `CI`. Turned down: a hint to run a command.
 - **What dq wrote is known by a manifest with hashes**, `.dq-skill.json`. Without it a directory is someone else's, whoever made it, so there is no migration from other installers (owner).
 - **`~/.agents/skills` and a link from Claude Code** (owner), not a list of agents to keep current. The copy is one; the link is made only by `install`.
 - **The automatic update is in release builds only**, so that developing and testing dq cannot touch the developer's skill; CI runs its tests in a build without debug assertions.
@@ -441,7 +441,7 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **The leading `./` is dropped from the path and from the glob**, so that a rule written for `./k8s/**` goes on matching. Nothing else about paths is normalised. The price is in globs that counted on the dot: `*/*.yaml` matched `./a.yaml`, a file of no directory, and no longer does; neither does `./` inside braces or behind a backslash; and `./**` is now `**`, which also matches a path that leads out of the directory (`../w/a.yaml`).
 - **An error counts rules over the whole file**, whichever way they are written, so that a rule has one number in a list, a stream and a mix of both.
 
-**Deferred or left out.** `dq rules add FILE` does not check the file's rules. `dq test` does not read a TOML input.
+**Deferred or left out.** `dq rules add FILE` does not check the file's rules.
 
 ## 2026-12-30 — HCL findings carry their line and column
 
