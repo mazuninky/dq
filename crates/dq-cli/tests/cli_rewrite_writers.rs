@@ -713,23 +713,34 @@ fn a_rewrite_that_would_not_read_back_as_the_edit_is_refused() {
         "cannot write '/s/ k': section 's' key ' k': a key cannot begin or end with a blank in \
          INI\n",
     );
-    // What needs a quote or an escape gets it, and reads back as it was set.
-    for (pointer, value, want, read) in [
+    // Nor, as it has no escapes, for a key with its delimiter.
+    refused(
+        "a.ini",
+        ini,
+        &["set", "a.ini", "/s/k=x", "y"],
+        7,
+        "cannot write '/s/k=x': section 's' key 'k=x': a key cannot hold `=` in INI\n",
+    );
+    // What needs a quote or, in `.properties`, an escape gets it, and reads
+    // back as it was set.
+    for (name, pointer, value, want, read) in [
         (
+            "a.ini",
             "/s/k",
             " v ",
             "[s]\nk=\" v \"\n",
             serde_json::json!({"k": " v "}),
         ),
         (
+            "a.properties",
             "/s/k=x",
             "y",
             "[s]\nk=v\nk\\=x=y\n",
             serde_json::json!({"k": "v", "k=x": "y"}),
         ),
     ] {
-        edits_to("a.ini", ini, &["set", "a.ini", pointer, value], want);
-        let out = run("a.ini", want, &["-F", "json", "get", "a.ini", "/s"]);
+        edits_to(name, ini, &["set", name, pointer, value], want);
+        let out = run(name, want, &["-F", "json", "get", name, "/s"]);
         let got: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON");
         assert_eq!(got, read, "{want}");
     }

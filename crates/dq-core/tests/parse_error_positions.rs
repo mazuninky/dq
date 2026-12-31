@@ -18,7 +18,10 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use dq_core::{Document, Error, by_name, parse_json_with_spans, parse_yaml_stream_with_spans};
+use camino::Utf8Path;
+use dq_core::{
+    Document, Error, by_name, detect, parse_json_with_spans, parse_yaml_stream_with_spans,
+};
 
 const BOM: &str = "\u{feff}";
 
@@ -85,7 +88,12 @@ fn place(result: dq_core::Result<Document>) -> Result<Place, String> {
 }
 
 fn parse(format: &str, input: &[u8]) -> Result<Place, String> {
-    place(by_name(format).expect("known format").parse(input))
+    let format = match format {
+        // It goes by the name of INI.
+        "properties" => detect(Utf8Path::new("a.properties")),
+        name => by_name(name),
+    };
+    place(format.expect("known format").parse(input))
 }
 
 /// The line, the column and the source line of byte `at` of `bytes`, by
@@ -2321,27 +2329,18 @@ const OPEN_HEADER: &str = "the section header is not closed";
 const NO_DELIMITER: &str = "the line has neither `=` nor `:`";
 
 fn ini() -> Vec<Row> {
-    let long = long("a=", "\\xzzzz", "");
     vec![
         row(
             "empty key",
-            "[s]\na=1\n  = 2\n",
+            "[r]\n[s]\n  = 2\n",
             (3, 3),
             10..11,
             "  = 2",
             "missing key",
         ),
         row(
-            "multi-byte before",
-            "😀=1\n😀=\"😀\\xzzzz\"\n",
-            (2, 16),
-            22..23,
-            "😀=\"😀\\xzzzz\"",
-            ESCAPE,
-        ),
-        row(
             "tab",
-            "[s]\nя=1\n\t=\t2\n",
+            "я=1\n[s]\n\t=\t2\n",
             (3, 2),
             10..11,
             "\t=\t2",
@@ -2354,14 +2353,6 @@ fn ini() -> Vec<Row> {
             12..13,
             "= 2",
             "missing key",
-        ),
-        row(
-            "CRLF, at a line break",
-            "я=\\x12z\r\nb=1\r\n",
-            (1, 9),
-            8..9,
-            "я=\\x12z",
-            ESCAPE,
         ),
         row(
             "lone CR",
@@ -2390,9 +2381,9 @@ fn ini() -> Vec<Row> {
         ),
         row(
             "a header closed on the next line",
-            "я=1\n [a\nb]\nk=1\n",
+            " я=1\n [a\nb]\nk=1\n",
             (2, 2),
-            6..8,
+            7..9,
             " [a",
             OPEN_HEADER,
         ),
@@ -2423,10 +2414,35 @@ fn ini() -> Vec<Row> {
         ),
         row(
             "no delimiter, blanks around it",
-            "я=1\n \tя x \nk=1\n",
+            " \tя=1\n \tя x \nk=1\n",
+            (2, 3),
+            9..13,
+            " \tя x ",
+            NO_DELIMITER,
+        ),
+        // Blanks in front that make the line no deeper than its key.
+        row(
+            "no delimiter, blanks below a tab",
+            "\ta=1\n  flag\n",
             (2, 3),
             7..11,
-            " \tя x ",
+            "  flag",
+            NO_DELIMITER,
+        ),
+        row(
+            "no delimiter, a header above the deeper line",
+            "a=1\n[s]\n  flag\n",
+            (3, 3),
+            10..14,
+            "  flag",
+            NO_DELIMITER,
+        ),
+        row(
+            "no delimiter, below a value of several lines",
+            "a=\n  я\n\nflag\n",
+            (4, 1),
+            9..13,
+            "flag",
             NO_DELIMITER,
         ),
         row(
@@ -2445,29 +2461,14 @@ fn ini() -> Vec<Row> {
             "flag",
             NO_DELIMITER,
         ),
+        // A quote joins no lines.
         row(
-            "end of file in a quoted value",
-            "я='x\n",
+            "no delimiter, below an open quote",
+            "я=\"x\nline2\"\nb=1\n",
             (2, 1),
-            6..6,
-            "",
-            "expecting \"[Some('\\'')]\" but found EOF.",
-        ),
-        row(
-            "end of file in an escape",
-            "a=1\nя=\\x1",
-            (2, 7),
-            10..10,
-            "я=\\x1",
-            "expecting \"",
-        ),
-        row(
-            "long line",
-            format!("{long}\n"),
-            (1, 1498),
-            1497..1498,
-            long,
-            ESCAPE,
+            6..12,
+            "line2\"",
+            NO_DELIMITER,
         ),
         row(
             "not UTF-8",
@@ -2485,12 +2486,114 @@ fn ini() -> Vec<Row> {
             "a=\u{fffd}",
             "invalid UTF-8 in INI input",
         ),
+        // A `\` at the end of a line does not join the next to it.
+        row(
+            "no delimiter, a backslash at the end",
+            "a=1\nя\\\nb=2\n",
+            (2, 1),
+            4..7,
+            "я\\",
+            NO_DELIMITER,
+        ),
+        row(
+            "no delimiter, below a backslash",
+            "я=a\\\nflag\n",
+            (2, 1),
+            6..10,
+            "flag",
+            NO_DELIMITER,
+        ),
+    ]
+}
+
+/// `.properties`: INI with escapes, in which no line is a deeper one.
+fn properties() -> Vec<Row> {
+    let long = long("a=", "\\xzzzz", "");
+    vec![
+        row(
+            "multi-byte before",
+            "😀=1\n😀=\"😀\\xzzzz\"\n",
+            (2, 16),
+            22..23,
+            "😀=\"😀\\xzzzz\"",
+            ESCAPE,
+        ),
+        row(
+            "CRLF, at a line break",
+            "я=\\x12z\r\nb=1\r\n",
+            (1, 9),
+            8..9,
+            "я=\\x12z",
+            ESCAPE,
+        ),
+        row(
+            "end of file in an escape",
+            "a=1\nя=\\x1",
+            (2, 7),
+            10..10,
+            "я=\\x1",
+            "expecting \"",
+        ),
+        row(
+            "long line",
+            format!("{long}\n"),
+            (1, 1498),
+            1497..1498,
+            long,
+            ESCAPE,
+        ),
+        // Told where the file ends, unlike in INI.
+        row(
+            "end of file in a quoted value",
+            "я='x\n",
+            (2, 1),
+            6..6,
+            "",
+            "expecting \"[Some('\\'')]\" but found EOF.",
+        ),
+        row(
+            "an escape in a deeper line",
+            "a=1\n  b=я\\xzzzz\n",
+            (2, 12),
+            15..16,
+            "  b=я\\xzzzz",
+            ESCAPE,
+        ),
+        row(
+            "no delimiter, deeper than the key above",
+            "a=1\n  я\nb=2\n",
+            (2, 3),
+            6..8,
+            "  я",
+            NO_DELIMITER,
+        ),
+        row(
+            "no delimiter, below a continued line",
+            "я=a\\\nb\nflag\n",
+            (3, 1),
+            8..12,
+            "flag",
+            NO_DELIMITER,
+        ),
+        row(
+            "empty key, deeper than the key above",
+            "[s]\na=1\n  = 2\n",
+            (3, 3),
+            10..11,
+            "  = 2",
+            "missing key",
+        ),
     ]
 }
 
 #[test]
 fn ini_positions() {
     check("ini", &ini());
+}
+
+#[test]
+fn properties_positions() {
+    check("properties", &properties());
 }
 
 const UNKNOWN: &str = "unknown instruction `FRUM`";
@@ -2877,6 +2980,7 @@ fn corpus() -> Vec<(&'static str, Vec<Row>)> {
         ("tsv", delimited('\t')),
         ("dotenv", dotenv()),
         ("ini", ini()),
+        ("properties", properties()),
         ("dockerfile", dockerfile()),
         ("ignore-list", ignore_list()),
         ("frontmatter", front_matter()),
@@ -2941,7 +3045,11 @@ fn a_line_above_moves_an_error_down_by_one() {
             || row.input[bom..].starts_with(b"# escape")
             || format == "frontmatter";
         // … these read no comment that ends in a lone CR …
-        let no_cr = cr_only && matches!(format, "toml" | "hcl" | "dotenv" | "ini" | "dockerfile");
+        let no_cr = cr_only
+            && matches!(
+                format,
+                "toml" | "hcl" | "dotenv" | "ini" | "properties" | "dockerfile"
+            );
         // … and these no blank or comment line behind a byte order mark.
         let no_bom = bom > 0 && matches!(format, "jsonl" | "dotenv");
         if row.span.start < bom || top_of_file || no_cr || no_bom {
@@ -2950,7 +3058,7 @@ fn a_line_above_moves_an_error_down_by_one() {
         let mut above = match format {
             "json" | "jsonl" | "csv" | "tsv" => "",
             "xml" => "<!-- я😀 -->",
-            "ini" => "; я😀",
+            "ini" | "properties" => "; я😀",
             _ => "# я😀",
         }
         .to_owned();

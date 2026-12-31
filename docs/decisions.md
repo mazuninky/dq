@@ -534,4 +534,21 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **A pattern that the engine for regular expressions cannot express is an error.** Another match with exit 0 would be worse than none.
 - **`fancy-regex`** for look-around and back-references: it was in the tree already, through the JSON Schema validator.
 
-**Deferred or left out.** `?//`; `dq EXPR FILE` as a short form; output in other formats; the same engine for `query` and rules.
+**Deferred or left out.** `?//`; output in other formats; the same engine for `query` and rules.
+
+## 2026-12-31 — `dq EXPR`, and INI values over several lines
+
+**What it did.** `dq '.a.b' FILE` runs as `dq jq '.a.b' FILE`; a deeper line of an INI file continues the value above it. Behaviour: [reference/jq-mode.md](reference/jq-mode.md#the-short-call), [reference/formats.md](reference/formats.md#ini--properties).
+
+**Decisions and reasons**
+
+- **Short for `jq`, not for `query`.** Who writes `dq '.a.b' f` or `dq -r …` writes jq, and gets its options, its JSON and its exit codes. `query` prints an object in dq's own console form, which no other program reads.
+- **A command wins over a program of the same name.** `keys`, `type` and `paths` are both. Every line that worked before means the same; only usage errors became calls.
+- **A plain word is never taken for a program.** `dq valdate f.yaml` stays an error with the right suggestion, instead of an error of a jq program.
+- **What is on the disk does not decide.** `dq config.yaml` is a program that does not compile, wherever it is typed; where the file exists the error says so.
+- **INI goes by Python's rule**, since the files with such values are Python's: a line is part of the value by its depth, not by what is in it. A rule that spares lines with `=` would read `setenv =` followed by `A = b` as two keys.
+- **`\` is a plain character in INI.** With escapes, `set` of one key of a `tox.ini` changed the patterns under another one: `\(` came back as `(`. Any set of escapes has such a case, as some program reads the same text without them. The price is that git's `\t` is read as two characters, and that a few values have no spelling and are refused.
+- **Mixed tabs and spaces are not compared by count.** Python counts characters; where neither indentation begins with the other, dq reads the line as a key, as before.
+- **`.properties` files keep their escapes and Java's rule for indentation**, though both go by the name `ini`: a deeper line written there would be another key to a Java reader. The file name tells the two apart, also against `--input-format ini`, which names both.
+
+**Deferred or left out.** `-F` for the short call; editing with it (`dq -i EXPR FILE`); a name of its own for `.properties`, for standard input and `convert`; the rest of Java's rules for them (`\uXXXX`, `!`, a blank as separator).

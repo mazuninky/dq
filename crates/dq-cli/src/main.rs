@@ -1,17 +1,18 @@
 //! `dq` binary entry point.
 //!
 //! Exactly seven things happen here: SIGPIPE restoration on Unix, the turn to
-//! `dq::jq` when dq is called in the place of jq — which ends there —, clap
-//! parse, tracing init, dependency wiring (color resolution + locked stdio),
-//! dispatch to `dq::run` with exit-code mapping, and — once the output is
-//! out and the exit code is settled — the update of an installed skill
-//! (`dq::skill::FirstRun`). All command logic lives in `dq::commands::*`
-//! and `dq::jq`.
+//! `dq::jq` when dq is called in the place of jq (`dq jq`, a link named `jq`,
+//! or `dq EXPR`) — which ends there —, clap parse, tracing init, dependency
+//! wiring (color resolution + locked stdio), dispatch to `dq::run` with
+//! exit-code mapping, and — once the output is out and the exit code is
+//! settled — the update of an installed skill (`dq::skill::FirstRun`). All
+//! command logic lives in `dq::commands::*` and `dq::jq`.
 //!
 //! A process that ends before that — clap's own exit (`--help`, `--version`,
 //! a usage error it raises while parsing), a death by SIGPIPE, a panic —
 //! does without: the next run does it.
 
+use std::ffi::OsString;
 use std::io::Write;
 
 use clap::Parser;
@@ -59,7 +60,7 @@ fn init_tracing(verbose: u8, quiet: bool, ansi: bool) {
 }
 
 /// Runs as jq, with `words` for its command line.
-fn run_jq(words: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+fn run_jq(words: impl Iterator<Item = OsString>, is_short_call: bool) -> i32 {
     use std::io::IsTerminal;
 
     let (mut stdin, mut stdout, mut stderr) =
@@ -77,16 +78,22 @@ fn run_jq(words: impl Iterator<Item = std::ffi::OsString>) -> i32 {
             Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
             _ => ".".into(),
         },
+        is_short_call,
     };
     dq::jq::run(words, around)
 }
 
 fn main() {
     restore_sigpipe();
-    if let Some(words) = dq::jq::words(std::env::args_os()) {
-        std::process::exit(run_jq(words));
+    let line: Vec<OsString> = std::env::args_os().collect();
+    if let Some(words) = dq::jq::words(line.iter().cloned()) {
+        std::process::exit(run_jq(words, false));
     }
-    let cli = Cli::parse();
+    let words = line.get(1..).unwrap_or_default();
+    if dq::jq::is_short_call(words) {
+        std::process::exit(run_jq(words.iter().cloned(), true));
+    }
+    let cli = Cli::try_parse_from(&line).unwrap_or_else(|e| dq::jq::with_tip(e, words).exit());
     let streams = dq::output::Streams::of_process(cli.no_color);
     init_tracing(cli.verbose, cli.quiet, streams.colors.stderr);
     let stdout = std::io::stdout();

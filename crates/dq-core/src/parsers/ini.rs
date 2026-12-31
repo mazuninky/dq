@@ -5,9 +5,17 @@
 //! empty-string section name `""`. The `:` separator (Java `.properties`)
 //! is accepted alongside `=`.
 //!
-//! In the reader ([`Reader`]) a key and a section name end with their line, so
-//! a line with no delimiter is an error at that line. The writer ([`render`])
-//! writes what the reader reads back as the same text, or refuses the value.
+//! In the reader ([`Reader`]) a key and a section name end with their line. Below
+//! a value the two kinds of file part, under one name ([`Dialect`]):
+//!
+//! - in INI ([`Ini`]) a line indented deeper than the key continues the value, as
+//!   in Python's `configparser`, and a `\` is a character like any other;
+//! - in `.properties` ([`Properties`]) indentation means nothing, as in Java, and
+//!   `\` begins an escape or, at the end of a line, continues it.
+//!
+//! Any other line with no delimiter is an error at that line. The writer
+//! ([`render`]) writes what the reader reads back as the same text, or refuses
+//! the value.
 //!
 //! Comments and the original quote style are NOT preserved through round-trip
 //! (per spec D5 — quote preservation is a nice-to-have, not a contract).
@@ -27,43 +35,116 @@ use crate::format::Format;
 use crate::pointer::{Pointer, Segment};
 use crate::write_options::canonicalize_keys;
 
-/// INI / `.properties` format implementation.
+/// INI format implementation: `.ini` and `.cfg` files, and whatever is read as
+/// `ini` by name.
 #[derive(Debug, Clone, Copy)]
 pub struct Ini;
 
+/// Java `.properties` format implementation: [`Ini`] with escapes, in which
+/// indentation does not continue a value.
+///
+/// It goes by the name `ini`, so it is not in [`crate::parsers::registry`],
+/// which has one format of a name: [`crate::detect`] finds it by the extension,
+/// and a rewrite by the tag of the document.
+#[derive(Debug, Clone, Copy)]
+pub struct Properties;
+
 impl Format for Ini {
     fn name(&self) -> &'static str {
-        "ini"
+        FormatTag::Ini.name()
     }
 
     fn extensions(&self) -> &'static [&'static str] {
-        &["ini", "properties", "cfg"]
+        &["ini", "cfg"]
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
+        Dialect::Ini.parse(bytes)
+    }
+
+    fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
+        Dialect::Ini.write(doc.value(), w)
+    }
+
+    fn write_with_options(
+        &self,
+        doc: &Document,
+        w: &mut dyn Write,
+        opts: &WriteOptions,
+    ) -> Result<()> {
+        Dialect::Ini.write_with_options(doc.value(), w, opts)
+    }
+}
+
+impl Format for Properties {
+    fn name(&self) -> &'static str {
+        FormatTag::Properties.name()
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["properties"]
+    }
+
+    fn parse(&self, bytes: &[u8]) -> Result<Document> {
+        Dialect::Properties.parse(bytes)
+    }
+
+    fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
+        Dialect::Properties.write(doc.value(), w)
+    }
+
+    fn write_with_options(
+        &self,
+        doc: &Document,
+        w: &mut dyn Write,
+        opts: &WriteOptions,
+    ) -> Result<()> {
+        Dialect::Properties.write_with_options(doc.value(), w, opts)
+    }
+}
+
+/// What the lines below a value, and a `\`, mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    /// Lines deeper than the key continue the value; there are no escapes.
+    Ini,
+    /// Each line is one of its own, however deep, but for one behind a `\`,
+    /// which escapes the character after it.
+    Properties,
+}
+
+impl Dialect {
+    fn tag(self) -> FormatTag {
+        match self {
+            Self::Ini => FormatTag::Ini,
+            Self::Properties => FormatTag::Properties,
+        }
+    }
+
+    fn parse(self, bytes: &[u8]) -> Result<Document> {
         let text = std::str::from_utf8(bytes).map_err(|e| Error::invalid_utf8(bytes, e, "INI"))?;
-        let top = Reader::new(text)
+        let top = Reader::new(text, self)
             .sections()?
             .into_iter()
             .map(|(name, keys)| (name, Value::Map(keys)))
             .collect();
-        Ok(Document::value_only(Value::Map(top), FormatTag::Ini).with_source_bytes(bytes))
+        Ok(Document::value_only(Value::Map(top), self.tag()).with_source_bytes(bytes))
     }
 
-    fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
-        let Value::Map(top) = doc.value() else {
+    fn write(self, value: &Value, w: &mut dyn Write) -> Result<()> {
+        let Value::Map(top) = value else {
             return Err(Error::Format {
                 format: "ini",
                 message: format!(
                     "expected top-level map<section, map<key, string>>, got {}",
-                    doc.value().type_name(),
+                    value.type_name(),
                 ),
             });
         };
-        let text = render(top)?;
+        let text = render(top, self)?;
         // The last line of defence: a file that reads as something else is
         // never written.
-        if let Some(pointer) = first_misread(top, &Reader::new(&text).sections()?) {
+        if let Some(pointer) = first_misread(top, &Reader::new(&text, self).sections()?) {
             return Err(rejected(
                 pointer,
                 "the ini dq would write reads back as another value".to_owned(),
@@ -77,25 +158,19 @@ impl Format for Ini {
     }
 
     fn write_with_options(
-        &self,
-        doc: &Document,
+        self,
+        value: &Value,
         w: &mut dyn Write,
         opts: &WriteOptions,
     ) -> Result<()> {
         // `--indent` is a no-op for INI: the format has no nested indentation
         // to width. Only `--sort-keys` has a meaningful effect, sorting both
         // the section names and the keys within each section alphabetically.
-        if !opts.sort_keys {
-            return self.write(doc, w);
+        if opts.sort_keys {
+            self.write(&canonicalize_keys(value), w)
+        } else {
+            self.write(value, w)
         }
-        // Deep canonicalize: section names sorted alphabetically and, because
-        // each section's value is itself a `Value::Map`, the per-section keys
-        // are sorted too. We re-emit through `Document::value_only` because
-        // the INI writer ignores spans and operates entirely off the value
-        // tree — the rendered bytes are determined by `top` alone.
-        let canon = canonicalize_keys(doc.value());
-        let canon_doc = Document::value_only(canon, FormatTag::Ini);
-        self.write(&canon_doc, w)
     }
 }
 
@@ -108,9 +183,9 @@ impl Format for Ini {
 /// # Errors
 ///
 /// [`Error::Format`] for a section that is no map, or a value that is a map or
-/// an array; [`Error::EditRejected`] for a name the file has no spelling for
-/// ([`check_name`]).
-fn render(top: &IndexMap<String, Value>) -> Result<String> {
+/// an array; [`Error::EditRejected`] for a name or a value the file has no
+/// spelling for ([`misfit_name`], [`push_ini_value`]).
+fn render(top: &IndexMap<String, Value>, dialect: Dialect) -> Result<String> {
     let mut out = String::new();
     let mut keys_above = false;
     let (anonymous, named): (Vec<_>, Vec<_>) = top.iter().partition(|(name, _)| name.is_empty());
@@ -124,7 +199,9 @@ fn render(top: &IndexMap<String, Value>) -> Result<String> {
                 ),
             });
         };
-        check_name(name, None)?;
+        if let Some(why) = misfit_name(name, false, dialect) {
+            return Err(unspelled(name, None, &format!("a section name {why}")));
+        }
         if !keys.is_empty() {
             if keys_above {
                 out.push('\n');
@@ -133,50 +210,75 @@ fn render(top: &IndexMap<String, Value>) -> Result<String> {
         }
         if !name.is_empty() {
             out.push('[');
-            push_escaped(&mut out, name, &[']']);
+            match dialect {
+                Dialect::Ini => out.push_str(name),
+                Dialect::Properties => push_escaped(&mut out, name, &[']']),
+            }
             out.push_str("]\n");
         }
         for (key, value) in keys {
-            check_name(name, Some(key))?;
-            push_key(&mut out, key);
-            out.push('=');
-            push_value(&mut out, &scalar_text(name, key, value)?);
+            if let Some(why) = misfit_name(key, true, dialect) {
+                return Err(unspelled(name, Some(key), &format!("a key {why}")));
+            }
+            let text = scalar_text(name, key, value)?;
+            match dialect {
+                Dialect::Ini => {
+                    out.push_str(key);
+                    out.push('=');
+                    push_ini_value(&mut out, &text)
+                        .map_err(|why| unspelled(name, Some(key), &format!("a value {why}")))?;
+                }
+                Dialect::Properties => {
+                    push_escaped_key(&mut out, key);
+                    out.push('=');
+                    push_escaped_value(&mut out, &text);
+                }
+            }
             out.push('\n');
         }
     }
     Ok(out)
 }
 
-/// Refuse a section name, or a `key` in the section, that no file spells: the
-/// reader takes the blanks off both ends of either, escaped or not, and a key
-/// has at least one character.
-fn check_name(section: &str, key: Option<&str>) -> Result<()> {
-    let segment = |name: &str| Segment::Key(name.to_owned());
-    let (what, name, place, pointer) = match key {
-        None => (
-            "a section name",
-            section,
-            format!("section '{section}'"),
-            vec![segment(section)],
-        ),
-        Some(key) => (
-            "a key",
-            key,
-            format!("section '{section}' key '{key}'"),
-            vec![segment(section), segment(key)],
-        ),
-    };
-    let why = if key == Some("") {
-        "cannot be empty in INI"
-    } else if name.trim() != name {
-        "cannot begin or end with a blank in INI"
+/// Why no file of the `dialect` spells `name`, a key or else a section name:
+/// the reader takes the blanks off both ends of either, escaped or not, a key
+/// has at least one character, and what would end the name or make a key
+/// another kind of line needs an escape, which INI has not.
+fn misfit_name(name: &str, is_key: bool, dialect: Dialect) -> Option<String> {
+    if is_key && name.is_empty() {
+        return Some("cannot be empty in INI".to_owned());
+    }
+    if name.trim() != name {
+        return Some("cannot begin or end with a blank in INI".to_owned());
+    }
+    if dialect == Dialect::Properties {
+        return None;
+    }
+    if name.contains(LINE_BREAKS) {
+        return Some("cannot hold a line break in INI".to_owned());
+    }
+    let (ends, begins): (&[char], &[char]) = if is_key {
+        (&['=', ':'], &[';', '#', '['])
     } else {
-        return Ok(());
+        (&[']'], &[])
     };
-    Err(rejected(
-        Pointer::new(pointer).as_canonical(),
-        format!("{place}: {what} {why}"),
-    ))
+    if let Some(c) = name.chars().find(|c| ends.contains(c)) {
+        return Some(format!("cannot hold `{c}` in INI"));
+    }
+    let first = name.chars().next().filter(|c| begins.contains(c))?;
+    Some(format!("cannot begin with `{first}` in INI"))
+}
+
+/// The refusal to write a section name or, with `key`, that key of the section
+/// or its value; `problem` says which and why.
+fn unspelled(section: &str, key: Option<&str>, problem: &str) -> Error {
+    let place = key.map_or_else(String::new, |key| format!(" key '{key}'"));
+    let names = std::iter::once(section).chain(key);
+    let segments = names.map(|name| Segment::Key(name.to_owned())).collect();
+    rejected(
+        Pointer::new(segments).as_canonical(),
+        format!("section '{section}'{place}: {problem}"),
+    )
 }
 
 /// The refusal to write what `pointer` points at.
@@ -188,10 +290,73 @@ fn rejected(pointer: String, reason: String) -> Error {
     }
 }
 
-/// Write `key` as a line begins with it, so that nothing in it is read as the
+/// Write `value` as it stands behind its delimiter in INI, where nothing can be
+/// escaped: as it is, each line after the first deeper than the key, which has
+/// no blanks before it, if that reads back; or else, a value without a line break,
+/// in quotes: they hold one line only.
+///
+/// # Errors
+///
+/// Why the value has no spelling, to follow "a value" ([`misfit_lines`]), or
+/// that one that needs quotes holds both kinds.
+fn push_ini_value(out: &mut String, value: &str) -> std::result::Result<(), &'static str> {
+    let mut lines = String::new();
+    for (index, line) in value.split('\n').enumerate() {
+        if index > 0 {
+            lines.push('\n');
+            if !line.is_empty() {
+                lines.push_str("    ");
+            }
+        }
+        lines.push_str(line);
+    }
+    if reads_back(&lines, value) {
+        out.push_str(&lines);
+        return Ok(());
+    }
+    if value.contains(LINE_BREAKS) {
+        return Err(misfit_lines(value));
+    }
+    let quoted = ['"', '\'']
+        .map(|quote| format!("{quote}{value}{quote}"))
+        .into_iter()
+        .find(|quoted| reads_back(quoted, value))
+        .ok_or("that needs quotes cannot hold both `\"` and `'` in INI")?;
+    out.push_str(&quoted);
+    Ok(())
+}
+
+/// Why the lines of `value`, which has a line break, cannot stand below its key.
+fn misfit_lines(value: &str) -> &'static str {
+    if value.contains('\r') {
+        "cannot hold a carriage return in INI"
+    } else if value.ends_with('\n') {
+        "cannot end with a line break in INI"
+    } else if value.split('\n').any(|line| line.trim() != line) {
+        "of several lines cannot have blanks around one of them in INI"
+    } else {
+        "of several lines cannot have one below the first begin with `#` or `;` in INI"
+    }
+}
+
+/// Whether `spelling` behind a delimiter in INI is `value` and nothing else.
+/// What the writer puts below it, a key or a header with no blanks before it,
+/// changes neither.
+fn reads_back(spelling: &str, value: &str) -> bool {
+    let text = format!("k={spelling}\n");
+    let Ok(sections) = Reader::new(&text, Dialect::Ini).sections() else {
+        return false;
+    };
+    let mut values = sections.values().flat_map(IndexMap::values);
+    matches!(values.next(), Some(Value::String(read)) if read == value)
+        && values.next().is_none()
+        && sections.len() == 1
+}
+
+/// Write `key` as a line of a `.properties` file begins with it, so that nothing in it is read as the
 /// delimiter, and its first character not as a comment, a header or, where
 /// the file begins, a byte order mark.
-fn push_key(out: &mut String, key: &str) {
+fn push_escaped_key(out: &mut String, key: &str) {
     if key.starts_with([';', '#', '[']) {
         out.push('\\');
     }
@@ -205,9 +370,10 @@ fn push_key(out: &mut String, key: &str) {
     push_escaped(out, key, &['=', ':']);
 }
 
-/// Write `value` as it stands behind its delimiter: in quotes when it begins
-/// or ends with a blank, which the reader takes off any other value.
-fn push_value(out: &mut String, value: &str) {
+/// Write `value` as it stands behind its delimiter in a `.properties` file: in
+/// quotes when it begins or ends with a blank, which the reader takes off any
+/// other value.
+fn push_escaped_value(out: &mut String, value: &str) {
     if value.trim() != value {
         out.push('"');
         push_escaped(out, value, &['"']);
@@ -311,28 +477,41 @@ type Sections = IndexMap<String, IndexMap<String, Value>>;
 /// and an empty line.
 const LINE_BREAKS: [char; 2] = ['\n', '\r'];
 
+/// The blanks `text` begins with, up to a line break.
+fn leading_blanks(text: &str) -> &str {
+    let rest = text.trim_start_matches(|c: char| c.is_whitespace() && !LINE_BREAKS.contains(&c));
+    &text[..text.len() - rest.len()]
+}
+
 /// Reads the text of an INI file, front to back.
 ///
 /// A line is blank, a comment (`;` or `#`, blanks before it allowed), or any
 /// number of `[section]` headers and at most one `key = value` after them.
-/// A `\` escapes the character after it, and one before `\n` or `\r\n`
-/// continues a key or a value on the next line; before a `\r` alone it does
-/// not. A quote at the
-/// start of a value goes on to the closing one, over line breaks. What
-/// stands on the line behind it is part of the value too.
+///
+/// In [`Dialect::Ini`] a comment may follow a header, and a value goes on over
+/// the deeper lines below it; one of a single line may stand in quotes
+/// ([`Reader::ini_value`]).
+///
+/// In [`Dialect::Properties`] a quote at the start of a value goes on to the
+/// closing one, over line breaks, and what stands on the line behind it is part
+/// of the value too ([`Reader::escaped_value`]). A `\` escapes the character after it, and one
+/// before `\n` or `\r\n` continues a key or a value on the next line; before a
+/// `\r` alone it does not.
 struct Reader<'a> {
     /// The whole file, a byte order mark included, so that an offset into it
     /// is one into the source.
     text: &'a str,
     /// The offset of the next character.
     at: usize,
+    dialect: Dialect,
 }
 
 impl<'a> Reader<'a> {
     /// A reader at the start of `text`, past a byte order mark.
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, dialect: Dialect) -> Self {
         Self {
             text,
+            dialect,
             at: bom_end(text.as_bytes()),
         }
     }
@@ -363,8 +542,13 @@ impl<'a> Reader<'a> {
                     current = Some(open(&mut sections, name));
                 }
                 Some(_) => {
+                    let line = self.line_at(self.at);
                     let key = self.key()?;
-                    let value = Value::String(self.value()?);
+                    self.at += leading_blanks(&self.text[self.at..]).len();
+                    let value = Value::String(match self.dialect {
+                        Dialect::Ini => self.ini_value(leading_blanks(&self.text[line])),
+                        Dialect::Properties => self.escaped_value()?,
+                    });
                     let index = *current.get_or_insert_with(|| open(&mut sections, String::new()));
                     sections[index].insert(key, value);
                 }
@@ -375,7 +559,8 @@ impl<'a> Reader<'a> {
     /// Skip the comment here: the rest of the line.
     fn comment(&mut self) -> Result<()> {
         let line = self.line_at(self.at);
-        if !self.text[line.start..self.at].trim().is_empty() {
+        if self.dialect == Dialect::Properties && !self.text[line.start..self.at].trim().is_empty()
+        {
             return Err(self.error_here("doesn't support inline comment"));
         }
         self.at = line.end;
@@ -415,9 +600,29 @@ impl<'a> Reader<'a> {
         Ok(key.to_owned())
     }
 
-    /// The value here, behind its delimiter, up to the end of the line.
-    fn value(&mut self) -> Result<String> {
-        self.skip_while(|c| c.is_whitespace() && !LINE_BREAKS.contains(&c));
+    /// The value here in INI, with the deeper lines below it; the line of its
+    /// key begins with the blanks `indent`.
+    ///
+    /// Quotes are taken off a value of one line that begins and ends with the
+    /// same one and has none of that kind in between. Any other quote is a
+    /// character of the value, as in `'tis` and `"a" b`, and opens nothing.
+    fn ini_value(&mut self, indent: &str) -> String {
+        let line_end = self.line_at(self.at).end;
+        let mut value = self.text[self.at..line_end].trim().to_owned();
+        self.at = line_end;
+        self.deeper_lines(indent, &mut value);
+        if value.contains('\n') {
+            return value;
+        }
+        let inside = ['"', '\''].into_iter().find_map(|quote| {
+            let inside = value.strip_prefix(quote)?.strip_suffix(quote)?;
+            (!inside.contains(quote)).then(|| inside.to_owned())
+        });
+        inside.unwrap_or(value)
+    }
+
+    /// The value here in a `.properties` file, up to the end of the line.
+    fn escaped_value(&mut self) -> Result<String> {
         let mut value = String::new();
         let mut quoted = false;
         while let Some(quote @ ('"' | '\'')) = self.peek() {
@@ -436,7 +641,52 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
-    /// The text up to the first of `ends`, its escapes read, and which one
+    /// Add to `value`, whose line ends here, the lines below that continue it:
+    /// those deeper than the line of its key, which begins with the blanks
+    /// `indent`. Deeper is a line that begins with the same blanks and then has
+    /// more; of a tab and spaces neither is deeper than the other.
+    ///
+    /// Each line goes behind a line break, without its outer blanks; a quote opens
+    /// nothing in it. Comments, however deep, are skipped, blank lines kept as
+    /// empty ones, but for those below the last line with text. The next
+    /// character is then the first that is no part of the value, nor blank, nor
+    /// of a comment: no line is read twice.
+    fn deeper_lines(&mut self, indent: &str, value: &mut String) {
+        // The line breaks since the last line with text, but those of comments.
+        let mut breaks = 0;
+        while self.line_break() {
+            let blanks = leading_blanks(&self.text[self.at..]);
+            self.at += blanks.len();
+            let end = self.line_at(self.at).end;
+            let line = &self.text[self.at..end];
+            if line.is_empty() {
+                breaks += 1;
+            } else if line.starts_with([';', '#']) {
+                self.at = end;
+            } else if blanks.len() > indent.len() && blanks.starts_with(indent) {
+                value.extend(std::iter::repeat_n('\n', breaks + 1));
+                value.push_str(line.trim_end());
+                breaks = 0;
+                self.at = end;
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Past the line break here, `\r\n` being one; whether there is one.
+    fn line_break(&mut self) -> bool {
+        let rest = &self.text[self.at..];
+        let len = if rest.starts_with("\r\n") {
+            2
+        } else {
+            usize::from(rest.starts_with(LINE_BREAKS))
+        };
+        self.at += len;
+        len > 0
+    }
+
+    /// The text up to the first of `ends`, any escapes read, and which one
     /// that is; it is left unread. `None` is the end of the file, where the
     /// text ends in any case: `ends` names it for an error's message.
     fn text_until(&mut self, ends: &[Option<char>]) -> Result<(String, Option<char>)> {
@@ -446,7 +696,7 @@ impl<'a> Reader<'a> {
                 return Ok((text, Some(c)));
             }
             self.bump();
-            if c != '\\' {
+            if c != '\\' || self.dialect == Dialect::Ini {
                 text.push(c);
                 continue;
             }
@@ -576,8 +826,11 @@ mod tests {
     }
 
     /// `(line, col, span, snippet, message)` of the error `bytes` fail with.
-    fn parse_error(bytes: &[u8]) -> (u32, u32, std::ops::Range<usize>, String, String) {
-        match Ini.parse(bytes).expect_err("must fail") {
+    fn parse_error(
+        format: &dyn Format,
+        bytes: &[u8],
+    ) -> (u32, u32, std::ops::Range<usize>, String, String) {
+        match format.parse(bytes).expect_err("must fail") {
             Error::Parse {
                 file: None,
                 line,
@@ -592,25 +845,33 @@ mod tests {
 
     #[test]
     fn a_parse_error_is_at_the_character_or_the_line_at_fault() {
-        for (text, line, col, span, snippet) in [
-            ("[s]\nя=1\n  = 2\n", 3, 3, 11..12, "  = 2"),
-            ("[s] ; я\n", 1, 5, 4..5, "[s] ; я"),
+        let ini: &dyn Format = &Ini;
+        let properties: &dyn Format = &Properties;
+        for (format, text, line, col, span, snippet) in [
+            (ini, "я=1\n[s]\n  = 2\n", 3, 3, 11..12, "  = 2"),
+            (properties, "[s] ; я\n", 1, 5, 4..5, "[s] ; я"),
             // A line break is on the line it ends.
-            ("я=\\x123\nb=1\n", 1, 9, 8..9, "я=\\x123"),
+            (properties, "я=\\x123\nb=1\n", 1, 9, 8..9, "я=\\x123"),
             // A line break before the last digit.
-            ("я=\\x1\nb=1\n", 1, 7, 6..7, "я=\\x1"),
+            (properties, "я=\\x1\nb=1\n", 1, 7, 6..7, "я=\\x1"),
             // The line that lacks its delimiter, the header that is open.
-            ("[s]\nя\n", 2, 1, 4..6, "я"),
-            ("[я", 1, 1, 0..3, "[я"),
-            ("[s] я \n", 1, 1, 0..6, "[s] я "),
+            (ini, "[s]\nя\n", 2, 1, 4..6, "я"),
+            (ini, "[я", 1, 1, 0..3, "[я"),
+            (ini, "[s] я \n", 1, 1, 0..6, "[s] я "),
             // The first line of a key that goes on behind a `\`.
-            ("a=1\nя\\\nb\nc=1\n", 2, 1, 4..7, "я\\"),
+            (properties, "a=1\nя\\\nb\nc=1\n", 2, 1, 4..7, "я\\"),
+            // In INI it goes on nowhere.
+            (ini, "a=1\nя\\\nb=1\n", 2, 1, 4..7, "я\\"),
             // A `\` closes no header, and continues none.
-            ("[a\\\nb]\n", 1, 1, 0..3, "[a\\"),
+            (properties, "[a\\\nb]\n", 1, 1, 0..3, "[a\\"),
+            (ini, "[a\\\nb]\n", 1, 1, 0..3, "[a\\"),
             // More is wanted at the end of the input.
-            ("я='x\n", 2, 1, 6..6, ""),
+            (properties, "я='x\n", 2, 1, 6..6, ""),
+            // In INI a quote takes in no line below.
+            (ini, "a='x\nя'\n", 2, 1, 5..8, "я'"),
         ] {
-            let (got_line, got_col, got_span, got_snippet, message) = parse_error(text.as_bytes());
+            let (got_line, got_col, got_span, got_snippet, message) =
+                parse_error(format, text.as_bytes());
             assert_eq!(
                 (got_line, got_col, got_span, got_snippet.as_str()),
                 (line, col, span, snippet),
@@ -620,8 +881,8 @@ mod tests {
     }
 
     /// Every kind of token ends at a lone `\r` as at a `\n`: a comment, too,
-    /// and a value whose last character is a `\`, which joins the next line
-    /// before `\r\n` as before `\n`.
+    /// and a value whose last character is a `\`, which in `.properties` joins
+    /// the next line before `\r\n` as before `\n`.
     #[test]
     fn a_carriage_return_ends_a_line() {
         for (text, want) in [
@@ -631,12 +892,24 @@ mod tests {
             ("k\\\r\ny=1\r\n", r#"{"":{"ky":"1"}}"#),
             ("k='a\\\r\nb'\r\n", r#"{"":{"k":"ab"}}"#),
         ] {
+            let doc = Properties.parse(text.as_bytes()).expect(text);
+            assert_eq!(doc.value().to_serde_json().to_string(), want, "{text:?}");
+        }
+        assert_eq!(parse_error(&Properties, b"k=a\\\r\nb\r\nc\r\n").0, 3);
+        // It joins no header.
+        assert_eq!(parse_error(&Properties, b"[a\\\r\nb]\r\n").0, 1);
+    }
+
+    /// The depth that counts is that of the line the key starts on.
+    #[test]
+    fn a_deeper_line_is_deeper_than_the_line_its_key_starts_on() {
+        for (text, want) in [
+            ("  [s] k=1\n    a\n  j=2\n", r#"{"s":{"k":"1\na","j":"2"}}"#),
+            ("[s] ; c\n  k=1\n    a\n", r#"{"s":{"k":"1\na"}}"#),
+        ] {
             let doc = Ini.parse(text.as_bytes()).expect(text);
             assert_eq!(doc.value().to_serde_json().to_string(), want, "{text:?}");
         }
-        assert_eq!(parse_error(b"k=a\\\r\nb\r\nc\r\n").0, 3);
-        // It joins no header.
-        assert_eq!(parse_error(b"[a\\\r\nb]\r\n").0, 1);
     }
 
     /// A rewrite drops a byte order mark, as that of CSV and JSON Lines does.
@@ -682,15 +955,15 @@ mod tests {
         assert_eq!(doc.original_bytes(), b"[t]\nx=1\n");
     }
 
-    fn written(json: serde_json::Value) -> Result<String> {
+    fn written(format: &dyn Format, json: serde_json::Value) -> Result<String> {
         let doc = Document::value_only(Value::from_serde_json(&json), FormatTag::Ini);
         let mut out = Vec::new();
-        Ini.write(&doc, &mut out)?;
+        format.write(&doc, &mut out)?;
         Ok(String::from_utf8(out).expect("UTF-8"))
     }
 
     #[test]
-    fn what_the_reader_gives_a_meaning_to_is_escaped_or_quoted() {
+    fn what_the_reader_gives_a_meaning_to_is_escaped_or_quoted_in_properties() {
         for (json, want) in [
             (
                 serde_json::json!({"": {"a=b:c": "1", "#x": "2", ";y": "3", "[z": "4"}}),
@@ -710,7 +983,57 @@ mod tests {
                 "\\xfeffa=1\n\u{feff}b=2\n",
             ),
         ] {
-            assert_eq!(written(json).expect("written"), want);
+            assert_eq!(written(&Properties, json).expect("written"), want);
+        }
+    }
+
+    /// INI has no escapes: a value stands as it is, or else in quotes.
+    #[test]
+    fn what_an_ini_line_cannot_hold_is_quoted() {
+        for (value, want) in [
+            ("__repr__\\(", "k=__repr__\\(\n"),
+            ("a\\", "k=a\\\n"),
+            ("a\tb", "k=a\tb\n"),
+            ("a\nb", "k=a\n    b\n"),
+            (" a", "k=\" a\"\n"),
+            ("'a'", "k=\"'a'\"\n"),
+            ("\"a\"", "k='\"a\"'\n"),
+            ("'tis", "k='tis\n"),
+            ("\"", "k=\"\n"),
+            ("\"a\nb\"", "k=\"a\n    b\"\n"),
+            ("\"a\" b", "k=\"a\" b\n"),
+            ("\"it's\" 'b", "k=\"it's\" 'b\n"),
+            ("\"a\"\nb", "k=\"a\"\n    b\n"),
+        ] {
+            let json = serde_json::json!({"": {"k": value}});
+            assert_eq!(written(&Ini, json).expect("written"), want);
+        }
+    }
+
+    /// Quotes are taken off a value only where they are around all of it, on one
+    /// line.
+    #[test]
+    fn a_quote_that_is_not_around_an_ini_value_is_a_character() {
+        for (text, want) in [
+            ("k=\"a\" \t\nj=1\n", Some(r#"{"":{"k":"a","j":"1"}}"#)),
+            (
+                "k=\"a\n b\"\nj=1\n",
+                Some(r#"{"":{"k":"\"a\nb\"","j":"1"}}"#),
+            ),
+            ("k=\"a\" b\n", Some(r#"{"":{"k":"\"a\" b"}}"#)),
+            ("k=\"a\" \"b\"\n", Some(r#"{"":{"k":"\"a\" \"b\""}}"#)),
+            ("k=\"a\"b\"\n", Some(r#"{"":{"k":"\"a\"b\""}}"#)),
+            ("k=\"a\"\n  b\n", Some(r#"{"":{"k":"\"a\"\nb"}}"#)),
+            ("k=\"a\n  b\"\n  c\n", Some(r#"{"":{"k":"\"a\nb\"\nc"}}"#)),
+            ("k=''\n", Some(r#"{"":{"k":""}}"#)),
+            ("k='\n", Some(r#"{"":{"k":"'"}}"#)),
+            ("k='tis\nj='b'\n", Some(r#"{"":{"k":"'tis","j":"b"}}"#)),
+            ("k='\nj=;d'\n", Some(r#"{"":{"k":"'","j":";d'"}}"#)),
+            ("k='a\nb'\n", None),
+        ] {
+            let read = Ini.parse(text.as_bytes()).ok();
+            let read = read.map(|doc| doc.value().to_serde_json().to_string());
+            assert_eq!(read.as_deref(), want, "{text:?}");
         }
     }
 
@@ -727,7 +1050,7 @@ mod tests {
                 "b=2\n\n[s]\na=1\n",
             ),
         ] {
-            assert_eq!(written(json).expect("written"), want);
+            assert_eq!(written(&Ini, json).expect("written"), want);
         }
     }
 
@@ -748,10 +1071,51 @@ mod tests {
                 "cannot write '/s ': section 's ': a section name cannot begin or end with a \
                  blank in INI",
             ),
+            (
+                serde_json::json!({"s": {"a=b": "1"}}),
+                "cannot write '/s/a=b': section 's' key 'a=b': a key cannot hold `=` in INI",
+            ),
+            (
+                serde_json::json!({"s": {"#a": "1"}}),
+                "cannot write '/s/#a': section 's' key '#a': a key cannot begin with `#` in INI",
+            ),
+            (
+                serde_json::json!({"s]": {}}),
+                "cannot write '/s]': section 's]': a section name cannot hold `]` in INI",
+            ),
+            (
+                serde_json::json!({"s": {"k": "\"it's\""}}),
+                "cannot write '/s/k': section 's' key 'k': a value that needs quotes cannot hold \
+                 both `\"` and `'` in INI",
+            ),
         ] {
-            let err = written(json).expect_err("refused");
+            let err = written(&Ini, json).expect_err("refused");
             assert_eq!(err.kind_name(), "edit_rejected");
             assert_eq!(err.to_string(), want);
+        }
+    }
+
+    /// Quotes hold one line only.
+    #[test]
+    fn an_ini_value_whose_lines_do_not_fit_is_refused() {
+        for (value, why) in [
+            ("a\nb\n", "cannot end with a line break in INI"),
+            ("\n", "cannot end with a line break in INI"),
+            ("a\rb", "cannot hold a carriage return in INI"),
+            ("a\r\nb", "cannot hold a carriage return in INI"),
+            (
+                "a\n b",
+                "of several lines cannot have blanks around one of them in INI",
+            ),
+            (
+                "a\n#b",
+                "of several lines cannot have one below the first begin with `#` or `;` in INI",
+            ),
+        ] {
+            let json = serde_json::json!({"": {"k": value}});
+            let err = written(&Ini, json).expect_err("refused").to_string();
+            let want = format!("cannot write '//k': section '' key 'k': a value {why}");
+            assert_eq!(err, want, "{value:?}");
         }
     }
 
@@ -770,7 +1134,7 @@ mod tests {
             ("[s]\nn=1.5\nz=\n", Some("/t")),
             ("[s]\nn=1.5\nz=\n[t]\n[u]\n", Some("")),
         ] {
-            let read = Reader::new(text).sections().expect(text);
+            let read = Reader::new(text, Dialect::Ini).sections().expect(text);
             assert_eq!(first_misread(&top, &read).as_deref(), want, "{text:?}");
         }
     }

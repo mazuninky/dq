@@ -15,6 +15,32 @@ ln -s "$(command -v dq)" ~/bin/jq     # scripts that call jq now run dq
 
 A shell alias would do for your own prompt only: scripts do not see it.
 
+## The short call
+
+`dq EXPR [FILE…]` is `dq jq EXPR [FILE…]`:
+
+```sh
+dq '.spec.replicas' deploy.yaml
+dq -r --arg n web '.services[$n].image' compose.yaml
+curl -s "$URL" | dq '.data | length'
+```
+
+The words are read from the left:
+
+| Word | The line is |
+|---|---|
+| An option of jq that dq does not have (`-r`, `-c`, `-n`, `--arg`, …), or `--` | jq's |
+| `--indent N`, `--sort-keys`, which both have | decided by the next word |
+| Another option of dq (`-F`, `-i`, `-v`, `--help`, …) | dq's |
+| The name of a command | that command |
+| A word with a character other than letters, digits and `-` | jq's |
+| Any other word | a usage error, with a tip |
+
+So a line that begins with one plain word is never a program: `dq keys` is the
+[command](read-commands.md), `dq jq keys f.json` the program, and
+`dq length f.json` is refused with a tip. dq's own options go with
+[`dq query`](jq.md): `dq query '.spec' deploy.yaml -F yaml`.
+
 ## What it takes
 
 - **Arguments** are read by jq's rules, not by dq's: short options joined

@@ -35,6 +35,7 @@ These are load-bearing for agents:
 
 ```text
 dq [global-flags] <subcommand> [args]
+dq EXPR [FILE…]                          # short for `dq jq EXPR [FILE…]`
 ```
 
 1. **Which verb?**
@@ -103,12 +104,13 @@ cat deploy.yaml | dq query '.metadata.name' - --input-format yaml
 
 `dq query` argument order is `EXPR FILE` (mirrors `jq`). Stdin requires `--input-format` since there's no extension to detect from (exit 2 without it).
 
-`dq jq` stands in for `jq`: its options (`-r`, `-c`, `-e`, `-s`, `-n`, `--arg`, …), its bytes, its exit codes (1 and 4 for `-e`, 3 for a program that does not compile, 5 for a runtime or input error). It reads JSON from a pipe without a flag and YAML, TOML and the rest by the file name. Use it wherever you would write `jq` or a Python snippet that reads a config file; none of dq's global options (`-F`, `--input-format`, `--doc`) applies to it. It only reads.
+`dq jq` stands in for `jq`: its options (`-r`, `-c`, `-e`, `-s`, `-n`, `--arg`, …), its bytes, its exit codes (1 and 4 for `-e`, 3 for a program that does not compile, 5 for a runtime or input error). It reads JSON from a pipe without a flag and YAML, TOML and the rest by the file name. `dq EXPR [FILE…]` is the same call. Use it wherever you would write `jq` or a Python snippet that reads a config file; none of dq's global options (`-F`, `--input-format`, `--doc`) applies to it. It only reads.
 
 ```bash
-dq jq -r '.spec.template.spec.containers[].image' deploy.yaml
-gh api repos/OWNER/REPO/releases | dq jq -r '.[0].tag_name'
-dq jq -e --arg n web '.services | has($n)' compose.yaml   # exit 1 when it is not there
+dq -r '.spec.template.spec.containers[].image' deploy.yaml   # the word jq may be left out
+gh api repos/OWNER/REPO/releases | dq -r '.[0].tag_name'
+dq -e --arg n web '.services | has($n)' compose.yaml         # exit 1 when it is not there
+dq jq keys deploy.yaml                                       # but not where a plain word like keys or length comes first: that is a command
 ```
 
 ### Multi-document YAML (`---` streams)

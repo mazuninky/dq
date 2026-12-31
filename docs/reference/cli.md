@@ -12,7 +12,7 @@ other reference pages (linked from the command table below).
 | `get`, `exists`, `keys`, `values`, `len`, `type`, `paths` | Navigate a document with a JSON Pointer | [read-commands.md](read-commands.md) |
 | `select` | RFC 9535 JSONPath query | [read-commands.md](read-commands.md) |
 | `query` | jq expression (embedded jaq) | [read-commands.md](read-commands.md), [jq.md](jq.md) |
-| `jq` | jq itself: its arguments, output and exit codes, on files of any format; also when dq is called as `jq` | [jq-mode.md](jq-mode.md) |
+| `jq` | jq itself: its arguments, output and exit codes, on files of any format; also when dq is called as `jq`, and as `dq EXPR [FILE…]` | [jq-mode.md](jq-mode.md) |
 | `convert` | Re-emit in another format (`-F`), optionally in place | [read-commands.md](read-commands.md), [write-commands.md](write-commands.md) |
 | `validate` | Parse and report parse errors | [read-commands.md](read-commands.md) |
 | `diff` | Structural diff of two files (JSON Patch or unified) | [write-commands.md](write-commands.md) |
@@ -326,8 +326,8 @@ rendering, except for `validate`, whose diagnostics go through the reporter).
 
 The numbers are a public contract: new codes may be added, existing ones are
 never renumbered, because CI scripts and agents branch on them. They are
-defined as named constants in `crates/dq-cli/src/exit_code.rs`. `dq jq` alone
-has jq's codes instead ([jq-mode.md](jq-mode.md#exit-codes)).
+defined as named constants in `crates/dq-cli/src/exit_code.rs`. Only `dq jq`
+and `dq EXPR` have jq's codes instead ([jq-mode.md](jq-mode.md#exit-codes)).
 
 | Code | Name | Meaning |
 |---|---|---|

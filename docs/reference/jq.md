@@ -6,7 +6,8 @@ conditions, transforms, arithmetic, aggregation — it embeds jq through
 lives in `crates/dq-transform/src/jq.rs` and is used by `dq query`,
 `dq set --jq`, rule `match.filter`, `check.jq`, composite `extract`,
 `fix.jq`, `fix.ops` and `loc.*`. `dq jq`, which stands in for jq itself, has a
-layer of its own: [jq-mode.md](jq-mode.md).
+layer of its own, and so has its short form `dq EXPR [FILE…]`:
+[jq-mode.md](jq-mode.md).
 
 ## Dialect
 

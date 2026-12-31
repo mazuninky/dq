@@ -11,7 +11,8 @@ use std::io::Write;
 
 use crate::Result;
 use crate::WriteOptions;
-use crate::document::Document;
+use crate::document::{Document, FormatTag};
+use crate::parsers::Properties;
 
 /// Pluggable file-format reader/writer.
 pub trait Format: Send + Sync {
@@ -100,7 +101,9 @@ const PREFIX_FALLBACK: &[(&str, &str)] = &[
 /// The fallback consults [`FILENAME_FALLBACK`], then [`PREFIX_FALLBACK`],
 /// only after the extension lookup fails — so a telling extension wins
 /// (`.env.json` is JSON); every lookup is ASCII-case-insensitive on the
-/// filename and on the extension.
+/// filename and on the extension. The format of a `.properties` file has the
+/// name of INI but is not the one [`by_name`] gives: see
+/// [`crate::parsers::Properties`].
 #[must_use]
 pub fn detect(path: &Utf8Path) -> Option<&'static dyn Format> {
     let registry = crate::parsers::registry();
@@ -109,6 +112,7 @@ pub fn detect(path: &Utf8Path) -> Option<&'static dyn Format> {
         if let Some(fmt) = registry
             .iter()
             .copied()
+            .chain([&Properties as &dyn Format])
             .find(|fmt| fmt.extensions().contains(&ext.as_str()))
         {
             return Some(fmt);
@@ -126,6 +130,16 @@ pub fn detect(path: &Utf8Path) -> Option<&'static dyn Format> {
         })
         .map(|(_, fmt_name)| *fmt_name)?;
     registry.iter().copied().find(|fmt| fmt.name() == target)
+}
+
+/// The format a document tagged `tag` is read and written in. By the tag, not
+/// by its name: `.properties` files go by the name of INI, but have escapes,
+/// and a value of several lines written as INI writes it is several keys there.
+pub(crate) fn by_tag(tag: FormatTag) -> Option<&'static dyn Format> {
+    match tag {
+        FormatTag::Properties => Some(&Properties),
+        _ => by_name(tag.name()),
+    }
 }
 
 /// Look up a format by short name (`--input-format` flag).
@@ -187,6 +201,25 @@ mod tests {
         for name in [".envrc", ".env.", "x.env.local", "env.local"] {
             assert!(detect(Utf8Path::new(name)).is_none(), "{name}");
         }
+    }
+
+    /// `.properties` files are read, and a document of one written, by a format
+    /// of their own that goes by the name of INI.
+    #[test]
+    fn a_properties_file_is_of_a_format_named_ini() {
+        for name in ["app.properties", "APP.PROPERTIES"] {
+            let format = detect(Utf8Path::new(name)).expect(name);
+            assert_eq!(format.name(), "ini");
+            let doc = format.parse(b"a=1\n  b=2\n").expect("two keys");
+            assert_eq!(doc.format(), FormatTag::Properties);
+            let writer = by_tag(doc.format()).expect("a writer");
+            let mut out = Vec::new();
+            writer.write(&doc, &mut out).expect("written");
+            assert_eq!(out, b"a=1\nb=2\n");
+            assert_eq!(writer.extensions(), ["properties"]);
+        }
+        let ini = by_name("ini").expect("registered");
+        assert_eq!(ini.parse(b"").expect("empty").format(), FormatTag::Ini);
     }
 
     #[test]
