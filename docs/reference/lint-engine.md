@@ -11,7 +11,9 @@ the `dq-exec` crate (`crates/dq-exec/src/`); the standard library of rules is
 
 | Command | Purpose |
 |---|---|
-| `dq lint <files/globs>… [--rules SRC]… [--allow-rule-errors] [--require-used]` | Run rule sets over files. |
+| `dq lint [--rules SRC]… [--allow-rule-errors] [--require-used]` | Run rule sets over the git repository, see [below](#a-whole-repository). |
+| `dq lint --staged`, `dq lint --changed BASE` | The same over what a commit or a branch changes. |
+| `dq lint <files/globs>… [--rules SRC]… [--allow-rule-errors] [--require-used]` | Run rule sets over the files named. |
 | `dq check (--rule ID-OR-PATH \| --inline YAML) <files>… [--allow-rule-errors] [--require-used]` | Run one rule. No auto-binding. |
 | `dq fix <files/globs>… [--rules SRC]… [--allow-rule-errors]` | Apply rule fixes; write modes as in [write-commands.md](write-commands.md). |
 | `dq test <dir \| @std/NS \| @std>` | Run every `*.test.yml` fixture under a directory, or the embedded fixtures of a standard namespace (`@std`: of every namespace). |
@@ -41,6 +43,70 @@ that run exits 3 as well; see [below](#a-rule-that-raises). So does a run under
 `--require-used` in which a rule checked no file; see
 [below](#a-rule-that-checks-nothing). A finding a rule accepts through
 [`except`](#exceptions) does not count; an exception that covers nothing exits 3.
+
+## A whole repository
+
+```sh
+dq lint                      # every file git tracks, and new ones it does not ignore
+dq lint docs crates/app      # the same, below these directories
+dq lint --staged             # what the next commit changes, as it is in the index
+dq lint --changed master     # what differs from the merge base with master, new files too
+```
+
+A run is one over the repository without arguments, with a directory among them, and
+with `--staged` or `--changed`. Arguments then only narrow the list git gives: one that
+names nothing on it is exit 6. Files named alone (`dq lint a.yaml 'k8s/**/*.yaml'`) are
+linted as they are, ignored by git or not.
+
+- **Paths are from the root of the repository**, wherever dq is started: for
+  `match.glob`, `except` and the report. `.dq/rules` is the one at the root.
+- **A file is opened only when a rule asks for it**, by format and glob. One that is
+  asked for and does not parse is a finding and exit 3; a file no rule wants may be
+  broken. Files of a format dq does not know are passed over, and so are symbolic
+  links, submodules and repositories inside this one. Files a sparse checkout leaves out are not checked, and a
+  warning says how many; a rule over several files still gathers from them.
+- **`--staged` reads the index, never the disk**: a file staged in part is checked as it
+  will be committed. That includes the temporary index of `git commit -- PATH` in a
+  hook. In `git commit --amend` it is what differs from the commit to be amended. A file
+  in Git LFS is its pointer there. An unresolved conflict is exit 6, and so is a rule
+  file that the index has and the disk lacks.
+- **`--changed BASE`** reads the disk. A BASE git does not know, or no merge base, as in a
+  shallow clone, is exit 6.
+- **A rule over [several files](rule-checks.md#several-files-collect--jq)** runs when a
+  file of one of its sources is among those to check, or was deleted, and then gathers
+  from the whole repository: a job that was deleted is missed by a route that did not
+  change.
+- **A change of the rules concerns every file.** When something under `.dq/`, or a file
+  of another source of `rules`, is among the changes, `--staged` and `--changed` check
+  all files.
+- **Nothing checked is no success.** A run over all files in which none of your own rules
+  checked one is exit 3 (`lint.nothing_checked`); where there are only rules of `@std`,
+  none of those. `dq lint docs` is such a run too: it fails when your rules cover nothing
+  in `docs`. A commit or a branch that changes nothing a rule asks for is a
+  success. No rule at all is always exit 6.
+- `--staged` excludes `--changed`; `--require-used` goes with neither, as it asks about
+  all files; `--input-format` goes with no run over a repository. Each is exit 2.
+
+git is run as a program, so it has to be on `PATH`. It runs no program a cloned
+repository names, and fetches nothing.
+
+### `.dq/config.yaml`
+
+Optional, at the root of the repository, read by runs over the repository only:
+
+```yaml
+rules: [.dq/rules, "@std/github-actions"]   # in place of the automatic choice
+ignore: ['**/testdata/**']                  # no rule sees these files
+```
+
+`rules` takes what `--rules` takes, with paths from the root, but nothing outside the
+repository: an absolute path or one with `..` is an error. `--rules` on the command line
+wins over it and may name anything. `ignore` takes globs as `match.glob` does, where `*` crosses `/` too. An
+unknown key, an entry of `ignore` that matches no file of the repository, an `ignore`
+that leaves no file, a config that is a symbolic link, and the spelling `config.yml` are
+errors (exit 3). With `--staged` the config is the one in the
+index, so a loosening that is not in the commit lets nothing through; the rule files
+themselves are read from the disk.
 
 ## Rule files
 
@@ -297,7 +363,8 @@ the set of formats present in the inputs:
   directory: every `*.yml` / `*.yaml` under it, in any case, except
   `*.test.yml`. Only those are used. A directory without a rule file is exit 6
   (`no rules in 'DIR'`).
-- Without `--rules` (`lint`, `fix`), dq auto-binds every `@std` namespace that
+- Without `--rules` (`lint`, `fix`) and without `rules` in
+  [`.dq/config.yaml`](#dqconfigyaml), dq auto-binds every `@std` namespace that
   has a rule for one of the input formats, plus every rule under
   `./.dq/rules/` if that directory exists. Rules there need no namespace
   prefix.

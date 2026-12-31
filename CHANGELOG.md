@@ -8,6 +8,20 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+### Added
+
+- `dq lint` without arguments checks the git repository, `dq lint DIR` a part of it,
+  `--staged` what the next commit changes, read from the index, and `--changed BASE`
+  what a branch changes. A file is opened only when a rule asks for it. A rule over
+  several files runs when one of its files changed, and gathers from all of them. A
+  run in which no rule checked any file is exit 3.
+- `.dq/config.yaml` with `rules` and `ignore`, for these runs.
+
+### Changed
+
+- `Dockerfile.` and `Containerfile.` are a prefix of Dockerfiles only as spelled so:
+  `dockerfile.rs` is no Dockerfile any more.
+
 ## [2026.53.2] - 2026-12-31
 
 ### Added

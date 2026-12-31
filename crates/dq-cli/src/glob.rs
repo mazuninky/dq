@@ -54,10 +54,15 @@ fn is_meta(c: char) -> bool {
     matches!(c, '*' | '?' | '[' | '{')
 }
 
+/// Whether `arg` holds a metacharacter of a glob.
+pub(crate) fn has_meta(arg: &Utf8Path) -> bool {
+    arg.as_str().chars().any(is_meta)
+}
+
 /// Whether `arg` is to be expanded as a glob: it holds a metacharacter and
 /// nothing exists at that literal path.
 pub(crate) fn is_glob(arg: &Utf8Path) -> bool {
-    arg.as_str().chars().any(is_meta) && !arg.as_std_path().exists()
+    has_meta(arg) && !arg.as_std_path().exists()
 }
 
 /// The walk root of `pattern` — its leading components free of

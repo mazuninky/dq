@@ -14,6 +14,11 @@
 //!    goes back with [`RunFacts::add`];
 //! 3. [`RunFacts::evaluate`] gives one [`RunEvaluation`] per rule.
 //!
+//! A run that is asked about some files only — the ones a commit changes —
+//! says so first, with [`RunFacts::only_touched_by`], and still adds every file:
+//! a rule either sees all of them or does not run. [`FileFacts::is_wanted`]
+//! tells the files that have to be read.
+//!
 //! A [`FileFacts`] knows nothing of the other files, so files can be read in
 //! any order, on several threads too. Only the facts are kept, never a
 //! document.
@@ -197,6 +202,8 @@ pub struct RunFacts<'e> {
     rules: Arc<[CollectRule<'e>]>,
     /// The files of the run by [`file_key`].
     files: BTreeMap<String, RunFile>,
+    /// The rules [`Self::only_touched_by`] left out.
+    untouched: Vec<RunEvaluation>,
 }
 
 /// One file of the run.
@@ -260,7 +267,53 @@ impl<'e> RunFacts<'e> {
         Self {
             rules,
             files: BTreeMap::new(),
+            untouched: Vec::new(),
         }
+    }
+
+    /// Run only the rules one of `files` — paths with their format names — may
+    /// change the answer of: format and glob of a source let it through. Such
+    /// a rule is given all the files of the run all the same. `files` need not
+    /// be among them: a file that is gone is what a name may dangle from.
+    ///
+    /// Any other rule is [`RunOutcome::NotRun`], with what kept its sources off
+    /// `files`. To be called before the first [`Self::file`].
+    pub fn only_touched_by<'p>(
+        mut self,
+        files: impl IntoIterator<Item = (&'p Utf8Path, &'p str)>,
+    ) -> Self {
+        // For each rule and source, how far it gets on how many files.
+        let mut reached: Vec<Vec<BTreeMap<RuleReach, usize>>> = self
+            .rules
+            .iter()
+            .map(|rule| vec![BTreeMap::new(); rule.check.sources.len()])
+            .collect();
+        for (path, format_name) in files {
+            let key = file_key(path);
+            for (rule, reached) in self.rules.iter().zip(&mut reached) {
+                for (source, reached) in rule.check.sources.iter().zip(reached) {
+                    let reach = source.reach_before_documents(&key, format_name);
+                    *reached.entry(reach).or_default() += 1;
+                }
+            }
+        }
+        let mut touched = Vec::new();
+        for (rule, reached) in self.rules.iter().zip(&reached) {
+            if reached
+                .iter()
+                .any(|source| source.contains_key(&RuleReach::NoDocument))
+            {
+                touched.push(*rule);
+                continue;
+            }
+            let sources = rule.check.sources.iter().zip(reached);
+            let missing = sources
+                .map(|(source, reached)| no_file(&source.name, reached))
+                .collect();
+            self.untouched.push(rule.not_run(missing));
+        }
+        self.rules = touched.into();
+        self
     }
 
     /// Whether there is no rule over several files, so that nothing needs to
@@ -333,11 +386,15 @@ impl<'e> RunFacts<'e> {
     #[must_use]
     pub fn evaluate(self) -> Vec<RunEvaluation> {
         let mut files: Vec<(String, RunFile)> = self.files.into_iter().collect();
-        self.rules
-            .iter()
-            .enumerate()
-            .map(|(slot, rule)| rule.evaluate(slot, &mut files))
-            .collect()
+        let mut evaluations = self.untouched;
+        evaluations.extend(
+            self.rules
+                .iter()
+                .enumerate()
+                .map(|(slot, rule)| rule.evaluate(slot, &mut files)),
+        );
+        evaluations.sort_by_key(|evaluation| evaluation.rule);
+        evaluations
     }
 }
 
@@ -353,6 +410,14 @@ pub struct FileFacts<'e> {
 }
 
 impl FileFacts<'_> {
+    /// Whether format and glob of a source let the file through, so that its
+    /// documents are needed.
+    #[must_use]
+    pub fn is_wanted(&self) -> bool {
+        let mut sources = self.gathered.iter().flatten();
+        sources.any(|source| source.reach >= RuleReach::NoDocument)
+    }
+
     /// Gather the facts of the next document of the file.
     ///
     /// The expressions that raised come back; their rules do not run, also
@@ -560,7 +625,40 @@ pub enum MissingFacts {
 /// the run and the line.
 type FactLines = HashMap<(usize, u32), u32>;
 
+/// [`MissingFacts::NoFile`] for the source `name`, which got as far as
+/// `reached` says on how many files.
+fn no_file(name: &str, reached: &BTreeMap<RuleReach, usize>) -> MissingFacts {
+    let furthest = reached.last_key_value();
+    let (&reach, &files) = furthest.unwrap_or((&RuleReach::OtherFormat, &0));
+    MissingFacts::NoFile {
+        source: name.to_owned(),
+        reach,
+        files,
+    }
+}
+
 impl CollectRule<'_> {
+    /// What to say of the rule when it did not run, as facts are `missing`.
+    fn not_run(&self, missing: Vec<MissingFacts>) -> RunEvaluation {
+        RunEvaluation {
+            rule: self.index,
+            diagnostics: Vec::new(),
+            suppressed: Vec::new(),
+            exceptions: self.unmatched_exceptions(),
+            rule_errors: Vec::new(),
+            outcome: RunOutcome::NotRun(missing),
+        }
+    }
+
+    /// The `except` entries, of which no file is known yet.
+    fn unmatched_exceptions(&self) -> Vec<ExceptionUse> {
+        let mut uses = ExceptionRun::new(self.rule, None).into_uses();
+        for one in &mut uses {
+            one.path_matched = false;
+        }
+        uses
+    }
+
     /// Check what `files`, sorted by their keys, gave the rule at `slot`
     /// among the rules over several files. The facts are moved out.
     fn evaluate(&self, slot: usize, files: &mut [(String, RunFile)]) -> RunEvaluation {
@@ -617,10 +715,7 @@ impl CollectRule<'_> {
             }
         }
 
-        evaluation.exceptions = ExceptionRun::new(self.rule, None).into_uses();
-        for all in &mut evaluation.exceptions {
-            all.path_matched = false;
-        }
+        evaluation.exceptions = self.unmatched_exceptions();
         for (at, run) in exceptions {
             for (all, one) in evaluation.exceptions.iter_mut().zip(run.into_uses()) {
                 all.path_matched |= one.path_matched && checked.contains(&at);
@@ -648,15 +743,9 @@ impl CollectRule<'_> {
                     Failure::Raised => MissingFacts::Raised { source, file },
                 }));
             }
-            let furthest = reached.pop_last();
-            let (reach, files) = furthest.unwrap_or((RuleReach::OtherFormat, 0));
             // A source that has a failure may get a document once it is gone.
-            if missing.len() == before && reach != RuleReach::Checked {
-                missing.push(MissingFacts::NoFile {
-                    source: source.clone(),
-                    reach,
-                    files,
-                });
+            if missing.len() == before && !reached.contains_key(&RuleReach::Checked) {
+                missing.push(no_file(source, &reached));
             }
         }
         missing
@@ -873,6 +962,55 @@ mod tests {
                          jq: '.names | to_entries[] | {i: .key, name: .value}', \
                          pointer: '\"/names/\\(.i)\"'}";
     const EACH: &str = "all: {match: {format: yaml}, jq: .n, pointer: '\"/n\"'}";
+
+    /// Which files of `a/x.yaml` and `b/x.yaml`, given to a rule with a source
+    /// for each, are wanted once only `touched` change; and what became of it.
+    fn touched_by(touched: &[(&str, &str)]) -> (Vec<bool>, RunOutcome) {
+        let sources = "a: {match: {format: yaml, glob: 'a/*'}, jq: .n}, \
+                       b: {match: {format: yaml, glob: 'b/*'}, jq: .n}";
+        let evaluator = evaluator(sources, ".a[]", "");
+        let touched = touched
+            .iter()
+            .map(|(path, format)| (Utf8Path::new(path), *format));
+        let mut facts = evaluator.run_facts().only_touched_by(touched);
+        let files = [("a/x.yaml", "n: 1\n"), ("b/x.yaml", "n: 1\n")];
+        let wanted = files.map(|(path, _)| facts.file(path.into(), "yaml").is_wanted());
+        add(&mut facts, &files);
+        let mut evaluations = facts.evaluate();
+        assert_eq!(evaluations.len(), 1);
+        (wanted.to_vec(), evaluations.remove(0).outcome)
+    }
+
+    #[test]
+    fn a_rule_a_changed_file_is_of_a_source_of_gathers_from_all_files() {
+        // The file that changed is gone.
+        let (wanted, outcome) = touched_by(&[("c.yaml", "yaml"), ("b/gone.yaml", "yaml")]);
+        assert_eq!(wanted, [true, true]);
+        assert_eq!(outcome, RunOutcome::Checked { files: 2 });
+    }
+
+    #[test]
+    fn a_rule_no_changed_file_is_of_a_source_of_does_not_run_and_wants_no_file() {
+        let not_run = |a: (RuleReach, usize), b: (RuleReach, usize)| {
+            let missing = [("a", a), ("b", b)].map(|(source, (reach, files))| {
+                let source = source.to_owned();
+                MissingFacts::NoFile {
+                    source,
+                    reach,
+                    files,
+                }
+            });
+            RunOutcome::NotRun(missing.to_vec())
+        };
+        let other = (RuleReach::OtherFormat, 0);
+        assert_eq!(touched_by(&[]), (vec![false, false], not_run(other, other)));
+
+        let missed = (RuleReach::GlobMissed, 1);
+        assert_eq!(
+            touched_by(&[("c.yaml", "yaml"), ("a/x.json", "json")]),
+            (vec![false, false], not_run(missed, missed))
+        );
+    }
 
     #[test]
     fn findings_depend_on_neither_the_order_of_files_nor_their_names() {

@@ -552,3 +552,20 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **`.properties` files keep their escapes and Java's rule for indentation**, though both go by the name `ini`: a deeper line written there would be another key to a Java reader. The file name tells the two apart, also against `--input-format ini`, which names both.
 
 **Deferred or left out.** `-F` for the short call; editing with it (`dq -i EXPR FILE`); a name of its own for `.properties`, for standard input and `convert`; the rest of Java's rules for them (`\uXXXX`, `!`, a blank as separator).
+
+## 2026-12-31 — `dq lint` over a repository
+
+**What it did.** `dq lint` without arguments, `--staged`, `--changed` and `.dq/config.yaml`. Behaviour: [reference/lint-engine.md](reference/lint-engine.md#a-whole-repository).
+
+**Decisions and reasons**
+
+- **git says which files there are.** It knows its ignore files, its index and the temporary index of a partial commit. It is run as a program: a library would add megabytes and its own reading of the same rules, and who has a repository has git.
+- **A file is opened only when a rule asks for it.** A repository holds templates and broken fixtures; parsing all of them would fail every run for files nobody checks. Files named on the command line are still all read.
+- **`--staged` reads the index.** A hook that reads the disk passes a commit whose staged part is wrong, and refuses one whose unstaged part is.
+- **A rule over several files gathers from all of them**, whatever changed. Drawn from the changed ones alone, "leads nowhere" would be wrong in both directions.
+- **Nothing checked is an error**, asked of one's own rules, since `@std` has a rule that takes every YAML file. A typo in a glob would otherwise read as "clean" for ever.
+- **A change of the rules checks everything**: a new rule may concern any file, and the next full run would fail for a commit that passed.
+- **`rules` of the config names nothing outside the repository**, as `schema_file` does not: what is checked must not depend on the machine. It is no wall against a hostile clone, since links to rule files are followed, as `dq rules add --symlink` makes them, and the parse error of such a "rule" quotes the file.
+- **Paths are from the root**, wherever dq is started, so that a glob and an exception mean the same for everybody.
+
+**Deferred or left out.** `dq fix` and `dq validate` over a repository; rule files from the index; suppressing in the file; reporting new findings only.

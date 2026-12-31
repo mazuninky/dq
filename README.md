@@ -12,7 +12,7 @@ Agent-friendly Rust CLI for structured data files (YAML, JSON, TOML, HCL, INI, .
 - **In-place edit** preserving comments, key order, and quote style for YAML/TOML.
 - **Convert** between any pair of supported formats; `dq fmt` canonicalizes & sorts keys.
 - **Patch** with RFC 6902 JSON Patch and RFC 7396 Merge Patch.
-- **Lint** with 66 standard rules across `@std/{k8s, dockerfile, github-actions, markdown, npm, jsonschema, terraform, openapi, skills}`, plus user rules in `.dq/rules/`.
+- **Lint a repository** with one command: `dq lint`, `dq lint --staged` in a hook, `dq lint --changed master` on a branch; 66 standard rules across `@std/{k8s, dockerfile, github-actions, markdown, npm, jsonschema, terraform, openapi, skills}`, plus user rules in `.dq/rules/`.
 - **Autofix** via `dq fix` — rules carry `fix.ops` edit scripts (comments kept) or `fix.jq` whole-document transforms; idempotency enforced at runtime.
 - **Schema validation** with JSON Schema 2020-12 (inline or file-based) as a first-class rule type.
 - **Composite rules** that extract one format embedded in another (e.g. YAML inside Markdown code blocks) and lint it with diagnostics projected back.
@@ -138,6 +138,8 @@ dq diff a.yaml b.yaml
 dq diff a.yaml b.yaml --unified
 
 # Lint — auto-detects @std rulesets from filename + user rules under .dq/rules/
+dq lint                                # the whole git repository
+dq lint --staged                       # what the next commit changes
 dq lint k8s/**/*.yaml
 dq lint --rules @std/k8s deploy.yaml
 dq lint -F sarif file.yaml > lint.sarif
@@ -174,6 +176,9 @@ Point edits (`set` and `del` with a pointer, `patch`, `merge`) change YAML, JSON
 `dq lint` matches each input file against rulesets and emits diagnostics with file/line/column anchors. Auto-binding picks `@std/<namespace>` based on filename heuristics (`*.tf` → `@std/terraform`, `Dockerfile` → `@std/dockerfile`, etc.) and adds anything under `./.dq/rules/`.
 
 ```sh
+dq lint                                  # the whole git repository, with .dq/config.yaml
+dq lint --staged                         # the index, for a pre-commit hook
+dq lint --changed master                 # what the branch changes
 dq lint k8s/**/*.yaml                    # auto-bind @std/k8s + .dq/rules/
 dq lint --rules @std/k8s deploy.yaml     # explicit ruleset
 dq check --rule k8s.no-latest-tag deploy.yaml   # single rule
@@ -298,10 +303,10 @@ Bulk multi-file mode prints `Modified: N, Skipped: M, Failed: K`; Skipped counts
 | 0 | success |
 | 1 | generic (`exists` answering no, `--check` changes pending, `PatchTestFailed`, a value a read command, `convert` or `set --jq` cannot write in the output format, such as NaN or Infinity in JSON; `keys` / `values` / `len` on a node of the wrong type) |
 | 2 | not found (a JSON Pointer or a `--doc N` the file does not have); usage error (incl. `--doc` on a command that cannot honour it, stdin without `--input-format`, a `-F` naming another format than the file a write command keeps, `-i` or `--check` on stdin) |
-| 3 | parse error (incl. templated file); invalid rule, or a rule or its `except` that raised (`lint` / `check` / `fix`, unless `--allow-rule-errors`); a rule that checked no file (`lint` / `check --require-used`); an exception that covers nothing |
+| 3 | parse error (incl. templated file); invalid rule, or a rule or its `except` that raised (`lint` / `check` / `fix`, unless `--allow-rule-errors`); a rule that checked no file (`lint` / `check --require-used`); `dq lint` over a repository in which no rule checked a file, or with a wrong `.dq/config.yaml`; an exception that covers nothing |
 | 4 | validate fail; `self update` refused an archive at its SHA-256 check |
 | 5 | I/O error (read; `self check` / `update` network errors) |
-| 6 | invalid input |
+| 6 | invalid input; `dq lint` over a repository without git, a repository or a rule |
 | 7 | write failed (write IO, the file changed while dq was running, renderer unavailable, textual edit refused because the file would not read back as the change (`edit_rejected`), bulk partial-failure, self-update atomic-replace failure) |
 
 ## Plugins (experimental)

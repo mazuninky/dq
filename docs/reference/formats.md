@@ -56,8 +56,8 @@ The input format is chosen by, in order:
    never picks the parser;
 2. the file extension, case-insensitively;
 3. the file name, case-insensitively, for files without a telling extension:
-   `Dockerfile`, `Containerfile` and the same with a suffix
-   (`Dockerfile.alpine`) → dockerfile; `.gitignore`,
+   `Dockerfile`, `Containerfile` and, spelled with this capital only, the same with
+   a suffix (`Dockerfile.alpine`, but not `dockerfile.rs`) → dockerfile; `.gitignore`,
    `.dockerignore`, `.npmignore`, `.eslintignore` → ignore-list; `.env` and
    `.env.<name>` (`.env.local`, `.env.production`, `.env.example`) →
    dotenv. An extension dq knows wins over a prefix (`.env.json` and

@@ -680,34 +680,15 @@ pub(crate) fn resolve_schema_file_path(
             path: schema_file.to_path_buf(),
         });
     }
-    // Determine the rule directory.
-    let rule_path = match rule_source {
-        RuleSource::Local(path) => path.clone(),
-        RuleSource::Inline | RuleSource::Std(_) => {
-            // Inline rules can't address sibling files because there's
-            // no parent directory; embedded `@std/` rules go through
-            // the dedicated `compile_from_embedded` path. Reaching this
-            // arm means a caller mis-routed the rule source — treat it
-            // as a SchemaFile escape so the user sees a structured
-            // error rather than a panic.
-            return Err(ExecError::SchemaFileEscapesRuleDir {
-                rule_id: rule_id.to_owned(),
-                path: schema_file.to_path_buf(),
-            });
-        }
-    };
-    // The rule path may be either a single rule file or a directory
-    // (when the loader walked a directory). Use the parent for files.
-    let rule_dir = if rule_path.is_dir() {
-        rule_path.clone()
-    } else {
-        // A bare `rule.yml` has the parent `""`, which names no
-        // directory: it is the current one.
-        rule_path
-            .parent()
-            .filter(|parent| !parent.as_str().is_empty())
-            .map_or_else(|| Utf8PathBuf::from("."), Utf8Path::to_path_buf)
-    };
+    // Inline rules can't address sibling files because there's no parent
+    // directory; embedded `@std/` rules go through the dedicated
+    // `compile_from_embedded` path. Without a directory a caller mis-routed
+    // the rule source — treat it as a SchemaFile escape so the user sees a
+    // structured error rather than a panic.
+    let rule_dir = schema_dir(rule_source).ok_or_else(|| ExecError::SchemaFileEscapesRuleDir {
+        rule_id: rule_id.to_owned(),
+        path: schema_file.to_path_buf(),
+    })?;
     let canonical_rule_dir = canonicalize_utf8(&rule_dir).map_err(|err| ExecError::Io {
         path: rule_dir,
         source: err,
@@ -724,6 +705,23 @@ pub(crate) fn resolve_schema_file_path(
         });
     }
     Ok(canonical_candidate)
+}
+
+/// The directory a `schema_file` of a rule from `rule_source` is relative to;
+/// `None` for a rule that has no place on the disk.
+pub(crate) fn schema_dir(rule_source: &RuleSource) -> Option<Utf8PathBuf> {
+    let RuleSource::Local(rule_path) = rule_source else {
+        return None;
+    };
+    // The rule path may be either a single rule file or a directory
+    // (when the loader walked a directory). Use the parent for files.
+    if rule_path.is_dir() {
+        return Some(rule_path.clone());
+    }
+    // A bare `rule.yml` has the parent `""`, which names no
+    // directory: it is the current one.
+    let parent = rule_path.parent().filter(|dir| !dir.as_str().is_empty());
+    Some(parent.map_or_else(|| Utf8PathBuf::from("."), Utf8Path::to_path_buf))
 }
 
 /// Canonicalise a [`Utf8Path`], preserving UTF-8-ness.

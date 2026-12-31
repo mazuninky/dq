@@ -18,6 +18,7 @@ use dq_exec::{RuleLoader, RuleSet, RuleSource};
 
 use crate::cli::{CheckArgs, Cli};
 use crate::commands::lint_core::{self, LintRun};
+use crate::commands::lint_files::RunFiles;
 use crate::commands::rule_coverage::RequireUsed;
 use crate::error::InvalidInput;
 use crate::output::Reporter;
@@ -62,8 +63,11 @@ pub fn run(
     // other `@std/k8s` and `@std/dockerfile` rule). See
     // [`LintRun`] for the contract.
     let run = LintRun {
-        files: &args.files,
+        files: RunFiles::named(&args.files, input_format)?,
+        dir: lint_core::working_dir(),
         rules: Vec::new(),
+        rules_named_in: None,
+        rules_dir: lint_core::working_dir(),
         extra,
         suppress_auto_bind: true,
         allow_rule_errors: args.allow_rule_errors,
@@ -73,7 +77,7 @@ pub fn run(
             RequireUsed::Nothing
         },
     };
-    lint_core::run(cli, run, input_format, reporter, out)
+    lint_core::run(cli, run, reporter, out)
 }
 
 /// Build the `extra` rulesets list for the lint pipeline from `--inline`

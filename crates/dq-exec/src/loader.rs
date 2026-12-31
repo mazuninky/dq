@@ -19,7 +19,8 @@
 //!
 //! - Every `@std/<ns>` whose rules apply to at least one of the
 //!   discovered formats.
-//! - Project-local rules under `<cwd>/.dq/rules/`, when present.
+//! - Project-local rules under `<cwd>/.dq/rules/`, when present. `cwd` is
+//!   the working directory, or the root of a repository linted as a whole.
 //!
 //! Setting [`LoaderArgs::suppress_auto_bind`] to `true` short-circuits this
 //! fallback: an empty `args.rules` resolves to an empty `Vec<RuleSet>`. Used
@@ -40,8 +41,9 @@ pub struct LoaderArgs {
     /// `--rules` arguments as the user typed them. Each entry is one of:
     /// `@std/<ns>`, a path to a file, or a path to a directory.
     pub rules: Vec<String>,
-    /// Current working directory. Used for relative path resolution and
-    /// for the `<cwd>/.dq/rules/` auto-bind probe.
+    /// The directory relative paths in `rules` are resolved from and
+    /// `.dq/rules/` is looked for in: the working directory, or the root of a
+    /// repository linted as a whole.
     pub cwd: Utf8PathBuf,
     /// Format names discovered while scanning the user's input files —
     /// used by the implicit auto-bind path to pick which `@std/*`
