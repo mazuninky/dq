@@ -504,3 +504,17 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **A Terraform module without a `provider` block is a reusable one.** Terraform's documentation says that a module called by others must not contain any. A root module without the block is missed; the opposite mistake would report every reusable module.
 
 **Deferred or left out.** `fix` and `loc` for such a rule; `collect` in a composite's nested rule; one file under an absolute and a relative path.
+
+## 2026-12-30 — Edits and rewrites that damaged files
+
+**What it did.** A point edit keeps the comment behind a quoted YAML value; INI is read line by line and written so that it reads back; a result that is a string prints as itself; `Dockerfile.<name>` is a Dockerfile. Behaviour: [reference/formats.md](reference/formats.md#ini--properties), [reference/cli.md](reference/cli.md#output-formats--f).
+
+**Decisions and reasons**
+
+- **INI has a reader and a writer of dq's own**, and `rust-ini` is gone. It read a key across line breaks up to the next `=`, had no spelling for a value with outer blanks, and gave no positions. A check before it would have repeated its grammar of quotes, escapes and continued lines, and could drift from it.
+- **A line with neither `=` nor `:` is an error**, not a key without a value. The value model has no such key, and a guess would be written back as `k=`.
+- **A rewritten INI text is read again and compared**, as a textual edit is. What has no spelling is refused.
+- **An empty section `""` is the same as none**, and is not written: `[]` in a `.properties` file is a key to a Java reader.
+- **A string result is exact through a pipe and escaped on a terminal.** The output differs between the two for control characters only; before, no command could get a multi-line string out of a file. Findings, errors and strings inside a map or a list stay escaped everywhere.
+
+**Deferred or left out.** Textual edits for INI, so comments still go on a rewrite; keys without a value; `!` comments of `.properties`; a pointer to a key under an empty name.

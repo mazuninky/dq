@@ -31,7 +31,7 @@ prints, accepts and returns is meant to be predictable and machine-readable.
   same commands (`get`, `set`, `del`, `lint`, …) work on every format, and a
   new format reaches every command by being registered.
 - **Composable.** Read stdin, write stdout, work in a pipeline. No prompts,
-  no spinners, the same bytes in a terminal and through a pipe.
+  no spinners, the same output in a terminal and through a pipe.
 - **Honest scope.** No query language of our own: JSON Pointer for paths,
   RFC 9535 JSONPath for `select`, jq (embedded jaq) when expressions are
   needed. No policy language of our own either: rules are jq or JSON Schema.

@@ -1,7 +1,8 @@
 //! Human-readable console reporter.
 //!
-//! Scalars are written as their textual form. Arrays render one element per
-//! line. Objects render `key: value` per line. A collection nested in a
+//! Scalars are written as their textual form; a string that is itself a
+//! result keeps its line breaks. Arrays render one element per line, objects
+//! `key: value` per line, a string there on one line. A collection nested in a
 //! line is YAML flow (`{a: [1, '{{ .p }}']}`): a string in it is quoted
 //! where YAML would not read it back as written. When `use_color` is `true`,
 //! object keys are coloured cyan and the type tag (`null`, `bool`, ...) green;
@@ -15,26 +16,80 @@ use super::Reporter;
 
 /// Console reporter.
 ///
-/// The colour decision is captured at construction (see
-/// [`crate::output::resolve_color`]). Use the `with_color` constructor when
-/// you want a coloured reporter even in tests; the default constructor is the
-/// uncoloured form, useful as a snapshot baseline.
+/// What stdout is, is captured at construction: whether it takes colour (see
+/// [`crate::output::resolve_color`]), and whether it is a terminal, which
+/// decides how a string that is itself a result is written.
 #[derive(Debug, Clone, Copy)]
 pub struct ConsoleReporter {
     use_color: bool,
+    exact_strings: bool,
 }
 
 impl ConsoleReporter {
-    /// Build a reporter, choosing whether it emits ANSI escapes.
+    /// Build a reporter for a terminal, choosing whether it emits ANSI
+    /// escapes. A string that is a result keeps its line feeds and tabs;
+    /// any other control character in it is escaped.
     #[must_use]
     pub fn new(use_color: bool) -> Self {
-        Self { use_color }
+        Self {
+            use_color,
+            exact_strings: false,
+        }
+    }
+
+    /// Whether a string that is a result is written as it is, no character
+    /// of it escaped: for an output that is no terminal, where a file's
+    /// certificate or script has to arrive intact.
+    #[must_use]
+    pub fn with_exact_strings(mut self, exact: bool) -> Self {
+        self.exact_strings = exact;
+        self
+    }
+
+    /// `value`, one result, and a line break: a collection on one line.
+    fn write_result(self, value: &dq_core::Value, w: &mut dyn Write) -> std::io::Result<()> {
+        match value {
+            dq_core::Value::String(s) if self.exact_strings => w.write_all(s.as_bytes())?,
+            dq_core::Value::String(s) => {
+                w.write_all(escape_control_but(s, &['\n', '\t']).as_bytes())?;
+            }
+            other => write_flow(other, w, self.use_color)?,
+        }
+        w.write_all(b"\n")
+    }
+
+    /// `value`, the one result there is: a collection as a row for each of
+    /// its members.
+    fn write_top(self, value: &dq_core::Value, w: &mut dyn Write) -> std::io::Result<()> {
+        match value {
+            dq_core::Value::Array(items) => {
+                for item in items {
+                    write_inline(item, w, self.use_color)?;
+                    w.write_all(b"\n")?;
+                }
+                Ok(())
+            }
+            dq_core::Value::Map(map) => {
+                for (k, v) in map {
+                    let safe_key = escape_control(k);
+                    if self.use_color {
+                        write!(w, "\x1b[36m{safe_key}\x1b[0m: ")?;
+                    } else {
+                        write!(w, "{safe_key}: ")?;
+                    }
+                    write_inline(v, w, self.use_color)?;
+                    w.write_all(b"\n")?;
+                }
+                Ok(())
+            }
+            scalar => self.write_result(scalar, w),
+        }
     }
 }
 
 impl Reporter for ConsoleReporter {
     fn report(&self, value: &serde_json::Value, w: &mut dyn Write) -> anyhow::Result<()> {
-        write_top(&dq_core::Value::from_serde_json(value), w, self.use_color)?;
+        self.write_top(&dq_core::Value::from_serde_json(value), w)?;
         Ok(())
     }
 
@@ -42,7 +97,20 @@ impl Reporter for ConsoleReporter {
     /// (`.nan`, `.inf`) is told apart from the string `".nan"`, which a
     /// collection quotes.
     fn report_value(&self, value: &dq_core::Value, w: &mut dyn Write) -> anyhow::Result<()> {
-        write_top(value, w, self.use_color)?;
+        self.write_top(value, w)?;
+        Ok(())
+    }
+
+    /// One result after the other, a string among them as
+    /// [`ConsoleReporter::report_value`] writes one.
+    fn report_results(
+        &self,
+        results: Vec<dq_core::Value>,
+        w: &mut dyn Write,
+    ) -> anyhow::Result<()> {
+        for result in &results {
+            self.write_result(result, w)?;
+        }
         Ok(())
     }
 }
@@ -69,15 +137,18 @@ impl Reporter for ConsoleReporter {
 /// (é, NBSP, emoji), is copied whole: the walk is over chars, not bytes,
 /// so a multi-byte character next to an escaped control stays intact.
 pub(crate) fn escape_control(s: &str) -> Cow<'_, str> {
-    if !s
-        .chars()
-        .any(|c| is_escaped_control(c) || is_invisible_layout(c))
-    {
+    escape_control_but(s, &[])
+}
+
+/// [`escape_control`], the characters of `kept` left as they are.
+fn escape_control_but<'a>(s: &'a str, kept: &[char]) -> Cow<'a, str> {
+    let escaped = |c: char| !kept.contains(&c) && (is_escaped_control(c) || is_invisible_layout(c));
+    if !s.chars().any(escaped) {
         return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        match escaped_char(c) {
+        match escaped_char(c).filter(|_| escaped(c)) {
             Some(escape) => out.push_str(&escape),
             None => out.push(c),
         }
@@ -132,36 +203,9 @@ fn number_text(v: &dq_core::Value) -> String {
         .unwrap_or(literal)
 }
 
-fn write_top(value: &dq_core::Value, w: &mut dyn Write, use_color: bool) -> std::io::Result<()> {
-    match value {
-        dq_core::Value::Array(items) => {
-            for item in items {
-                write_inline(item, w, use_color)?;
-                w.write_all(b"\n")?;
-            }
-        }
-        dq_core::Value::Map(map) => {
-            for (k, v) in map {
-                let safe_key = escape_control(k);
-                if use_color {
-                    write!(w, "\x1b[36m{safe_key}\x1b[0m: ")?;
-                } else {
-                    write!(w, "{safe_key}: ")?;
-                }
-                write_inline(v, w, use_color)?;
-                w.write_all(b"\n")?;
-            }
-        }
-        other => {
-            write_inline(other, w, use_color)?;
-            w.write_all(b"\n")?;
-        }
-    }
-    Ok(())
-}
-
-/// `value` on a line of its own or after `key: `: a string as it is (with
-/// controls escaped), a collection as YAML flow ([`write_flow`]).
+/// `value`, an item of a list on a line of its own or a member after
+/// `key: `: a string as it is (with controls escaped), a collection as YAML
+/// flow ([`write_flow`]).
 fn write_inline(value: &dq_core::Value, w: &mut dyn Write, use_color: bool) -> std::io::Result<()> {
     match value {
         dq_core::Value::String(s) => w.write_all(escape_control(s).as_bytes()),
@@ -291,6 +335,33 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         reporter.report(value, &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn a_string_among_results_is_written_as_one_alone() {
+        let text = "a\n\tb\r\u{1b}";
+        let results = || {
+            vec![
+                dq_core::Value::String(text.to_owned()),
+                dq_core::Value::Array(vec![dq_core::Value::String(text.to_owned())]),
+                dq_core::Value::Null,
+            ]
+        };
+        let terminal = ConsoleReporter::new(false);
+        for (reporter, shown) in [
+            (terminal, "a\n\tb\\x0d\\x1b"),
+            (terminal.with_exact_strings(true), text),
+        ] {
+            let mut buf: Vec<u8> = Vec::new();
+            reporter.report_results(results(), &mut buf).unwrap();
+            assert_eq!(
+                String::from_utf8(buf).unwrap(),
+                format!("{shown}\n[\"a\\x0a\\x09b\\x0d\\x1b\"]\nnull\n")
+            );
+            let mut buf: Vec<u8> = Vec::new();
+            reporter.report_value(&results()[0], &mut buf).unwrap();
+            assert_eq!(String::from_utf8(buf).unwrap(), format!("{shown}\n"));
+        }
     }
 
     #[test]

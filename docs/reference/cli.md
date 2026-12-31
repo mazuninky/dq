@@ -50,7 +50,8 @@ knowing before adding a command:
   handlers use `anyhow` and the top level downcasts to pick the exit code.
   Every error kind has a stable `kind_name()` string that drives the mapping.
 - The CLI is non-interactive: no prompts, spinners or progress bars. Output
-  is byte-identical in a terminal and through a pipe, except for ANSI colour.
+  is the same in a terminal and through a pipe, except for ANSI colour and the
+  control characters of a result that is a string ([below](#output-formats--f)).
 
 ## Global flags
 
@@ -182,8 +183,15 @@ reads back as YAML to the same value. A string holding a character
 Lint, check and validate reports print their diagnostics through the same
 rules (`message: 'FROM line uses :latest (or no tag): ubuntu:latest'`).
 
-`console` never writes a control character raw: every C0 control (tab and
-line feed included), DEL and every C1 control (U+0080–U+009F, among them
+A result that is itself a string — of `get`, each result of `query` and
+`select`, each item of `values`, a string document in `convert` — is the text
+itself, then a line break. Through a pipe or into a file every character is
+written as it is, so `dq get secret.yaml /cert > cert.pem` gives the
+certificate. On a terminal line feeds and tabs are written as they are, and the
+other characters below are escaped.
+
+Everywhere else `console` never writes a control character raw: every C0
+control (tab and line feed included), DEL and every C1 control (U+0080–U+009F, among them
 U+009B CSI, which starts a terminal escape sequence on its own, and U+0085
 NEL) in a key, a value or a `validate` snippet prints as `\xNN`, `NN` being
 the code point in lowercase hex — `\x1b`, `\x0a`, `\x9b` — as YAML spells

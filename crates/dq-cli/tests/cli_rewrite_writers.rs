@@ -695,24 +695,44 @@ fn a_jsonl_root_that_is_no_array_is_refused() {
 #[test]
 fn a_rewrite_that_would_not_read_back_as_the_edit_is_refused() {
     let ini = "; c\n[s]\nk = v\n";
-    // Was: exit 0, the file left as it was — the value set reads back
-    // trimmed, as what was there.
+    // INI has no form for an empty key. Was: exit 0, a line `=1` that dq
+    // does not read.
     refused(
         "a.ini",
         ini,
-        &["set", "a.ini", "/s/k", " v "],
+        &["merge", "a.ini", r#"{"s": {"": "1"}}"#],
         7,
-        "cannot set '/s/k': the ini dq would write reads back as another value at '/s/k'\n",
+        "cannot write '/s/': section 's' key '': a key cannot be empty in INI\n",
     );
-    // Was: exit 0, `k=v` and `k=x=y`, which read back as `k = x=y`: the
-    // key set clobbered another.
+    // Nor for a key with blanks at its ends, which the reader takes off.
     refused(
         "a.ini",
         ini,
-        &["set", "a.ini", "/s/k=x", "y"],
+        &["set", "a.ini", "/s/ k", "v"],
         7,
-        "cannot set '/s/k=x': the ini dq would write reads back as another value at '/s/k'\n",
+        "cannot write '/s/ k': section 's' key ' k': a key cannot begin or end with a blank in \
+         INI\n",
     );
+    // What needs a quote or an escape gets it, and reads back as it was set.
+    for (pointer, value, want, read) in [
+        (
+            "/s/k",
+            " v ",
+            "[s]\nk=\" v \"\n",
+            serde_json::json!({"k": " v "}),
+        ),
+        (
+            "/s/k=x",
+            "y",
+            "[s]\nk=v\nk\\=x=y\n",
+            serde_json::json!({"k": "v", "k=x": "y"}),
+        ),
+    ] {
+        edits_to("a.ini", ini, &["set", "a.ini", pointer, value], want);
+        let out = run("a.ini", want, &["-F", "json", "get", "a.ini", "/s"]);
+        let got: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON");
+        assert_eq!(got, read, "{want}");
+    }
     // What a format reads every value back as is not a change: a number
     // set in INI, dotenv or CSV reads back as its text.
     edits_to(

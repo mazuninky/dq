@@ -62,10 +62,9 @@ boolean or a null as its text in INI, dotenv and CSV (and XML), a cell a CSV
 row lacks as an empty one, an HCL list of one block as the block's body, an XML element given as
 a scalar as an element holding it, the XML declaration (`/#xml`) as the
 version, encoding and standalone it writes (a missing version as `1.0`).
-Anything else is refused as `edit_rejected`, exit 7, the file untouched: `dq
-set a.ini /s/k ' v '` ("cannot set '/s/k': the ini dq would write reads back
-as another value at '/s/k'": INI trims the value), a key `k=x` that would
-read back as the key `k`, or an `#xml` below the root (`dq set g.xml
+Anything else is refused as `edit_rejected`, exit 7, the file untouched: an
+empty key in INI, or one that begins or ends with a blank, which the format
+cannot spell, or an `#xml` below the root (`dq set g.xml
 /r/0/#xml/v 1`), where an XML file has no declaration to hold it. A JSON Lines file is a list of records, so a point edit that would leave
 it a map or a scalar (`dq set l.jsonl '' '{"x":1}'`, `dq merge l.jsonl
 '{"x":1}'`) is refused up front, exit 1 ("a JSON Lines file is a list of

@@ -59,23 +59,20 @@ fn init_tracing(verbose: u8, quiet: bool, ansi: bool) {
 fn main() {
     restore_sigpipe();
     let cli = Cli::parse();
-    let colors = dq::output::StreamColors {
-        stdout: dq::output::resolve_color(cli.no_color),
-        stderr: dq::output::resolve_log_color(cli.no_color),
-    };
-    init_tracing(cli.verbose, cli.quiet, colors.stderr);
+    let streams = dq::output::Streams::of_process(cli.no_color);
+    init_tracing(cli.verbose, cli.quiet, streams.colors.stderr);
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
     // Not locked for the run, unlike stdout: the subscriber logs to stderr
     // from the `--parallel` workers too, which would wait for this thread
     // while it waits for them.
     let mut stderr = std::io::stderr();
-    let result = dq::run(&cli, colors, &mut stdout, &mut stderr);
+    let result = dq::run(&cli, streams, &mut stdout, &mut stderr);
     let code = match result {
         Ok(()) => dq::exit_code::SUCCESS,
         Err(err) => {
             if err.downcast_ref::<dq::SilentError>().is_none() {
-                let _ = dq::render_error(&err, colors.stderr, &mut stderr);
+                let _ = dq::render_error(&err, streams.colors.stderr, &mut stderr);
             }
             dq::exit_code::exit_code_for_error(&err)
         }

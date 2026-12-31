@@ -62,7 +62,7 @@ pub fn run(
         .map_err(|e| anyhow::anyhow!("invalid JSONPath expression: {e}"))?;
     let items = matched.into_iter().map(PathValue::to_value).collect();
 
-    reporter.report_value(&Value::Array(items), out)?;
+    reporter.report_results(items, out)?;
     Ok(())
 }
 

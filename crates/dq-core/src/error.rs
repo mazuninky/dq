@@ -144,13 +144,15 @@ pub enum Error {
     /// `Document::set_at` / `Document::del_at` could not make the edit
     /// without changing parts of the document other than the addressed
     /// node — deleting a YAML anchor an alias elsewhere refers to, or a
-    /// textual edit whose result does not read back as the edited tree.
-    /// The document is left as it was.
+    /// textual edit whose result does not read back as the edited tree. The
+    /// document is left as it was. Also the INI writer's refusal of a tree
+    /// with a key or a section name the format has no spelling for.
     #[error("cannot {action} '{pointer}': {reason}")]
     EditRejected {
-        /// The operation: `set` or `delete`.
+        /// The operation: `set`, `delete`, `insert`, or a writer's `write`.
         action: &'static str,
-        /// Canonical RFC 6901 form of the pointer the edit targeted.
+        /// Canonical RFC 6901 form of the pointer the edit targeted, or of
+        /// the place a writer refuses.
         pointer: String,
         /// Why, for the user.
         reason: String,

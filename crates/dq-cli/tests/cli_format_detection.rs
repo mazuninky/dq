@@ -1,9 +1,10 @@
 //! Format detection through the CLI for the names README's formats table
 //! lists beyond the plain extensions: `.pom` and `.xsd` are XML, and a
 //! `.env.<anything>` file (`.env.local`, `.env.production`, `.env.example`)
-//! is dotenv. Each used to fail as an unknown extension, exit 6.
+//! is dotenv, a `Dockerfile.<anything>` (`Dockerfile.alpine`) a Dockerfile.
+//! Each used to fail as an unknown extension, exit 6.
 //!
-//! A telling extension still wins over the `.env.` prefix, and a name
+//! A telling extension still wins over the prefix, and a name
 //! that only looks like one (`.envrc`) stays an error: dq never guesses.
 
 use assert_cmd::Command;
@@ -109,4 +110,35 @@ fn names_that_only_look_like_dotenv_stay_unknown() {
             "{name}"
         );
     }
+}
+
+/// Was: `unsupported format 'alpine'`, exit 6, and no report of the
+/// `Dockerfile` next to it either.
+#[test]
+fn lint_reports_a_dockerfile_and_its_variant() {
+    let dir = TempDir::new().expect("tempdir");
+    for name in ["Dockerfile", "Dockerfile.alpine"] {
+        std::fs::write(dir.path().join(name), "FROM ubuntu:latest\n").expect("seed");
+    }
+    let out = dq()
+        .current_dir(dir.path())
+        .args(["-F", "json", "lint", "Dockerfile", "Dockerfile.alpine"])
+        .output()
+        .expect("run dq");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    let stderr = String::from_utf8(out.stderr).expect("utf-8 stderr");
+    assert_eq!(
+        (out.status.code(), stderr.as_str()),
+        (Some(4), "lint reported 2 error-severity diagnostic(s)\n"),
+        "{stdout}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("a JSON report");
+    let files: Vec<&str> = report["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["rule_id"] == "dockerfile.no-latest-base-image")
+        .map(|d| d["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(files, ["Dockerfile", "Dockerfile.alpine"], "{stdout}");
 }

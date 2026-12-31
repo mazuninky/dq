@@ -1,4 +1,6 @@
-//! Console output escapes every control character a terminal acts on.
+//! Console output escapes every control character a terminal acts on, but
+//! for a string that is itself the result: off a terminal that is printed as
+//! it is, whatever it holds (on one: `cli_stream_colors.rs`).
 //!
 //! C0 controls and DEL have been escaped as `\xNN` since the console
 //! reporter was written; C1 controls (U+0080–U+009F) went through raw, and
@@ -35,10 +37,11 @@ fn stdout_of(args: &[&str]) -> String {
     String::from_utf8(out.get_output().stdout.clone()).expect("stdout is UTF-8")
 }
 
-/// A value holding C1 controls — CSI, NEL, the first and the last of the
-/// block — prints them as `\xNN`; é, NBSP and an emoji stay raw.
+/// A value in a row holding C1 controls — CSI, NEL, the first and the last
+/// of the block — prints them as `\xNN`; é, NBSP and an emoji stay raw. As
+/// the result itself it is printed as it is.
 #[test]
-fn get_escapes_c1_controls_in_a_value() {
+fn get_escapes_c1_controls_in_a_value_of_a_row() {
     let dir = tempfile::tempdir().unwrap();
     let file = write(
         dir.path(),
@@ -46,8 +49,12 @@ fn get_escapes_c1_controls_in_a_value() {
         "{\"v\": \"a\\u009b31mb\\u0085c\\u0080\\u009f é\\u00a0🦀\\u001b\"}",
     );
     assert_eq!(
+        stdout_of(&["--no-color", "get", &file, ""]),
+        "v: a\\x9b31mb\\x85c\\x80\\x9f é\u{a0}🦀\\x1b\n"
+    );
+    assert_eq!(
         stdout_of(&["--no-color", "get", &file, "/v"]),
-        "a\\x9b31mb\\x85c\\x80\\x9f é\u{a0}🦀\\x1b\n"
+        "a\u{9b}31mb\u{85}c\u{80}\u{9f} é\u{a0}🦀\u{1b}\n"
     );
 }
 
@@ -103,13 +110,8 @@ fn get_escapes_direction_controls_and_separators_in_values_and_keys() {
         "{\"k\\u202ex\": \"a\\u200eb\\u200fc\\u202ad\\u202be\\u202cf\\u202dg\\u2066h\\u2067i\\u2068j\\u2069k\\u2028l\\u2029m\"}",
     );
     assert_eq!(
-        stdout_of(&["--no-color", "get", &file, "/k\u{202e}x"]),
-        "a\\u200eb\\u200fc\\u202ad\\u202be\\u202cf\\u202dg\\u2066h\\u2067i\\u2068j\\u2069k\\u2028l\\u2029m\n"
-    );
-    let whole = stdout_of(&["--no-color", "get", &file, ""]);
-    assert!(
-        whole.starts_with("k\\u202ex: a\\u200eb"),
-        "a key is escaped too, got: {whole:?}"
+        stdout_of(&["--no-color", "get", &file, ""]),
+        "k\\u202ex: a\\u200eb\\u200fc\\u202ad\\u202be\\u202cf\\u202dg\\u2066h\\u2067i\\u2068j\\u2069k\\u2028l\\u2029m\n"
     );
     // Neighbours stay raw: ZWJ (U+200D) in an emoji sequence, U+2065
     // (unassigned) and U+206A are not in the set.
@@ -119,9 +121,106 @@ fn get_escapes_direction_controls_and_separators_in_values_and_keys() {
         "{\"v\": \"\\u200d\\u2065\\u206a\"}",
     );
     assert_eq!(
-        stdout_of(&["--no-color", "get", &file, "/v"]),
-        "\u{200d}\u{2065}\u{206a}\n"
+        stdout_of(&["--no-color", "get", &file, ""]),
+        "v: \u{200d}\u{2065}\u{206a}\n"
     );
+}
+
+/// Every kind of character the console escapes, line breaks at the end.
+const HOSTILE: &str =
+    "one\r\n\ttwo\0\u{7}\u{1b}[31m\u{7f}\u{85}\u{9b}\u{202e}\u{2028}\u{feff}é\n\n";
+/// [`HOSTILE`] on one line.
+const HOSTILE_SHOWN: &str =
+    "one\\x0d\\x0a\\x09two\\x00\\x07\\x1b[31m\\x7f\\x85\\x9b\\u202e\\u2028\u{feff}é\\x0a\\x0a";
+
+/// Off a terminal a string that is the result is printed exactly, then a
+/// line break, so that a certificate or a script can be read out of a file.
+/// Was: on one line, its line breaks `\x0a`.
+#[test]
+fn a_string_result_off_a_terminal_is_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = serde_json::json!({ "v": HOSTILE, "w": "x\ny", "e": "" });
+    let file = write(dir.path(), "doc.json", &doc.to_string());
+    let string = write(
+        dir.path(),
+        "string.json",
+        &serde_json::json!(HOSTILE).to_string(),
+    );
+    let one = format!("{HOSTILE}\n");
+    let all = format!("{HOSTILE}\nx\ny\n\n");
+    for (args, want) in [
+        (&["get", &file, "/v"][..], &one),
+        (&["query", ".v", &file], &one),
+        (&["select", &file, "$.v"], &one),
+        (&["values", &file, ""], &all),
+        (&["query", ".[]", &file], &all),
+        (&["select", &file, "$.*"], &all),
+        (&["get", &file, "/e"], &"\n".to_owned()),
+        // A document that is a string.
+        (&["get", &string, ""], &one),
+        (&["convert", &string], &one),
+        (&["convert", "-F", "console", &string], &one),
+    ] {
+        assert_eq!(&stdout_of(args), want, "{args:?}");
+    }
+    // Forced colour is no terminal.
+    let out = dq()
+        .env("CLICOLOR_FORCE", "1")
+        .args(["get", &file, "/v"])
+        .assert()
+        .success();
+    assert_eq!(
+        String::from_utf8(out.get_output().stdout.clone()).expect("stdout is UTF-8"),
+        one
+    );
+}
+
+/// The block scalar of a YAML file comes out as the file has it.
+#[test]
+fn a_block_scalar_off_a_terminal_keeps_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(dir.path(), "f.yaml", "cert: |\n  one\n  two\n");
+    assert_eq!(stdout_of(&["get", &file, "/cert"]), "one\ntwo\n\n");
+}
+
+/// A string inside a map or a list stays on its line, also where the list is
+/// the result and each item has a line of its own; so does a key.
+#[test]
+fn a_string_inside_a_result_stays_on_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = serde_json::json!({ "l": [HOSTILE, "b"], "m": { HOSTILE: HOSTILE } });
+    let file = write(dir.path(), "doc.json", &doc.to_string());
+    let list = format!("{HOSTILE_SHOWN}\nb\n");
+    let row = format!("{HOSTILE_SHOWN}: {HOSTILE_SHOWN}\n");
+    let flow_list = format!("[\"{HOSTILE_SHOWN}\", b]\n");
+    let flow_map = format!("{{\"{HOSTILE_SHOWN}\": \"{HOSTILE_SHOWN}\"}}\n");
+    let key = format!("{HOSTILE_SHOWN}\n");
+    for (args, want) in [
+        (&["get", &file, "/l"][..], &list),
+        (&["get", &file, "/m"], &row),
+        (&["query", ".l", &file], &flow_list),
+        (&["query", ".m", &file], &flow_map),
+        (&["select", &file, "$.l"], &flow_list),
+        (&["values", &file, ""], &format!("{flow_list}{flow_map}")),
+        (&["keys", &file, "/m"], &key),
+    ] {
+        assert_eq!(&stdout_of(args), want, "{args:?}");
+    }
+}
+
+/// The other formats spell a string by their own rules.
+#[test]
+fn a_string_result_in_another_format_is_spelled_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(dir.path(), "doc.json", r#"{"v": "x\ny"}"#);
+    for (args, want) in [
+        (&["-F", "json", "get", &file, "/v"][..], "\"x\\ny\"\n"),
+        (&["-F", "jsonl", "query", ".v", &file], "\"x\\ny\"\n"),
+        (&["-F", "yaml", "get", &file, "/v"], "|-\n  x\n  y\n"),
+        (&["-F", "toon", "get", &file, "/v"], "\"x\\ny\"\n"),
+    ] {
+        assert_eq!(stdout_of(args), want, "{args:?}");
+    }
 }
 
 /// The `validate` snippet escapes them as well.
@@ -269,5 +368,33 @@ fn errors_escape_controls_in_a_usage_error() {
     assert!(
         !err.lines().any(|line| line.starts_with("error: forged")),
         "{err:?}"
+    );
+}
+
+/// `ConsoleReporter::new` is the reporter for a terminal, the careful one: a
+/// string that is the whole result keeps its line feeds and tabs, and
+/// nothing else a terminal acts on. One inside a collection is on one line.
+#[test]
+fn the_reporter_for_a_terminal_keeps_line_feeds_and_tabs_of_a_string() {
+    use dq::output::{ConsoleReporter, Reporter as _};
+
+    let render = |value: serde_json::Value| {
+        let mut out = Vec::new();
+        ConsoleReporter::new(false)
+            .report_value(&dq_core::Value::from_serde_json(&value), &mut out)
+            .expect("write to a buffer");
+        String::from_utf8(out).expect("UTF-8")
+    };
+    assert_eq!(
+        render(serde_json::json!([HOSTILE])),
+        format!("{HOSTILE_SHOWN}\n")
+    );
+    assert_eq!(
+        render(serde_json::json!({ "k\n": "a\tb" })),
+        "k\\x0a: a\\x09b\n"
+    );
+    assert_eq!(
+        render(serde_json::json!("a\n\tb\r\u{1b}[31m\u{9b}\u{202e}é\n")),
+        "a\n\tb\\x0d\\x1b[31m\\x9b\\u202eé\n\n"
     );
 }

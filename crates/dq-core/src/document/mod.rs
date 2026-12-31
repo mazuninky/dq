@@ -1518,16 +1518,16 @@ impl Document {
     /// reads any such tree back ([`read_back::read_back_form`]): a
     /// number, a boolean or a null as its text in INI, dotenv and CSV,
     /// which hold strings (and in XML); a missing CSV cell as an empty
-    /// one; an HCL list of one block as the block's body. Anything else —
-    /// INI that trims ` v ` to `v`, a key `k=x` that reads back as the key
-    /// `k` — is refused.
+    /// one; an HCL list of one block as the block's body. Anything else is
+    /// refused.
     ///
     /// # Errors
     ///
     /// The writer's error for a tree it cannot write ([`Error::Format`]: a
     /// nested value in INI, dotenv or CSV, a second XML root, …);
     /// [`Error::EditRejected`] when the written bytes would not read back,
-    /// or read back as another tree.
+    /// or read back as another tree, or INI has no spelling for a key or a
+    /// section name.
     fn write_pending(&mut self) -> Result<()> {
         let Some(pending) = self.rewrite.pending.take() else {
             return Ok(());
