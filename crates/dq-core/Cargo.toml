@@ -47,12 +47,10 @@ tempfile = { workspace = true }
 # error out on raw `{{ .Values.x }}` / `${{ secrets.X }}` markers.
 regex = { workspace = true }
 
-# M5 format extensions — see `parsers/{hcl,ini,dotenv,csv,dockerfile,...}.rs`
-# for usage. License audit: hcl-rs (MIT OR Apache-2.0), rust-ini (MIT), dotenvy (MIT),
-# csv (Unlicense/MIT). All cleared by
+# M5 format extensions — see `parsers/{hcl,csv}.rs` for usage. License audit:
+# hcl-rs (MIT OR Apache-2.0), csv (Unlicense/MIT). Both cleared by
 # `cargo deny check licenses`.
 hcl-rs = { workspace = true }
-rust-ini = { workspace = true }
 csv = { workspace = true }
 
 # M9 markdown — `comrak` is the CommonMark + GFM parser consumed by

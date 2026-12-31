@@ -85,12 +85,17 @@ const FILENAME_FALLBACK: &[(&str, &str)] = &[
 /// Filename prefixes consulted by [`detect`] after [`FILENAME_FALLBACK`]:
 /// a basename that starts with one of them and goes on past it is of the
 /// paired format. `.env.local`, `.env.production` and `.env.example` are
-/// dotenv files; `.envrc` (no `.` after `.env`) is not.
-const PREFIX_FALLBACK: &[(&str, &str)] = &[(".env.", "dotenv")];
+/// dotenv files; `.envrc` (no `.` after `.env`) is not. `Dockerfile.alpine`
+/// is a Dockerfile.
+const PREFIX_FALLBACK: &[(&str, &str)] = &[
+    (".env.", "dotenv"),
+    ("Dockerfile.", "dockerfile"),
+    ("Containerfile.", "dockerfile"),
+];
 
 /// Look up a format by file extension, falling back to a filename match for
 /// dotfiles and extensionless config formats (`.gitignore`, `Dockerfile`,
-/// `.env`, `.env.local`, …).
+/// `.env`, `.env.local`, `Dockerfile.alpine`, …).
 ///
 /// The fallback consults [`FILENAME_FALLBACK`], then [`PREFIX_FALLBACK`],
 /// only after the extension lookup fails — so a telling extension wins

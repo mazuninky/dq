@@ -3,6 +3,9 @@
 //! follows the other. `CLICOLOR_FORCE` colours both, so it cannot tell them
 //! apart: the tests here set one stream only, through `dq::run` and, for what
 //! `main` wires, on a pseudo-terminal.
+//!
+//! The same terminal shows what a string that is the result looks like on
+//! one; off a terminal it is exact (`cli_console_controls.rs`).
 
 use std::path::Path;
 
@@ -73,6 +76,7 @@ fn run_in_process(colors: impl Into<StreamColors>, dir: &Path, args: &[&str]) ->
         }
     });
     let cli = dq::Cli::try_parse_from(std::iter::once("dq".to_owned()).chain(args)).expect("args");
+    let colors: StreamColors = colors.into();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let result = dq::run(&cli, colors, &mut out, &mut err);
     (
@@ -327,6 +331,44 @@ mod terminal {
     #[test]
     fn the_output_is_coloured_on_a_terminal_and_an_error_on_a_pipe_is_not() {
         assert_only_coloured(Stream::Stdout);
+    }
+
+    /// On a terminal a string that is the result keeps its line feeds and
+    /// tabs, and no other character a terminal acts on, coloured or not. One
+    /// inside a map or a list stays on one line. Was: on one line everywhere.
+    #[test]
+    fn a_string_result_on_a_terminal_keeps_only_line_feeds_and_tabs() {
+        const TEXT: &str = "one\n\ttwo\r\u{7}\u{1b}[31m\u{7f}\u{9b}\u{202e}\u{2028}é\n";
+        const SHOWN: &str = "one\n\ttwo\\x0d\\x07\\x1b[31m\\x7f\\x9b\\u202e\\u2028é\n\n";
+        const ON_A_LINE: &str =
+            "one\\x0a\\x09two\\x0d\\x07\\x1b[31m\\x7f\\x9b\\u202e\\u2028é\\x0a\n";
+        let dir = dir_with_files();
+        let doc = serde_json::json!({ "v": TEXT, "l": [TEXT] });
+        std::fs::write(dir.path().join("text.json"), doc.to_string()).expect("seed");
+        let string = serde_json::json!(TEXT).to_string();
+        std::fs::write(dir.path().join("string.json"), string).expect("seed");
+        let row = format!("v: {ON_A_LINE}");
+        for (args, want) in [
+            (&["get", "text.json", "/v"][..], SHOWN),
+            (&["--no-color", "get", "text.json", "/v"], SHOWN),
+            (&["query", ".v", "text.json"], SHOWN),
+            (&["select", "text.json", "$.v"], SHOWN),
+            (&["values", "text.json", "/l"], SHOWN),
+            (&["convert", "string.json"], SHOWN),
+            (&["get", "text.json", "/l"], ON_A_LINE),
+            (&["--no-color", "get", "text.json", ""], &row),
+        ] {
+            let Some((code, stdout, stderr)) = on_a_terminal(Stream::Stdout, dir.path(), args)
+            else {
+                return;
+            };
+            assert_eq!((code, stderr.as_str()), (0, ""), "{args:?}");
+            if want == row {
+                assert!(stdout.starts_with(want), "{args:?}: {stdout:?}");
+            } else {
+                assert_eq!(stdout, want, "{args:?}");
+            }
+        }
     }
 
     /// The log is on stderr as the error is. Here one command writes both

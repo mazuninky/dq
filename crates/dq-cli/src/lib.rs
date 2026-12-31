@@ -26,7 +26,7 @@ use cli::InputFormat;
 use dq_core::one_line;
 use output::{
     ConsoleReporter, JsonReporter, JsonlReporter, JunitReporter, OutputFormat, Reporter,
-    SarifReporter, StreamColors, TapReporter, TomlReporter, ToonReporter, YamlReporter,
+    SarifReporter, StreamColors, Streams, TapReporter, TomlReporter, ToonReporter, YamlReporter,
 };
 
 /// CLI entry point used by both `main.rs` and integration tests.
@@ -49,18 +49,28 @@ use output::{
 /// [`exit_code::exit_code_for_error`].
 pub fn run(
     cli: &Cli,
-    colors: impl Into<StreamColors>,
+    streams: impl Into<Streams>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    let colors = colors.into();
-    let reporter = reporter_for_format(cli.format, colors.stdout);
-    dispatch(cli, colors, reporter.as_ref(), stdout, stderr)
+    let streams = streams.into();
+    let console =
+        ConsoleReporter::new(streams.colors.stdout).with_exact_strings(!streams.stdout_is_terminal);
+    let reporter = reporter_for_format(cli.format, console);
+    dispatch(
+        cli,
+        streams.colors,
+        console,
+        reporter.as_ref(),
+        stdout,
+        stderr,
+    )
 }
 
 fn dispatch(
     cli: &Cli,
     colors: StreamColors,
+    console: ConsoleReporter,
     reporter: &dyn Reporter,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -112,10 +122,10 @@ fn dispatch(
         }
         Command::Paths(args) => commands::paths::run(cli, args, input_format, reporter, out),
         Command::Select(args) => commands::select::run(cli, args, input_format, reporter, out),
-        // `convert` renders `-F` itself (writers, not reporters), plus
-        // `use_color` for its console branch.
+        // `convert` renders `-F` itself (writers, not reporters), but for
+        // its console branch.
         Command::Convert(args) => {
-            commands::convert::run(cli, args, input_format, cli.format, use_color, &opts, out)
+            commands::convert::run(cli, args, input_format, cli.format, console, &opts, out)
         }
         // M4 §3: `dq fmt FILE` — re-emit through the format's native
         // writer with the global `--sort-keys` / `--indent` knobs applied.
@@ -219,9 +229,9 @@ fn dispatch(
 /// select `-F junit` / `-F tap` against non-diagnostic data get the
 /// `BannedReporter`-equivalent error from inside the reporter's `report`
 /// method (no `{ "diagnostics": [...] }` shape → `InvalidInput`, exit 6).
-fn reporter_for_format(format: OutputFormat, use_color: bool) -> Box<dyn Reporter> {
+fn reporter_for_format(format: OutputFormat, console: ConsoleReporter) -> Box<dyn Reporter> {
     match format {
-        OutputFormat::Console => Box::new(ConsoleReporter::new(use_color)),
+        OutputFormat::Console => Box::new(console),
         OutputFormat::Json => Box::new(JsonReporter),
         OutputFormat::Yaml => Box::new(YamlReporter),
         OutputFormat::Toml => Box::new(TomlReporter),

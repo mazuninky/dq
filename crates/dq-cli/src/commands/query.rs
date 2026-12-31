@@ -15,12 +15,11 @@
 //! 6. Evaluate the filter against the input value. A runtime error becomes a
 //!    plain `anyhow::anyhow!` so the exit-code mapper picks `GENERIC` (1) —
 //!    the file and the expression were both fine, only the evaluation failed.
-//! 7. Materialise the output stream and hand it to the configured reporter as
-//!    a `dq_core::Value::Array` through [`Reporter::report_value`]. The
-//!    console reporter's "array → one element per line" rendering matches the
-//!    M1 contract for `select`, so we reuse it without a special case. A NaN
-//!    or an infinity in the results is `.nan` / `nan` in YAML / TOML output
-//!    and an error (exit 1) in JSON / JSONL output.
+//! 7. Materialise the output stream and hand it to the configured reporter
+//!    through [`Reporter::report_results`]: an array of the results, or, on
+//!    the console, one result after the other. A NaN or an infinity in the
+//!    results is `.nan` / `nan` in YAML / TOML output and an error (exit 1)
+//!    in JSON / JSONL output.
 
 use std::io::Write;
 
@@ -70,7 +69,7 @@ pub fn run(
         .run_value(&view)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    reporter.report_value(&dq_core::Value::Array(outputs), out)?;
+    reporter.report_results(outputs, out)?;
     Ok(())
 }
 

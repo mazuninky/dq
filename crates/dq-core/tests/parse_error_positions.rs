@@ -2317,6 +2317,8 @@ fn dotenv_positions() {
 }
 
 const ESCAPE: &str = "unknown character in \\xHH form";
+const OPEN_HEADER: &str = "the section header is not closed";
+const NO_DELIMITER: &str = "the line has neither `=` nor `:`";
 
 fn ini() -> Vec<Row> {
     let long = long("a=", "\\xzzzz", "");
@@ -2377,30 +2379,71 @@ fn ini() -> Vec<Row> {
             "= 2",
             "missing key",
         ),
-        // Unterminated: at the end of the file, its start is not known.
+        // A header is closed on its line.
         row(
             "end of file in a section name",
             "[s]\nя=1\n[t",
-            (3, 3),
-            11..11,
+            (3, 1),
+            9..11,
             "[t",
-            "expecting \"[Some(']')]\" but found EOF.",
+            OPEN_HEADER,
+        ),
+        row(
+            "a header closed on the next line",
+            "я=1\n [a\nb]\nk=1\n",
+            (2, 2),
+            6..8,
+            " [a",
+            OPEN_HEADER,
         ),
         row(
             "end of file in a section name, after LF",
             "[s]\na=1\n[t\n",
-            (4, 1),
-            11..11,
-            "",
-            "expecting \"[Some(']')]\" but found EOF.",
+            (3, 1),
+            8..10,
+            "[t",
+            OPEN_HEADER,
         ),
+        // Unterminated: at the end of the file, its start is not known.
         row(
             "end of file after a key",
             "[s]\nя\n",
-            (3, 1),
-            7..7,
-            "",
-            "expecting \"[Some('='), Some(':')]\" but found EOF.",
+            (2, 1),
+            4..6,
+            "я",
+            NO_DELIMITER,
+        ),
+        row(
+            "no delimiter, a header below",
+            "x=1\nflag\n[a]\nk=1\n",
+            (2, 1),
+            4..8,
+            "flag",
+            NO_DELIMITER,
+        ),
+        row(
+            "no delimiter, blanks around it",
+            "я=1\n \tя x \nk=1\n",
+            (2, 3),
+            7..11,
+            " \tя x ",
+            NO_DELIMITER,
+        ),
+        row(
+            "no delimiter, CRLF",
+            "a=1\r\nflag\r\nk=1\r\n",
+            (2, 1),
+            5..9,
+            "flag",
+            NO_DELIMITER,
+        ),
+        row(
+            "no delimiter, lone CR",
+            "a=1\rflag\rk=1\r",
+            (2, 1),
+            4..8,
+            "flag",
+            NO_DELIMITER,
         ),
         row(
             "end of file in a quoted value",
@@ -2900,7 +2943,7 @@ fn a_line_above_moves_an_error_down_by_one() {
         // … these read no comment that ends in a lone CR …
         let no_cr = cr_only && matches!(format, "toml" | "hcl" | "dotenv" | "ini" | "dockerfile");
         // … and these no blank or comment line behind a byte order mark.
-        let no_bom = bom > 0 && matches!(format, "jsonl" | "dotenv" | "ini");
+        let no_bom = bom > 0 && matches!(format, "jsonl" | "dotenv");
         if row.span.start < bom || top_of_file || no_cr || no_bom {
             return None;
         }
@@ -2930,8 +2973,8 @@ fn a_line_above_moves_an_error_down_by_one() {
 #[test]
 fn a_byte_order_mark_moves_nothing_but_the_span() {
     check_changed(190, |format, row| {
-        // HCL reads no mark; INI and dotenv read one into the first line.
-        let refused = matches!(format, "hcl" | "ini" | "dotenv");
+        // HCL reads no mark; dotenv reads one into the first line.
+        let refused = matches!(format, "hcl" | "dotenv");
         // A declared encoding is the one thing a mark can contradict.
         let encoding = format == "xml" && row.input.windows(8).any(|w| w == b"US-ASCII");
         // JSON Lines reads no blank line behind a mark.

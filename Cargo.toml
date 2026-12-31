@@ -91,7 +91,6 @@ walkdir = "2"
 # `[dependencies]` entries are added by Stage 2 alongside each format's
 # `Format` impl in `dq-core/src/parsers/`.
 hcl-rs = "0.20"
-rust-ini = "0.21"
 csv = "1.4"
 
 # M6 distribution — `dq self check` / `dq self update`. `self_update` handles

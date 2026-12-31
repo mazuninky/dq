@@ -247,9 +247,9 @@ pub trait Reporter {
     /// error (e.g. TOML cannot represent a top-level scalar).
     fn report(&self, value: &serde_json::Value, w: &mut dyn Write) -> anyhow::Result<()>;
 
-    /// Write a [`dq_core::Value`] to `w` — the shape the values `get`,
-    /// `values`, `select` and `query` print come in, which may hold a NaN
-    /// or an infinity no `serde_json::Value` can.
+    /// Write a [`dq_core::Value`] to `w`, the one value a command prints
+    /// (`get`, `convert`), which may hold a NaN or an infinity no
+    /// `serde_json::Value` can.
     ///
     /// The default renders [`dq_core::Value::to_serde_json`], which spells
     /// a non-finite float `.nan` / `.inf` / `-.inf` (console, TOON); a
@@ -261,6 +261,24 @@ pub trait Reporter {
     /// As [`Reporter::report`].
     fn report_value(&self, value: &dq_core::Value, w: &mut dyn Write) -> anyhow::Result<()> {
         self.report(&value.to_serde_json(), w)
+    }
+
+    /// Write the values a command prints one by one: the results of `query`
+    /// and `select`, the items of `values`.
+    ///
+    /// The default writes them as one array ([`Reporter::report_value`]).
+    /// The console, which has no array around them, writes a string among
+    /// them as the result it is, not as an item of a list.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reporter::report`].
+    fn report_results(
+        &self,
+        results: Vec<dq_core::Value>,
+        w: &mut dyn Write,
+    ) -> anyhow::Result<()> {
+        self.report_value(&dq_core::Value::Array(results), w)
     }
 
     /// Whether the diagnostics envelope handed to [`Reporter::report`]
@@ -324,6 +342,47 @@ impl From<bool> for StreamColors {
             stdout: use_color,
             stderr: use_color,
         }
+    }
+}
+
+/// What [`crate::run`] knows of the two streams it writes: their colours,
+/// and whether stdout is a terminal. Colours alone stand for a terminal, to
+/// which nothing is written that it would act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Streams {
+    /// Whether each stream is coloured.
+    pub colors: StreamColors,
+    /// Whether stdout is a terminal. Colour does not tell: `NO_COLOR` takes
+    /// it from a terminal, `CLICOLOR_FORCE` gives it to a pipe.
+    pub stdout_is_terminal: bool,
+}
+
+impl Streams {
+    /// The streams of this process, `no_color_flag` being `--no-color`.
+    #[must_use]
+    pub fn of_process(no_color_flag: bool) -> Self {
+        Self {
+            colors: StreamColors {
+                stdout: resolve_color(no_color_flag),
+                stderr: resolve_log_color(no_color_flag),
+            },
+            stdout_is_terminal: std::io::stdout().is_terminal(),
+        }
+    }
+}
+
+impl From<StreamColors> for Streams {
+    fn from(colors: StreamColors) -> Self {
+        Self {
+            colors,
+            stdout_is_terminal: true,
+        }
+    }
+}
+
+impl From<bool> for Streams {
+    fn from(use_color: bool) -> Self {
+        StreamColors::from(use_color).into()
     }
 }
 

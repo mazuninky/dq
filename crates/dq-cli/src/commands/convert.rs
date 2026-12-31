@@ -96,16 +96,13 @@ use crate::output::{ConsoleReporter, OutputFormat, Reporter, ToonReporter};
 ///   of M3 §8.
 /// - The usual `dq_core::Error` family on I/O, parse, and write failures.
 ///
-/// `use_color` controls whether the inner `ConsoleReporter` (used for the
-/// console output branch only) emits ANSI escapes. The caller is responsible
-/// for resolving the global `--no-color` flag through
-/// [`crate::output::resolve_color`] before passing it in.
+/// `console` renders the console output, and nothing else.
 pub fn run(
     cli: &Cli,
     args: &ConvertArgs,
     input_format: Option<&str>,
     output_format: OutputFormat,
-    use_color: bool,
+    console: ConsoleReporter,
     opts: &WriteOptions,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
@@ -117,7 +114,7 @@ pub fn run(
                  convert to stdout instead",
             ));
         }
-        run_in_place(cli, args, input_format, output_format, use_color, opts, out)
+        run_in_place(cli, args, input_format, output_format, console, opts, out)
     } else {
         if args.overwrite {
             return Err(crate::cli::usage_error(
@@ -131,7 +128,7 @@ pub fn run(
         // `ensure_no_write_flags` rejects every flag the read mode forbids
         // (everything except `-i`, which we already filtered above).
         cli.ensure_no_write_flags()?;
-        run_to_stdout(cli, args, input_format, output_format, use_color, opts, out)
+        run_to_stdout(cli, args, input_format, output_format, console, opts, out)
     }
 }
 
@@ -144,7 +141,7 @@ fn run_to_stdout(
     args: &ConvertArgs,
     input_format: Option<&str>,
     output_format: OutputFormat,
-    use_color: bool,
+    console: ConsoleReporter,
     opts: &WriteOptions,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
@@ -152,7 +149,7 @@ fn run_to_stdout(
     let (input_fmt, doc) = load_document_with_path(&file, input_format, cli.template_mode())?;
     let doc = select_for_convert(doc, cli.doc, &file)?;
     maybe_warn_lossy(input_fmt.name(), output_format);
-    let bytes = render_to_format(&doc, output_format, use_color, opts)?;
+    let bytes = render_to_format(&doc, output_format, console, opts)?;
     out.write_all(&bytes)?;
     Ok(())
 }
@@ -217,7 +214,7 @@ fn run_in_place(
     args: &ConvertArgs,
     input_format: Option<&str>,
     output_format: OutputFormat,
-    use_color: bool,
+    console: ConsoleReporter,
     opts: &WriteOptions,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
@@ -333,7 +330,7 @@ fn run_in_place(
         let (input_fmt, doc, original) =
             load_document_for_rewrite(source_path, input_format, cli.template_mode())?;
         maybe_warn_lossy(input_fmt.name(), output_format);
-        let output_bytes = render_to_format(&doc, output_format, use_color, opts)?;
+        let output_bytes = render_to_format(&doc, output_format, console, opts)?;
         let original = original.ok_or_else(|| {
             InvalidInput::new(format!(
                 "-i/--in-place needs a file on disk: '{source_path}'"
@@ -536,7 +533,7 @@ fn end_with_one_line_break(buf: &mut Vec<u8>) {
 fn render_to_format(
     doc: &Document,
     output_format: OutputFormat,
-    use_color: bool,
+    console: ConsoleReporter,
     opts: &WriteOptions,
 ) -> anyhow::Result<Vec<u8>> {
     let mut buf: Vec<u8> = Vec::new();
@@ -671,13 +668,15 @@ fn render_to_format(
             // does this look like" view rather than a parseable output. We
             // still route through ConsoleReporter so the rendering matches
             // every other command's console mode.
-            let v = if let Some(values) = doc.values() {
-                serde_json::Value::Array(values.iter().map(dq_core::Value::to_serde_json).collect())
-            } else {
-                doc.value().to_serde_json()
+            let stream;
+            let v = match doc.values() {
+                Some(values) => {
+                    stream = dq_core::Value::Array(values.to_vec());
+                    &stream
+                }
+                None => doc.value(),
             };
-            let reporter = ConsoleReporter::new(use_color);
-            reporter.report(&v, &mut buf)?;
+            console.report_value(v, &mut buf)?;
         }
         OutputFormat::Sarif => {
             // M6 §5: SARIF is a diagnostic-only reporter (used by `validate`
@@ -808,7 +807,7 @@ mod tests {
             &args,
             None,
             OutputFormat::Json,
-            false,
+            ConsoleReporter::new(false),
             &opts,
             &mut out,
         )
@@ -841,7 +840,7 @@ mod tests {
             &args,
             None,
             OutputFormat::Json,
-            false,
+            ConsoleReporter::new(false),
             &opts,
             &mut out,
         )
@@ -870,7 +869,7 @@ mod tests {
             &args,
             None,
             OutputFormat::Toon,
-            false,
+            ConsoleReporter::new(false),
             &opts,
             &mut out,
         )
@@ -880,10 +879,9 @@ mod tests {
     }
 
     #[test]
-    fn convert_to_console_honors_use_color_false() {
-        // When use_color is false the convert command's console branch must
-        // NOT emit ANSI escapes — this proves the global --no-color flag is
-        // threaded through the dispatcher.
+    fn convert_to_console_writes_through_the_reporter_given() {
+        // The colour, and how a document that is a string is written, are
+        // the caller's to decide.
         let tmp = write_yaml("name: alice\n");
         let path = camino::Utf8PathBuf::from_path_buf(tmp.to_path_buf()).unwrap();
         let cli = cli_no_flags(path.as_str());
@@ -899,13 +897,24 @@ mod tests {
             &args,
             None,
             OutputFormat::Console,
-            false,
+            ConsoleReporter::new(false),
             &opts,
             &mut out,
         )
         .unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(!s.contains("\x1b["), "expected no ANSI escapes: {s:?}");
+
+        let doc = dq_core::by_name("json").unwrap().parse(br#""a\nb\r""#);
+        let doc = doc.unwrap();
+        let terminal = ConsoleReporter::new(false);
+        for (console, want) in [
+            (terminal, "a\nb\\x0d\n"),
+            (terminal.with_exact_strings(true), "a\nb\r\n"),
+        ] {
+            let bytes = render_to_format(&doc, OutputFormat::Console, console, &opts).unwrap();
+            assert_eq!(String::from_utf8(bytes).unwrap(), want);
+        }
     }
 
     #[test]
@@ -928,7 +937,7 @@ mod tests {
             &args,
             None,
             OutputFormat::Console,
-            false,
+            ConsoleReporter::new(false),
             &opts,
             &mut out,
         )
@@ -988,7 +997,8 @@ mod tests {
             super::super::io_helpers::load_document_with_path(&path, None, Default::default())
                 .unwrap();
         let opts = WriteOptions::default();
-        let bytes = render_to_format(&doc, OutputFormat::Hcl, false, &opts).unwrap();
+        let bytes =
+            render_to_format(&doc, OutputFormat::Hcl, ConsoleReporter::new(false), &opts).unwrap();
         let s = String::from_utf8(bytes).expect("hcl output must be utf-8");
         assert!(
             s.contains("region"),
@@ -1007,7 +1017,8 @@ mod tests {
             super::super::io_helpers::load_document_with_path(&path, None, Default::default())
                 .unwrap();
         let opts = WriteOptions::default();
-        let bytes = render_to_format(&doc, OutputFormat::Csv, false, &opts).unwrap();
+        let bytes =
+            render_to_format(&doc, OutputFormat::Csv, ConsoleReporter::new(false), &opts).unwrap();
         let s = String::from_utf8(bytes).expect("csv output must be utf-8");
         assert!(
             s.contains("name"),
@@ -1033,7 +1044,13 @@ mod tests {
             super::super::io_helpers::load_document_with_path(&path, None, Default::default())
                 .unwrap();
         let opts = WriteOptions::default();
-        let bytes = render_to_format(&doc, OutputFormat::Frontmatter, false, &opts).unwrap();
+        let bytes = render_to_format(
+            &doc,
+            OutputFormat::Frontmatter,
+            ConsoleReporter::new(false),
+            &opts,
+        )
+        .unwrap();
         let s = String::from_utf8(bytes).expect("frontmatter output must be utf-8");
         assert!(
             s.starts_with("---"),

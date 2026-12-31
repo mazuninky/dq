@@ -50,7 +50,7 @@ pub fn run(
             }));
         }
     };
-    reporter.report_value(&Value::Array(items), out)?;
+    reporter.report_results(items, out)?;
     Ok(())
 }
 

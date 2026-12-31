@@ -56,11 +56,12 @@ The input format is chosen by, in order:
    never picks the parser;
 2. the file extension, case-insensitively;
 3. the file name, case-insensitively, for files without a telling extension:
-   `Dockerfile`, `Containerfile` → dockerfile; `.gitignore`,
+   `Dockerfile`, `Containerfile` and the same with a suffix
+   (`Dockerfile.alpine`) → dockerfile; `.gitignore`,
    `.dockerignore`, `.npmignore`, `.eslintignore` → ignore-list; `.env` and
    `.env.<name>` (`.env.local`, `.env.production`, `.env.example`) →
-   dotenv. An extension dq knows wins over the `.env.` prefix (`.env.json`
-   is JSON); `.envrc` is not dotenv.
+   dotenv. An extension dq knows wins over a prefix (`.env.json` and
+   `Dockerfile.json` are JSON); `.envrc` is not dotenv.
 
 An unknown extension is an error ("unsupported format 'sh'", exit 6), never a
 guess. stdin (`-`) has no name, so it needs `--input-format` (exit 2 without
@@ -79,7 +80,7 @@ it).
 | Markdown (`markdown`) | `.md`, `.markdown` | yes, CommonMark + GFM tree | no (exit 7) | unmodified documents only |
 | Markdown frontmatter (`frontmatter`) | same extensions, only via `--input-format frontmatter` | yes, header only | no (exit 7) | yes, body kept byte for byte |
 | XML (`xml`) | `.xml`, `.pom`, `.xsd` | yes | yes, rewritten, comments kept | yes, partial round trip |
-| Dockerfile (`dockerfile`) | `Dockerfile`, `Containerfile` (names), `*.dockerfile`, `*.containerfile` | yes | no | no (read-only) |
+| Dockerfile (`dockerfile`) | `Dockerfile`, `Containerfile`, `Dockerfile.*`, `Containerfile.*` (names), `*.dockerfile`, `*.containerfile` | yes | no | no (read-only) |
 | ignore-list (`ignore-list`) | `.gitignore`, `.dockerignore`, `.npmignore`, `.eslintignore` | yes | no | no (read-only) |
 | TOON (`toon`) | — | no | — | output only |
 
@@ -299,10 +300,30 @@ said above.
 
 ### INI / properties
 
-`rust-ini`. Shape: `{section: {key: string}}`, sections in source order; keys
+Shape: `{section: {key: string}}`, sections in source order; keys
 before the first header go under the section `""`. `=` and `:` both separate
-keys from values. All values are strings. Comments and quoting style are not
-kept on write. A section with no keys is written as its header alone: `del`
+keys from values. All values are strings. A line that starts with `;` or `#`,
+after blanks too, is a comment. A `\` at the end of a line continues it on the
+next one.
+
+A line with neither `=` nor `:` is a parse error at that line, and so is a
+section header that is not closed on its own line. A key without a value is
+written `k=`. So a file with values over several indented lines, as `tox.ini`
+and `setup.cfg` have them, is not read:
+
+```ini
+deps =
+    pytest
+```
+
+What dq writes reads back as the same value: a character that would be read as
+something else is written with `\`, and a value with outer blanks in double
+quotes. An empty key, and a key or a section name that begins or ends with a
+blank, have no spelling in INI and are refused, exit 7, `convert` included. Lines
+end with LF. Keys of the section `""` go above the first header.
+
+A byte order mark at the start is skipped, and is gone when the file is
+rewritten. Comments and quoting style are not kept on write. A section with no keys is written as its header alone: `del`
 of the last key of `[s]` leaves `[s]` in the file (as does `set` of a
 section to `{}`); `del /s` removes the section.
 

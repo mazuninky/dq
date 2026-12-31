@@ -1074,6 +1074,11 @@ pub(crate) struct EditLayout {
     /// canonical pointer of its value: from its key (node properties and a
     /// `?` included) or its item's node through the end of its value.
     pub(crate) flow_entries: HashMap<String, Range<usize>>,
+    /// Where the comment ends that follows a quoted scalar or a flow
+    /// collection on its line, keyed by the value's canonical pointer (a
+    /// single-pair mapping without braces has its value's). The comment is
+    /// no part of the value, but goes with the entry when it is deleted.
+    pub(crate) comment_ends: HashMap<String, usize>,
     /// Where the entry of every value of a block collection begins, keyed
     /// by canonical pointer.
     pub(crate) entries: HashMap<String, EntryStart>,
@@ -1556,6 +1561,14 @@ impl<'src> State<'src> {
                         let is_empty_node = style == ScalarStyle::Plain && value.is_empty();
                         self.legacy_scalar_span(span, style, is_empty_node, n_properties, ordinal)
                     };
+                    // The scanner's token of a quoted scalar runs on over
+                    // the blanks and the comment after the closing quote.
+                    if matches!(style, ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted)
+                        && let Some(end) = quoted_scalar_end(self.bytes, value_range.start)
+                    {
+                        value_range.end = end;
+                        self.note_comment_end(&pointer, end);
+                    }
                     // An empty item of a flow sequence has properties
                     // (`[!!str , 1]`); saphyr spans it at the token after
                     // it. A value set there replaces them.
@@ -1698,8 +1711,7 @@ impl<'src> State<'src> {
                 self.note_container_anchor(anchor, span);
             }
             Event::SequenceEnd => {
-                let end_byte = char_index_to_byte(self.char_to_byte, span.end.index());
-                self.leave_container_recording_empty(spans, end_byte);
+                self.leave_container_recording_empty(spans, span);
             }
             Event::MappingStart(anchor, tag) => {
                 let n_properties = usize::from(anchor != 0) + usize::from(tag.is_some());
@@ -1707,8 +1719,7 @@ impl<'src> State<'src> {
                 self.note_container_anchor(anchor, span);
             }
             Event::MappingEnd => {
-                let end_byte = char_index_to_byte(self.char_to_byte, span.end.index());
-                self.leave_container_recording_empty(spans, end_byte);
+                self.leave_container_recording_empty(spans, span);
             }
         }
         Ok(())
@@ -1747,9 +1758,45 @@ impl<'src> State<'src> {
         }
     }
 
+    /// Where the innermost container ends, given the span of its end event:
+    /// a flow collection past its closing bracket, though the scanner's
+    /// token runs on over the blanks and the comment after it, and the end
+    /// of a mapping with a trailing comma (`{a: 1,}`) spans that comma; a
+    /// block one where the event ends.
+    fn container_end(&self, span: Span) -> usize {
+        let range = span_to_range(span, self.char_to_byte);
+        let flow = self
+            .stack
+            .last()
+            .is_some_and(|frame| frame.style() == ContextStyle::Flow);
+        if !flow {
+            return range.end;
+        }
+        let close = match self.bytes.get(range.start) {
+            Some(b',') => skip_separation(self.bytes, range.start + 1),
+            _ => range.start,
+        };
+        match self.bytes.get(close) {
+            Some(b'}' | b']') => close + 1,
+            _ => range.end,
+        }
+    }
+
+    /// Record where the comment on the line of the value at `pointer`, which
+    /// ends at `end`, ends — if there is one — when collecting the
+    /// [`EditLayout`].
+    fn note_comment_end(&mut self, pointer: &str, end: usize) {
+        if let Some(layout) = self.layout.as_mut() {
+            let past = skip_ws_to_eol(self.bytes, end);
+            if self.bytes[end..past].contains(&b'#') {
+                layout.comment_ends.insert(pointer.to_owned(), past);
+            }
+        }
+    }
+
     /// Record the entry `start..end` of the value at `pointer` in a flow
     /// collection, when collecting the [`EditLayout`]; `end` is moved back
-    /// over the blanks a single-quoted scalar's span takes after it.
+    /// over the blank an empty value sits after (`{n: }`).
     fn note_flow_entry(&mut self, pointer: &str, start: Option<usize>, end: usize) {
         if let (Some(layout), Some(start)) = (self.layout.as_mut(), start) {
             let mut end = end;
@@ -2083,9 +2130,10 @@ impl<'src> State<'src> {
             } else {
                 format!("/{}", self.path.join("/"))
             };
+            let mut comment_from = (style == ContextStyle::Flow).then_some(end_byte);
             let entry_end = if implicit_pair {
                 let prefix = format!("{pointer}/");
-                layout
+                let value = layout
                     .flow_entries
                     .iter()
                     .filter(|(child, _)| {
@@ -2093,13 +2141,18 @@ impl<'src> State<'src> {
                             .strip_prefix(&prefix)
                             .is_some_and(|tail| !tail.contains('/'))
                     })
-                    .map(|(_, range)| range.end)
-                    .max()
-                    .unwrap_or(end_byte)
+                    .max_by_key(|(_, range)| range.end);
+                comment_from = value
+                    .filter(|(child, _)| layout.comment_ends.contains_key(*child))
+                    .map(|(_, range)| range.end);
+                value.map_or(end_byte, |(_, range)| range.end)
             } else {
                 end_byte
             };
             self.note_flow_entry(&pointer, flow_entry_start, entry_end);
+            if let Some(end) = comment_from {
+                self.note_comment_end(&pointer, end);
+            }
         }
         if let Some(layout) = self.layout.as_mut().map(|layout| &mut layout.containers) {
             let top_level = self.stack.len() == 1;
@@ -2155,7 +2208,8 @@ impl<'src> State<'src> {
     /// [`crate::document::Document::set_at`]'s empty-parent mkdir-p path.
     /// The pointer is read **before** popping `self.path` so we key the
     /// span at the empty container itself, not at its parent.
-    fn leave_container_recording_empty(&mut self, spans: &mut SpanMap, end_byte: usize) {
+    fn leave_container_recording_empty(&mut self, spans: &mut SpanMap, end: Span) {
+        let end_byte = self.container_end(end);
         self.record_container_end(end_byte);
         let top = self.stack.last();
         let (is_empty, start_byte, context) = match top {
@@ -2204,7 +2258,7 @@ impl<'src> State<'src> {
                     context,
                     ScalarStyle::Plain,
                     None,
-                    value_range.end,
+                    char_index_to_byte(self.char_to_byte, end.end.index()),
                 );
                 // `indent` is the column of the container's opening byte,
                 // which mirrors the parser convention for scalar `indent`.
@@ -2253,7 +2307,8 @@ impl<'src> State<'src> {
     /// Compute the line range for a value span — the bytes `del_at` removes
     /// and the line insertions go after. Block contexts span the full
     /// physical line(s) of the entry; flow contexts have no logical line so
-    /// the line range degenerates to the value range.
+    /// the line range is the value range, up to `node_end`: with the comment
+    /// behind a quoted scalar or an empty collection, which goes with it.
     ///
     /// `entry` is where the entry holding the value begins
     /// ([`State::entry_anchor`]). A value can start on a later line than its
@@ -2276,14 +2331,19 @@ impl<'src> State<'src> {
         node_end: usize,
     ) -> Range<usize> {
         // For flow contexts a single value is part of `{a: 1, b: 2}` on one
-        // line — there is no "delete this physical line" semantics. Returning
-        // the value range itself keeps `del_at` from accidentally deleting
-        // an entire flow container.
+        // line — there is no "delete this physical line" semantics. Staying
+        // with the value keeps `del_at` from accidentally deleting an entire
+        // flow container.
         if matches!(
             context,
             SpanContext::FlowMapValue | SpanContext::FlowSeqItem
         ) {
-            return value_range.clone();
+            let end = if value_range.is_empty() {
+                value_range.end
+            } else {
+                node_end.max(value_range.end)
+            };
+            return value_range.start..end;
         }
 
         let bytes = self.bytes;
@@ -2429,6 +2489,29 @@ fn skip_property(bytes: &[u8], pos: usize) -> usize {
     }
 }
 
+/// End of the quoted scalar that opens at byte `start`, past its closing
+/// quote; `None` when no quote is there or nothing closes it.
+pub(super) fn quoted_scalar_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let quote = *bytes.get(start)?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    let mut at = start + 1;
+    loop {
+        let b = *bytes.get(at)?;
+        if b == b'\\' && quote == b'"' {
+            at += 2;
+        } else if b != quote {
+            at += 1;
+        } else if quote == b'\'' && bytes.get(at + 1) == Some(&quote) {
+            // `''` is a quote in the text.
+            at += 2;
+        } else {
+            return Some(at + 1);
+        }
+    }
+}
+
 /// End of what an empty node has, scanning from `from` (where its text can
 /// begin) over separation and the tokens the node can be made of — node
 /// properties and a `|` / `>` header with its indicators — that start
@@ -2473,7 +2556,7 @@ struct FlowEmptyValue {
 fn flow_empty_value(bytes: &[u8], key: &Range<usize>) -> FlowEmptyValue {
     let colon = skip_separation(bytes, key.end);
     if bytes.get(colon) != Some(&b':') {
-        // A single-quoted key's span takes the blanks after it.
+        // A quoted key's span takes the blanks after it.
         let mut end = key.end;
         while end > key.start && matches!(bytes[end - 1], b' ' | b'\t') {
             end -= 1;
@@ -3218,6 +3301,43 @@ mod tests {
     use super::*;
     use crate::Pointer;
     use indexmap::IndexMap;
+
+    #[test]
+    fn a_quoted_scalar_ends_past_its_closing_quote() {
+        for (text, end) in [
+            ("\"x\" # c", Some(3)),
+            ("\"\\\"\" # \"", Some(4)),
+            ("'it''s' # '", Some(7)),
+            ("'' ", Some(2)),
+            ("x", None),
+            ("\"x", None),
+            ("\"\\", None),
+            ("", None),
+        ] {
+            assert_eq!(quoted_scalar_end(text.as_bytes(), 0), end, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_layout_tells_where_the_comment_behind_a_closed_value_ends() {
+        let text = "- \"x\" # c\n- {} # d\n- [k: 'y' # e\n  ]\n- z # f\n- 'w' \n";
+        let ends = edit_layout(text.as_bytes()).unwrap().comment_ends;
+        let mut found: Vec<(&str, &str)> = ends
+            .iter()
+            .map(|(pointer, &end)| (pointer.as_str(), &text[..end]))
+            .map(|(pointer, before)| (pointer, &before[before.len() - 3..]))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                ("/0", "# c"),
+                ("/1", "# d"),
+                ("/2/0", "# e"),
+                ("/2/0/k", "# e")
+            ]
+        );
+    }
 
     #[test]
     fn a_string_with_line_and_paragraph_separators_is_rendered_escaped() {

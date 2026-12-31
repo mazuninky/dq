@@ -8,6 +8,40 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+### Changed
+
+- `get`, `query`, `select`, `values` and `convert` print a result that is itself a
+  string as it is: `dq get secret.yaml /cert > cert.pem` gives the certificate.
+  Line breaks came out as `\x0a`. Through a pipe every character is exact; on a
+  terminal control characters other than line feed and tab stay escaped, and so
+  does a string inside a map or a list everywhere.
+
+### Fixed
+
+- `set`, `merge`, `patch` and a rule's `fix.ops` keep the comment after a quoted
+  YAML value: `a: "x" # why` became `a: "y"`. The same for an empty `{}` or `[]`.
+- Edits of a YAML flow mapping with a trailing comma: `del` of the only entry of
+  `{b: 1,}` panicked, and `set` over `{b: "x",}` was refused. `set` on an empty last
+  list item with a comment and no final line break panicked; it is refused, exit 7.
+- INI and `.properties`: a line with neither `=` nor `:` is a parse error at that
+  line. It was glued to the lines after it up to the next `=`, section headers
+  included, and a rewrite kept the damage. An indented comment is a comment, a
+  header that is not closed is an error, and a byte order mark at the start is
+  skipped. Files with values over several indented lines, such as many `tox.ini`
+  and `setup.cfg`, are therefore refused; they were read with keys glued together.
+- INI: `\` at the end of a line continues it in a file with CRLF as it does with
+  LF. A value that ends with a single `\`, such as a Windows path, takes the next
+  line along; write `\\`.
+- A rewrite of an INI file (`fmt`, `set --jq`, `convert -F ini`) reads back as the
+  same value. `\#x=1` became a comment, `a\=b=1` another key, `k=" v "` lost its
+  blanks, and `[a\]b]` a file dq could not read. A key or a section name that INI
+  cannot spell is refused, exit 7. Point edits of such files were refused and now
+  work.
+- An INI file with a long section name and many keys is read in linear time.
+- `Dockerfile.alpine`, `Containerfile.dev` and the like are read as Dockerfiles.
+  They were an unsupported format, which ended a `lint` run without a report on
+  the other files.
+
 ## [2026.53.1] - 2026-12-30
 
 ### Added

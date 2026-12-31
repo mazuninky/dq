@@ -227,3 +227,44 @@ data:
 ";
     assert_eq!(post, expected, "fix.ops should preserve every comment");
 }
+
+/// The comment behind a quoted value stays when a `fix.ops` rule replaces
+/// that value, and so do the quotes.
+#[test]
+fn dq_fix_with_fix_ops_keeps_the_comment_behind_a_quoted_value() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let rule_path = dir.path().join("rule.yml");
+    std::fs::write(&rule_path, FIX_OPS_RULE_YAML).expect("write rule yaml");
+    let fixed = |doc: &str| {
+        let doc_path = dir.path().join("doc.yaml");
+        std::fs::write(&doc_path, doc).expect("write doc yaml");
+        let cli = dq::Cli::try_parse_from([
+            "dq",
+            "-i",
+            "--no-color",
+            "fix",
+            "--rules",
+            rule_path.to_str().expect("UTF-8 rule path"),
+            doc_path.to_str().expect("UTF-8 doc path"),
+        ])
+        .expect("clap parse");
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        dq::run(&cli, false, &mut out, &mut err).expect("dq fix succeeds");
+        std::fs::read_to_string(&doc_path).expect("read post-fix yaml")
+    };
+
+    let docs = [
+        "data:\n  greeting: \"hello\" # shown first\n  other: 1\n",
+        "data:\n  greeting: 'hello'   # shown first\n",
+        "data: {greeting: \"hello\" , other: 1}\n",
+    ];
+    assert_eq!(
+        docs.map(fixed),
+        [
+            "data:\n  greeting: \"world\" # shown first\n  other: 1\n",
+            "data:\n  greeting: 'world'   # shown first\n",
+            "data: {greeting: \"world\" , other: 1}\n",
+        ]
+    );
+}
