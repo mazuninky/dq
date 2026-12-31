@@ -8,6 +8,8 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+## [2026.53.2] - 2026-12-31
+
 ### Added
 
 - `dq lint` without arguments checks the git repository, `dq lint DIR` a part of it,
@@ -16,30 +18,6 @@ breaking changes are listed first under Changed.
   several files runs when one of its files changed, and gathers from all of them. A
   run in which no rule checked any file is exit 3.
 - `.dq/config.yaml` with `rules` and `ignore`, for these runs.
-
-### Changed
-
-- The console prints the findings of `lint` and `check` a line each,
-  `PATH:LINE:COL: SEVERITY: MESSAGE [RULE]`, and `no findings` when there are none, or
-  `nothing checked` when no rule checked a file. It was one line of YAML for all of
-  them. The form of the data formats is the same.
-- An error in a rule names its file: `rules/b.yml: rule #1 failed to parse: …`. The
-  results `lint.unused_rule` and `lint.unused_exception`, and the error of a rule over
-  several files, stand at the rule's file, not at the directory of `--rules`.
-- `Dockerfile.` and `Containerfile.` are a prefix of Dockerfiles only as spelled so:
-  `dockerfile.rs` is no Dockerfile any more.
-
-### Fixed
-
-- A file with templates that also holds an ordinary mistake reports the mistake at its
-  line, as `lint.parse`, and `validate` exits 4 for it. It was refused as a templated
-  file, `lint.templated_file`, whatever was wrong with it.
-- The direction mark U+061C prints as `\u061c` on the console, as the others do.
-
-## [2026.53.2] - 2026-12-31
-
-### Added
-
 - `dq jq`: jq's arguments, output and exit codes, byte for byte those of jq 1.8.2
   but for a short [list of differences](docs/reference/jq-mode.md#differences-from-jq).
   It also reads YAML, TOML and the other formats, by the file name, and works
@@ -52,6 +30,13 @@ breaking changes are listed first under Changed.
 
 ### Changed
 
+- The console prints the findings of `lint` and `check` a line each,
+  `PATH:LINE:COL: SEVERITY: MESSAGE [RULE]`, and `no findings` when there are none, or
+  `nothing checked` when no rule checked a file. It was one line of YAML for all of
+  them. The form of the data formats is the same.
+- An error in a rule names its file: `rules/b.yml: rule #1 failed to parse: …`. The
+  results `lint.unused_rule` and `lint.unused_exception`, and the error of a rule over
+  several files, stand at the rule's file, not at the directory of `--rules`.
 - INI is read as Python's `configparser` reads it, but for quotes around a whole
   value of one line, which are taken off as before; a quoted value over several
   lines is not read any more. A line indented deeper than its key continues the
@@ -68,6 +53,10 @@ breaking changes are listed first under Changed.
 
 ### Fixed
 
+- A file with templates that also holds an ordinary mistake reports the mistake at its
+  line, as `lint.parse`, and `validate` exits 4 for it. It was refused as a templated
+  file, `lint.templated_file`, whatever was wrong with it.
+- The direction mark U+061C prints as `\u061c` on the console, as the others do.
 - `set`, `merge`, `patch` and a rule's `fix.ops` keep the comment after a quoted
   YAML value: `a: "x" # why` became `a: "y"`. The same for an empty `{}` or `[]`.
 - Edits of a YAML flow mapping with a trailing comma: `del` of the only entry of
@@ -87,9 +76,9 @@ breaking changes are listed first under Changed.
   read. A key or a section name that has no spelling is refused, exit 7. Point
   edits of such files were refused and now work.
 - An INI file with a long section name and many keys is read in linear time.
-- `Dockerfile.alpine`, `Containerfile.dev` and the like are read as Dockerfiles.
-  They were an unsupported format, which ended a `lint` run without a report on
-  the other files.
+- `Dockerfile.alpine`, `Containerfile.dev` and the like, spelled with the capital, are
+  read as Dockerfiles. They were an unsupported format, which ended a `lint` run
+  without a report on the other files.
 
 ## [2026.53.1] - 2026-12-30
 
