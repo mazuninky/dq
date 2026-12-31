@@ -6,6 +6,9 @@
 //! `embedded-jq` cargo feature (default-on) gates the heavy implementation;
 //! when off, every method returns [`JqError::FeatureDisabled`].
 //!
+//! With the same feature, `compat` runs programs the way jq itself does, for
+//! calls written for jq.
+//!
 //! # Example
 //!
 //! ```
@@ -25,6 +28,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "embedded-jq")]
+pub mod compat;
 pub mod jq;
 
 pub use jq::{JqEngine, JqError, ir_to_val, serde_to_val, val_to_owned_ir, val_to_serde};

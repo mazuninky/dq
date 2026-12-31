@@ -8,6 +8,14 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+### Added
+
+- `dq jq`: jq's arguments, output and exit codes, byte for byte those of jq 1.8.2
+  but for a short [list of differences](docs/reference/jq-mode.md#differences-from-jq).
+  It also reads YAML, TOML and the other formats, by the file name, and works
+  through a link named `jq`. On files of 1 to 77 MB it was 1.2 to 4 times as fast
+  as jq, on less or equal memory but for streams of lines (6 MB against 3).
+
 ### Changed
 
 - `get`, `query`, `select`, `values` and `convert` print a result that is itself a

@@ -519,3 +519,19 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **A string result is exact through a pipe and escaped on a terminal.** The output differs between the two for control characters only; before, no command could get a multi-line string out of a file. Findings, errors and strings inside a map or a list stay escaped everywhere.
 
 **Deferred or left out.** Textual edits for INI, so comments still go on a rewrite; keys without a value; `!` comments of `.properties`; a pointer to a key under an empty name.
+
+## 2026-12-31 — In place of jq (`dq jq`)
+
+**What it did.** `dq jq`, and dq called as `jq`, behaves as jq 1.8.2 does and reads other formats by the file name. Behaviour: [reference/jq-mode.md](reference/jq-mode.md).
+
+**Decisions and reasons**
+
+- **jq's bytes, not a dialect.** A script is moved to dq by a link, not by an edit, so options, spelling of numbers, messages and exit codes are jq's. Everything of dq's own stays out of this mode.
+- **`query` stays as it is.** Its exit codes and formats are dq's contract; the two differ on purpose.
+- **Recorded, not described.** The tests hold jq's own test files and calls recorded from the real program, because its manual leaves out what scripts depend on. The list of differences is exact in both directions.
+- **JSON does not pass through the document model.** Positions and layout are what dq needs for edits and findings; here they cost three quarters of the time and of the memory.
+- **A second layer over the parser, not a fork of it.** What a program means to jq and not to jaq is rewritten before it is compiled; objects are built by a native, since jaq adds up one map per field.
+- **A pattern that the engine for regular expressions cannot express is an error.** Another match with exit 0 would be worse than none.
+- **`fancy-regex`** for look-around and back-references: it was in the tree already, through the JSON Schema validator.
+
+**Deferred or left out.** `?//`; `dq EXPR FILE` as a short form; output in other formats; the same engine for `query` and rules.

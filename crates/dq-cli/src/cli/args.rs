@@ -28,6 +28,7 @@ mod fmt;
 mod generate_docs;
 mod get;
 mod input_format;
+mod jq;
 mod keys;
 mod len;
 mod lint;
@@ -59,6 +60,7 @@ pub use fmt::FmtArgs;
 pub use generate_docs::GenerateDocsArgs;
 pub use get::GetArgs;
 pub use input_format::InputFormat;
+pub use jq::JqArgs;
 pub use keys::KeysArgs;
 pub use len::LenArgs;
 pub use lint::LintArgs;
@@ -82,6 +84,7 @@ pub use values::ValuesArgs;
 #[command(name = "dq")]
 #[command(author, version, about, long_about = None)]
 #[command(propagate_version = true)]
+#[command(defer(jq::hide_what_it_refuses))]
 pub struct Cli {
     /// Output format; never the format a file is read in (see
     /// --input-format).
@@ -558,6 +561,12 @@ pub enum Command {
     Patch(PatchArgs),
     /// Evaluate a jq expression over the document and emit the result stream.
     Query(QueryArgs),
+    /// Run as jq: its options, output and exit codes, on files of any format.
+    ///
+    /// `dq jq` takes the place of `jq` in a script, and so does a link named
+    /// `jq` to dq. A file of another format than JSON is read by its name.
+    /// `dq jq --help` lists the options.
+    Jq(JqArgs),
     /// Apply an RFC 7396 JSON Merge Patch.
     ///
     /// Edits YAML, JSON and TOML in place, comments kept; writes XML, HCL,
@@ -628,6 +637,7 @@ impl Command {
             Self::Patch(_) => Some("address a document in the patch paths as /N/..."),
             Self::Merge(_) => Some("it merges into the whole file"),
             Self::Completions(_)
+            | Self::Jq(_)
             | Self::Man(_)
             | Self::Self_(_)
             | Self::Skill(_)
@@ -649,6 +659,7 @@ impl Command {
     pub fn input_format_unsupported_reason(&self) -> Option<&'static str> {
         match self {
             Self::Completions(_)
+            | Self::Jq(_)
             | Self::Man(_)
             | Self::Self_(_)
             | Self::Skill(_)
@@ -751,6 +762,7 @@ impl Command {
                 }
             }
             Self::Completions(_)
+            | Self::Jq(_)
             | Self::Man(_)
             | Self::Self_(_)
             | Self::Skill(_)
@@ -782,6 +794,7 @@ impl Command {
             Self::Del(_) => "del",
             Self::Patch(_) => "patch",
             Self::Query(_) => "query",
+            Self::Jq(_) => "jq",
             Self::Merge(_) => "merge",
             Self::Completions(_) => "completions",
             Self::Man(_) => "man",

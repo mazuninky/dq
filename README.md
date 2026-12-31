@@ -8,6 +8,7 @@
 Agent-friendly Rust CLI for structured data files (YAML, JSON, TOML, HCL, INI, .env, CSV, Dockerfile, Markdown frontmatter, XML) and a platform for writing linters over them. Query, in-place edit with round-trip preservation, format conversion, JSON Patch / Merge Patch, and lint+autofix engine — all in a single static binary.
 
 - **Read & query** with JSON Pointer (RFC 6901) and embedded jq (via `jaq`).
+- **Stand in for jq**: `dq jq` takes jq's arguments, gives its output and exit codes, and reads YAML and TOML as well.
 - **In-place edit** preserving comments, key order, and quote style for YAML/TOML.
 - **Convert** between any pair of supported formats; `dq fmt` canonicalizes & sorts keys.
 - **Patch** with RFC 6902 JSON Patch and RFC 7396 Merge Patch.
@@ -113,6 +114,10 @@ dq get post.md /frontmatter/value/title
 # Query — embedded jq via jaq, with output rendered into any format
 dq query '.spec.template.spec.containers[].image' deploy.yaml -F json
 dq query '.children[] | select(.type == "heading") | .level' post.md
+
+# jq — jq's own arguments, output and exit codes, on any supported format
+dq jq -r '.spec.template.spec.containers[].image' deploy.yaml
+kubectl get pods -o json | dq jq -c '.items[] | {name: .metadata.name, phase: .status.phase}'
 
 # Edit — atomic in-place with comment / key-order preservation
 dq set deploy.yaml /spec/replicas 3 -i
@@ -284,6 +289,8 @@ Write commands (`set`, `del`, `patch`, `merge`, `convert`, `fmt`, `fix`) share t
 | `--allow-templates` / `--raw-template-strings` | Helm / Go-template guard |
 
 Bulk multi-file mode prints `Modified: N, Skipped: M, Failed: K`; Skipped counts files whose bytes would not change (never rewritten, mtime kept) and files without the `--doc N` document. Single-file invocation stays byte-identical. In a glob, `*` and `?` stop at `/` and `**` crosses directories (`'k8s/**/*.yaml'`); a pattern without a directory (`'2-*.yaml'`) matches in the current directory, and an existing path is taken literally even with `[` in it. `convert` to stdout takes a glob only when it matches one file (exit 6 otherwise). `convert -i` does not replace a file that is already at the target (exit 6) unless `--overwrite` or `--backup` is given.
+
+`dq jq` has [jq's codes](docs/reference/jq-mode.md#exit-codes) instead.
 
 | Code | Meaning |
 |---|---|

@@ -7,7 +7,7 @@
 
 use std::io::Write;
 
-use clap::CommandFactory;
+use clap::{Command, CommandFactory};
 
 use crate::cli::{Cli, CompletionsArgs};
 
@@ -18,9 +18,21 @@ use crate::cli::{Cli, CompletionsArgs};
 /// Returns any I/O error from `out` (`clap_complete::generate` writes
 /// directly via `std::io::Write`, so a closed pipe surfaces here).
 pub fn run(args: &CompletionsArgs, out: &mut dyn Write) -> anyhow::Result<()> {
-    let mut cmd = Cli::command();
+    let mut cmd = built();
     clap_complete::generate(args.shell, &mut cmd, "dq", out);
     Ok(())
+}
+
+/// The command line with the global options in every command but `dq jq`,
+/// which takes none of them. A completion offers hidden options, too.
+fn built() -> Command {
+    let mut dq = Cli::command();
+    let jq = dq.find_subcommand("jq").cloned();
+    dq.build();
+    match jq {
+        Some(jq) => dq.mut_subcommand("jq", |_| jq.bin_name("dq jq").display_name("dq-jq")),
+        None => dq,
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +109,21 @@ mod tests {
         assert!(
             out.contains("dq"),
             "elvish completion must mention the binary name `dq`; got: {out:?}",
+        );
+    }
+
+    #[test]
+    fn jq_is_offered_none_of_the_global_options() {
+        // `dq jq` refuses them; the other commands take them.
+        let mut dq = built();
+        let globals = |command: &Command| {
+            let is_global = |arg: &&clap::Arg| arg.get_long() == Some("no-color");
+            command.get_arguments().filter(is_global).count()
+        };
+        assert_eq!(globals(dq.find_subcommand_mut("jq").expect("dq has jq")), 0);
+        assert_eq!(
+            globals(dq.find_subcommand_mut("query").expect("dq has query")),
+            1
         );
     }
 }

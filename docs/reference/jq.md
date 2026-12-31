@@ -5,7 +5,8 @@ conditions, transforms, arithmetic, aggregation — it embeds jq through
 [jaq](https://github.com/01mf02/jaq), a jq implementation in Rust. The engine
 lives in `crates/dq-transform/src/jq.rs` and is used by `dq query`,
 `dq set --jq`, rule `match.filter`, `check.jq`, composite `extract`,
-`fix.jq`, `fix.ops` and `loc.*`.
+`fix.jq`, `fix.ops` and `loc.*`. `dq jq`, which stands in for jq itself, has a
+layer of its own: [jq-mode.md](jq-mode.md).
 
 ## Dialect
 
@@ -17,7 +18,7 @@ are `Send + Sync`). The standard definitions are loaded: `map`, `select`,
 object keys, which dq makes behave as in jq (below); dq adds no functions of
 its own beyond the internal `_dq_*` helpers this relies on.
 Command-line variables (`--arg`, `--argjson`, `--slurpfile`) are not
-available.
+available; `dq jq` has them.
 
 ## Path assignment
 

@@ -12,6 +12,7 @@ pub mod diff;
 pub mod error;
 pub mod exit_code;
 mod glob;
+pub mod jq;
 pub mod output;
 pub mod skill;
 
@@ -142,6 +143,12 @@ fn dispatch(
         Command::Query(args) => {
             commands::query::run(cli, args, input_format, doc_arg, reporter, out)
         }
+        // The binary runs jq mode itself, before clap. What gets here has an
+        // option of dq in front.
+        Command::Jq(_) => Err(cli::usage_error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "`dq jq` takes the options of jq only, and all of them after `jq`",
+        )),
         Command::Merge(args) => commands::merge::run(cli, args, input_format, use_color, out),
         // M6: read-only doc commands. They reject the global write flags
         // (`-i`/`--diff`/`--backup`/...) up front via the same gate every

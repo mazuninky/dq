@@ -75,6 +75,8 @@ toon-format = { version = "0.7", default-features = false }
 # Regex — used by dq-core's template_guard to detect Helm/Go-template
 # expressions before they reach the YAML/JSON parser.
 regex = "1"
+# Look-around and back-references for `dq jq`.
+fancy-regex = { version = "0.20.2", features = ["leftmost_longest"] }
 
 # Glob expansion for the M3 §3 bulk driver: matches `*.yaml` / `**` patterns
 # against the file tree without per-pattern recompilation cost.

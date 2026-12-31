@@ -243,6 +243,11 @@ mod terminal {
     /// The terminal stays open here until all that was written to it is read:
     /// a system may drop what is left once the last writer closes it.
     fn on_a_terminal(stream: Stream, dir: &Path, args: &[&str]) -> Option<Outcome> {
+        shown_on_a_terminal(stream, args, dq(dir, args))
+    }
+
+    /// [`on_a_terminal`] of `cmd`, whose arguments are `args`.
+    fn shown_on_a_terminal(stream: Stream, args: &[&str], mut cmd: Command) -> Option<Outcome> {
         let (reader, mut terminal) = match open_pty() {
             Ok(pty) => pty,
             Err(err) => {
@@ -252,7 +257,6 @@ mod terminal {
         };
         let shown = read_to_end(reader);
         let end = Stdio::from(terminal.try_clone().expect("dup"));
-        let mut cmd = dq(dir, args);
         match stream {
             Stream::Stdout => cmd.stdout(end).stderr(Stdio::piped()),
             Stream::Stderr => cmd.stdout(Stdio::piped()).stderr(end),
@@ -368,6 +372,78 @@ mod terminal {
             } else {
                 assert_eq!(stdout, want, "{args:?}");
             }
+        }
+    }
+
+    /// `dq jq` has the colours of jq and jq's rule for them: stdout alone
+    /// decides, `NO_COLOR` counts unless it is empty, and `-C` and `-M`
+    /// come before it. A string is as it is, on a terminal too. Recorded from
+    /// jq 1.8.2.
+    #[test]
+    fn jq_is_coloured_as_jq_is() {
+        const NULL: &str = "\u{1b}[0;90mnull\u{1b}[0m\n";
+        const DEBUG: &str = "[\"DEBUG:\",1]\n";
+        const DEBUG_COLOURED: &str = "\u{1b}[1;39m[\u{1b}[0m\u{1b}[0;32m\"DEBUG:\"\u{1b}[0m\
+            \u{1b}[1;39m,\u{1b}[0m\u{1b}[0;39m1\u{1b}[0m\u{1b}[1;39m]\u{1b}[0m\n";
+        const ONE: &str = "\u{1b}[0;39m1\u{1b}[0m\n";
+        const RAW: &str = r#""a\u001b[31mb\u0007""#;
+        const X: &str = "jq: error (at <unknown>): x\n";
+        let dir = dir_with_files();
+        for (stream, args, no_color, want) in [
+            (Stream::Stdout, &["jq", "-n", "."][..], None, (0, NULL, "")),
+            (Stream::Stdout, &["jq", "-n", "."], Some(""), (0, NULL, "")),
+            (
+                Stream::Stdout,
+                &["jq", "-n", "."],
+                Some("1"),
+                (0, "null\n", ""),
+            ),
+            (
+                Stream::Stdout,
+                &["jq", "-Cn", "."],
+                Some("1"),
+                (0, NULL, ""),
+            ),
+            (Stream::Stdout, &["jq", "-Mn", "."], None, (0, "null\n", "")),
+            (
+                Stream::Stdout,
+                &["jq", "-nr", RAW],
+                None,
+                (0, "a\u{1b}[31mb\u{7}\n", ""),
+            ),
+            // What goes to stderr has the colour of stdout.
+            (
+                Stream::Stdout,
+                &["jq", "-n", "1 | debug"],
+                None,
+                (0, ONE, DEBUG_COLOURED),
+            ),
+            (
+                Stream::Stderr,
+                &["jq", "-n", "1 | debug"],
+                None,
+                (0, "1\n", DEBUG),
+            ),
+            (
+                Stream::Stderr,
+                &["jq", "-n", "error(\"x\")"],
+                None,
+                (5, "", X),
+            ),
+            (Stream::Stderr, &["jq", "-n", "."], None, (0, "null\n", "")),
+        ] {
+            let mut cmd = dq(dir.path(), args);
+            if let Some(value) = no_color {
+                cmd.env("NO_COLOR", value);
+            }
+            let Some((code, stdout, stderr)) = shown_on_a_terminal(stream, args, cmd) else {
+                return;
+            };
+            assert_eq!(
+                (code, stdout.as_str(), stderr.as_str()),
+                want,
+                "{stream:?} {args:?} NO_COLOR={no_color:?}"
+            );
         }
     }
 
