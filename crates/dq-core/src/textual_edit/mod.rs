@@ -96,6 +96,7 @@ pub fn renderer_for_format(format: FormatTag) -> Option<&'static dyn ScalarRende
         FormatTag::Jsonl
         | FormatTag::Hcl
         | FormatTag::Ini
+        | FormatTag::Properties
         | FormatTag::DotEnv
         | FormatTag::Csv
         | FormatTag::Tsv
@@ -124,6 +125,7 @@ pub fn insertion_renderer_for_format(format: FormatTag) -> Option<&'static dyn I
         FormatTag::Jsonl
         | FormatTag::Hcl
         | FormatTag::Ini
+        | FormatTag::Properties
         | FormatTag::DotEnv
         | FormatTag::Csv
         | FormatTag::Tsv

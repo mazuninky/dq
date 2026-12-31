@@ -21,7 +21,7 @@ use super::{FormatTag, Layout, Value};
 ///   exactly).
 pub(super) fn read_back_form(format: FormatTag, layout: &Layout, value: &Value) -> Value {
     match (format, value) {
-        (FormatTag::Ini, Value::Map(sections)) => Value::Map(
+        (FormatTag::Ini | FormatTag::Properties, Value::Map(sections)) => Value::Map(
             sections
                 .iter()
                 .filter(|(name, section)| {

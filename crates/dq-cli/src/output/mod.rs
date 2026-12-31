@@ -155,7 +155,7 @@ pub enum OutputFormat {
     Toon,
     /// HCL (HashiCorp Configuration Language) — Terraform et al.
     Hcl,
-    /// INI / Java `.properties` files.
+    /// INI, or Java `.properties` if the source is named so.
     Ini,
     /// `.env` files (`KEY=VALUE`).
     DotEnv,

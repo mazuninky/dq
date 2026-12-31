@@ -18,7 +18,7 @@ pub enum InputFormat {
     Jsonl,
     /// HCL (HashiCorp Configuration Language).
     Hcl,
-    /// INI / Java `.properties`.
+    /// INI, or Java `.properties` if the file is named so.
     Ini,
     /// `.env` files (`KEY=VALUE`).
     #[value(name = "dotenv", alias = "dot-env")]

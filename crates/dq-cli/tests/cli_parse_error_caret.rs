@@ -244,7 +244,7 @@ fn every_format_shows_its_source_line() {
     for (name, bytes, want) in [
         (
             "bad.ini",
-            &b"[s]\nk = 1\n  = 2\n"[..],
+            &b"k = 1\n[s]\n  = 2\n"[..],
             "parse error in bad.ini: missing key
   --> bad.ini:3:3
    |

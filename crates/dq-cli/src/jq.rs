@@ -2,7 +2,10 @@
 //!
 //! A script that calls jq gets from here what jq 1.8 gives it: the same
 //! options, bytes, messages and exit codes. It is also what a link named `jq`
-//! runs. Nothing else of dq takes part: no global options, no log, no update
+//! runs, and `dq EXPR [FILE…]` ([`is_short_call`]), which differs in one line:
+//! a tip behind the message about an option that dq has and jq has not, or
+//! about a program that does not compile and is the name of a file dq reads.
+//! Nothing else of dq takes part: no global options, no log, no update
 //! of the skill. What is added is that a file of another format is read by
 //! its name.
 //!
@@ -15,6 +18,7 @@
 mod args;
 mod inputs;
 mod output;
+mod short_call;
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
@@ -28,6 +32,8 @@ use dq_transform::compat::{
 use args::{Call, Files, Options, UsageError};
 use inputs::{InputError, Inputs, read_file, read_text, read_values};
 use output::{Console, reason};
+
+pub use short_call::{is_short_call, with_tip};
 
 /// The version of jq this behaves as; the end tells the two apart.
 const VERSION: &str = "jq-1.8.2-dq";
@@ -62,10 +68,12 @@ pub struct Surroundings<'a> {
     pub variable: &'a (dyn Fn(&str) -> Option<OsString> + Sync),
     /// The directory of the binary.
     pub origin: PathBuf,
+    /// Whether dq was called without the word `jq`.
+    pub is_short_call: bool,
 }
 
 /// The words for jq, when a command line is one: `dq jq ARGS…`, or any words
-/// behind a link with this name.
+/// behind a link with this name. `dq EXPR` is told by [`is_short_call`].
 ///
 /// ```
 /// let words = |line: &str| {
@@ -117,6 +125,7 @@ pub fn run(words: impl Iterator<Item = OsString>, around: Surroundings<'_>) -> i
 }
 
 fn run_on_stack(words: Vec<OsString>, around: Surroundings<'_>) -> i32 {
+    let line = around.is_short_call.then(|| words.clone());
     match args::read(words, &Disk) {
         Ok(Call::Run(options)) => run_program(&options, around),
         Ok(Call::Help) => print(around.stdout, HELP),
@@ -128,10 +137,22 @@ fn run_on_stack(words: Vec<OsString>, around: Surroundings<'_>) -> i32 {
                 UsageError::BadFile { .. } => "",
                 _ => HINT,
             };
-            let _ = write!(around.stderr, "{e}\n{hint}");
+            let tip = match (&e, &line) {
+                (UsageError::UnknownOption(option), Some(line)) => {
+                    short_call::refused_tip(line, option)
+                }
+                _ => None,
+            };
+            let tip = tip.map_or_else(String::new, tip_line);
+            let _ = write!(around.stderr, "{e}\n{hint}{tip}");
             SYSTEM
         }
     }
+}
+
+/// A tip behind the messages of jq.
+fn tip_line(tip: &str) -> String {
+    format!("tip: {tip}\n")
 }
 
 /// The files of `--rawfile` and `--slurpfile`.
@@ -275,7 +296,10 @@ fn run_program(options: &Options, around: Surroundings<'_>) -> i32 {
     let program = match prepare(options, &program, &around) {
         Ok(program) => program,
         Err(Refusal(code, message)) => {
-            let _ = around.stderr.write_all(message.as_bytes());
+            let is_mistaken = around.is_short_call && code == COMPILE && !options.from_file;
+            let tip = is_mistaken.then(|| short_call::file_tip(&program));
+            let tip = tip.flatten().map_or_else(String::new, |tip| tip_line(&tip));
+            let _ = write!(around.stderr, "{message}{tip}");
             return code;
         }
     };
@@ -476,6 +500,7 @@ mod tests {
             stdout_is_terminal: false,
             variable: &|_| None,
             origin: PathBuf::from("."),
+            is_short_call: false,
         };
         let code = run(args.iter().map(OsString::from), around);
         let text = |bytes| String::from_utf8(bytes).unwrap();
@@ -684,6 +709,7 @@ mod tests {
             stdout_is_terminal: false,
             variable: &|_| None,
             origin: PathBuf::from("."),
+            is_short_call: false,
         };
         let args = ["-n", "--unbuffered", "repeat(1)"];
         assert_eq!(run(args.iter().map(OsString::from), around), SYSTEM);

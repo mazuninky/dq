@@ -330,6 +330,13 @@ fn run_in_place(
         let (input_fmt, doc, original) =
             load_document_for_rewrite(source_path, input_format, cli.template_mode())?;
         maybe_warn_lossy(input_fmt.name(), output_format);
+        // The target is an `.ini` file, whatever the source was, and is read as
+        // INI from then on.
+        let doc = if doc.format() == FormatTag::Properties {
+            Document::value_only(doc.value().clone(), FormatTag::Ini)
+        } else {
+            doc
+        };
         let output_bytes = render_to_format(&doc, output_format, console, opts)?;
         let original = original.ok_or_else(|| {
             InvalidInput::new(format!(
@@ -542,6 +549,7 @@ fn render_to_format(
     // verbatim through their `original_bytes` shortcut — most prominent for
     // the M9 markdown source path. See [`project_for_cross_format_render`]
     // for the full rationale.
+    let source_format = doc.format();
     let projected_owned = project_for_cross_format_render(doc, output_format);
     let doc: &Document = &projected_owned;
     match output_format {
@@ -579,7 +587,13 @@ fn render_to_format(
                 .map_err(anyhow::Error::new)?;
         }
         OutputFormat::Ini => {
-            let f = dq_core::by_name("ini").expect("ini format registered in M5");
+            // A `.properties` source stays one: it goes by the name `ini` too,
+            // but its lines and its `\` mean something else.
+            let f = if source_format == FormatTag::Properties {
+                &dq_core::parsers::Properties
+            } else {
+                dq_core::by_name("ini").expect("ini format registered in M5")
+            };
             f.write_with_options(doc, &mut buf, opts)
                 .map_err(anyhow::Error::new)?;
         }
@@ -984,6 +998,25 @@ mod tests {
             let mut buf = input.to_vec();
             end_with_one_line_break(&mut buf);
             assert_eq!(buf, want, "{:?}", String::from_utf8_lossy(input));
+        }
+    }
+
+    /// `-F ini` keeps the escapes of a `.properties` source, as another key
+    /// would stand there without them; any other source has none.
+    #[test]
+    fn render_to_format_writes_ini_in_the_dialect_of_a_properties_source() {
+        for (source, want) in [
+            (FormatTag::Properties, "k=a\\nb=c\n"),
+            (FormatTag::Ini, "k=a\n    b=c\n"),
+            (FormatTag::Json, "k=a\n    b=c\n"),
+        ] {
+            let value = serde_json::json!({"": {"k": "a\nb=c"}});
+            let doc = Document::value_only(dq_core::Value::from_serde_json(&value), source);
+            let console = ConsoleReporter::new(false);
+            let bytes =
+                render_to_format(&doc, OutputFormat::Ini, console, &WriteOptions::default())
+                    .unwrap();
+            assert_eq!(String::from_utf8_lossy(&bytes), want, "{source:?}");
         }
     }
 

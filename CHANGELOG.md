@@ -15,9 +15,22 @@ breaking changes are listed first under Changed.
   It also reads YAML, TOML and the other formats, by the file name, and works
   through a link named `jq`. On files of 1 to 77 MB it was 1.2 to 4 times as fast
   as jq, on less or equal memory but for streams of lines (6 MB against 3).
+- `dq EXPR [FILE…]` is short for `dq jq EXPR [FILE…]`: `dq '.a.b' config.yaml`,
+  `dq -r --arg n web '.[$n]' config.yaml`, `curl … | dq '.items[]'`. It was a usage
+  error. A word like `keys` or `length` is not taken for a program, as commands are
+  called so: that is `dq jq keys f.json`.
 
 ### Changed
 
+- INI is read as Python's `configparser` reads it, but for quotes around a whole
+  value of one line, which are taken off as before; a quoted value over several
+  lines is not read any more. A line indented deeper than its key continues the
+  value (`tox.ini`, `setup.cfg`), also with a `=` in it. `\` is a plain character:
+  `exclude = ^foo\.py$` lost its `\`, on the disk too when another key was set.
+  A comment may follow a header. A value with line breaks is written in lines, and
+  one that INI cannot spell, such as one with a line break at the end, is refused,
+  exit 7.
+  `.properties` files are read and written as before, escapes included.
 - `get`, `query`, `select`, `values` and `convert` print a result that is itself a
   string as it is: `dq get secret.yaml /cert > cert.pem` gives the certificate.
   Line breaks came out as `\x0a`. Through a pipe every character is exact; on a
@@ -35,16 +48,15 @@ breaking changes are listed first under Changed.
   line. It was glued to the lines after it up to the next `=`, section headers
   included, and a rewrite kept the damage. An indented comment is a comment, a
   header that is not closed is an error, and a byte order mark at the start is
-  skipped. Files with values over several indented lines, such as many `tox.ini`
-  and `setup.cfg`, are therefore refused; they were read with keys glued together.
-- INI: `\` at the end of a line continues it in a file with CRLF as it does with
-  LF. A value that ends with a single `\`, such as a Windows path, takes the next
-  line along; write `\\`.
-- A rewrite of an INI file (`fmt`, `set --jq`, `convert -F ini`) reads back as the
-  same value. `\#x=1` became a comment, `a\=b=1` another key, `k=" v "` lost its
-  blanks, and `[a\]b]` a file dq could not read. A key or a section name that INI
-  cannot spell is refused, exit 7. Point edits of such files were refused and now
-  work.
+  skipped.
+- `.properties`: `\` at the end of a line continues it in a file with CRLF as it
+  does with LF. A value that ends with a single `\` takes the next line along;
+  write `\\`.
+- A rewrite of an INI or `.properties` file (`fmt`, `set --jq`, `convert -F ini`)
+  reads back as the same value. `k=" v "` lost its blanks; in `.properties` files
+  `\#x=1` became a comment, `a\=b=1` another key, and `[a\]b]` a file dq could not
+  read. A key or a section name that has no spelling is refused, exit 7. Point
+  edits of such files were refused and now work.
 - An INI file with a long section name and many keys is read in linear time.
 - `Dockerfile.alpine`, `Containerfile.dev` and the like are read as Dockerfiles.
   They were an unsupported format, which ended a `lint` run without a report on

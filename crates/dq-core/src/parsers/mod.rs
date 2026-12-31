@@ -23,7 +23,7 @@ pub use dotenv::DotEnv;
 pub use frontmatter::Frontmatter;
 pub use hcl::Hcl;
 pub use ignore_list::IgnoreList;
-pub use ini::Ini;
+pub use ini::{Ini, Properties};
 pub use json::{
     Json, JsonInsertionRenderer, JsonScalarRenderer, parse_json_with_spans,
     parse_with_spans as parse_json_with_spans_pair,
@@ -42,7 +42,8 @@ pub use yaml_spans::{
 use crate::format::Format;
 
 /// All formats known to `dq-core`. Order is the precedence used when scanning
-/// for a format by extension.
+/// for a format by extension. Each has a name of its own: [`Properties`], which
+/// shares that of [`Ini`], is found by [`crate::detect`] alone.
 #[must_use]
 pub fn registry() -> &'static [&'static dyn Format] {
     // M9: `Markdown` precedes `Frontmatter` so default extension dispatch

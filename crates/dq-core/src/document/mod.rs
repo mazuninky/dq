@@ -87,8 +87,11 @@ pub enum FormatTag {
     Jsonl,
     /// HCL (HashiCorp Configuration Language) — Terraform et al.
     Hcl,
-    /// INI / Java `.properties` files.
+    /// INI files.
     Ini,
+    /// Java `.properties` files: INI with escapes, in which a deeper line does
+    /// not continue the value. Its name is that of [`FormatTag::Ini`].
+    Properties,
     /// `.env` files (KEY=VALUE).
     DotEnv,
     /// CSV (comma-separated values).
@@ -139,7 +142,8 @@ impl FormatTag {
 
     /// Stable lower-case name of this format tag.
     ///
-    /// Inverse of [`FormatTag::from_name`]; matches the
+    /// Inverse of [`FormatTag::from_name`], but for
+    /// [`FormatTag::Properties`], whose name is INI's; matches the
     /// [`crate::Format::name`] string of the registered parser. Used in
     /// diagnostic messages so the user sees the same identifier they pass via
     /// `--input-format` on the command line (e.g. "dockerfile", "ignore-list").
@@ -151,7 +155,7 @@ impl FormatTag {
             Self::Toml => "toml",
             Self::Jsonl => "jsonl",
             Self::Hcl => "hcl",
-            Self::Ini => "ini",
+            Self::Ini | Self::Properties => "ini",
             Self::DotEnv => "dotenv",
             Self::Csv => "csv",
             Self::Tsv => "tsv",
@@ -1393,6 +1397,7 @@ impl Document {
                 FormatTag::Xml
                     | FormatTag::Hcl
                     | FormatTag::Ini
+                    | FormatTag::Properties
                     | FormatTag::DotEnv
                     | FormatTag::Csv
                     | FormatTag::Tsv
@@ -1462,7 +1467,7 @@ impl Document {
         pointer: &Pointer,
         edit: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<()> {
-        if crate::format::by_name(self.format.name()).is_none() {
+        if crate::format::by_tag(self.format).is_none() {
             return Err(self.no_textual_edits("write it"));
         }
         let layout = self.layout_after_edit(action, pointer)?;
@@ -1545,7 +1550,7 @@ impl Document {
         // for, and is written.
         let keep = !self.original_bytes.is_empty() && !replaces_expression;
         let name = self.format.name();
-        let written = match crate::format::by_name(name) {
+        let written = match crate::format::by_tag(self.format) {
             _ if keep && self.value.same_data(&before) => Ok(None),
             None => Err(self.no_textual_edits("write it")),
             Some(format) => {
@@ -4808,6 +4813,7 @@ fn format_specific_splice(
         FormatTag::Jsonl
         | FormatTag::Hcl
         | FormatTag::Ini
+        | FormatTag::Properties
         | FormatTag::DotEnv
         | FormatTag::Csv
         | FormatTag::Tsv
@@ -5384,6 +5390,7 @@ fn format_specific_empty_parent_splice(
         FormatTag::Jsonl
         | FormatTag::Hcl
         | FormatTag::Ini
+        | FormatTag::Properties
         | FormatTag::DotEnv
         | FormatTag::Csv
         | FormatTag::Tsv

@@ -208,6 +208,10 @@ pub(crate) fn finish_edit(
 /// Pick a [`Format`] for `file`: the one `--input-format` names
 /// (`format_override`), else the one its extension or name implies.
 ///
+/// An override that names what the file's name implies changes nothing: `ini`
+/// is the name of a `.properties` file's format too, which is not the one
+/// `ini` stands for elsewhere ([`dq_core::parsers::Properties`]).
+///
 /// The one place a command resolves the format it reads a file — or stdin
 /// — in; `-F` never reaches it.
 ///
@@ -229,7 +233,8 @@ pub(crate) fn pick_format(
     format_override: Option<&str>,
 ) -> anyhow::Result<&'static dyn Format> {
     if let Some(name) = format_override {
-        let fmt = dq_core::by_name(name).ok_or_else(|| {
+        let implied = dq_core::detect(file).filter(|format| format.name() == name);
+        let fmt = implied.or_else(|| dq_core::by_name(name)).ok_or_else(|| {
             anyhow::Error::new(dq_core::Error::UnsupportedFormat {
                 name: name.to_owned(),
             })
@@ -481,6 +486,22 @@ mod tests {
         let path = camino::Utf8PathBuf::from("does-not-matter.txt");
         let fmt = pick_format(&path, Some("json")).expect("override should win");
         assert_eq!(fmt.name(), "json");
+    }
+
+    /// `ini` named for a `.properties` file is the format the file has anyway;
+    /// for any other file, and stdin, it is INI.
+    #[test]
+    fn pick_format_keeps_the_format_of_the_file_when_the_override_has_its_name() {
+        for (file, tag) in [
+            ("app.properties", dq_core::FormatTag::Properties),
+            ("tox.ini", dq_core::FormatTag::Ini),
+            ("settings.conf", dq_core::FormatTag::Ini),
+            ("a.yaml", dq_core::FormatTag::Ini),
+            ("-", dq_core::FormatTag::Ini),
+        ] {
+            let format = pick_format(Utf8Path::new(file), Some("ini")).expect(file);
+            assert_eq!(format.parse(b"a=1\n").expect(file).format(), tag, "{file}");
+        }
     }
 
     #[test]

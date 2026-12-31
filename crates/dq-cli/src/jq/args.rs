@@ -169,7 +169,8 @@ fn long_name(short: char) -> Option<&'static str> {
     })
 }
 
-fn is_option(word: &str) -> bool {
+/// Whether jq takes a word for options.
+pub fn is_option(word: &str) -> bool {
     let mut chars = word.chars();
     chars.next() == Some('-')
         && chars
@@ -180,6 +181,13 @@ fn is_option(word: &str) -> bool {
 /// The text of a word, whatever is not UTF-8 in it replaced as in an input.
 pub fn text(word: &OsStr) -> String {
     dq_transform::compat::text(word.as_encoded_bytes())
+}
+
+/// Whether jq has the option `word`, given with its dashes, or `--`.
+pub fn is_known(word: &str) -> bool {
+    // An option without its words names no file, so none is read.
+    let call = read([word.into()], &super::Disk);
+    !matches!(call, Err(UsageError::UnknownOption(_)))
 }
 
 /// Reads the words behind `jq`.

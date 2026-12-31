@@ -82,7 +82,11 @@ pub use values::ValuesArgs;
 /// `dq` — query and convert structured data files.
 #[derive(Debug, Parser)]
 #[command(name = "dq")]
-#[command(author, version, about, long_about = None)]
+#[command(author, version, about)]
+#[command(long_about = "\
+`dq` — query and convert structured data files
+
+`dq EXPR [FILE]...` runs a jq program, as `dq jq EXPR [FILE]...` does: dq .a.b config.yaml")]
 #[command(propagate_version = true)]
 #[command(defer(jq::hide_what_it_refuses))]
 pub struct Cli {
@@ -566,6 +570,10 @@ pub enum Command {
     /// `dq jq` takes the place of `jq` in a script, and so does a link named
     /// `jq` to dq. A file of another format than JSON is read by its name.
     /// `dq jq --help` lists the options.
+    ///
+    /// `dq EXPR [FILE]...` does the same without the word `jq`, unless EXPR is
+    /// of letters, digits and `-` alone, as `length` is, and neither `--` nor an
+    /// option that only jq has stands before it: it is taken for a command then.
     Jq(JqArgs),
     /// Apply an RFC 7396 JSON Merge Patch.
     ///

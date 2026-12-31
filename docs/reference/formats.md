@@ -303,29 +303,62 @@ said above.
 Shape: `{section: {key: string}}`, sections in source order; keys
 before the first header go under the section `""`. `=` and `:` both separate
 keys from values. All values are strings. A line that starts with `;` or `#`,
-after blanks too, is a comment. A `\` at the end of a line continues it on the
-next one.
-
-A line with neither `=` nor `:` is a parse error at that line, and so is a
+after blanks too, is a comment, and one may follow a header. A line with neither
+`=` nor `:` that continues nothing is a parse error at that line, and so is a
 section header that is not closed on its own line. A key without a value is
-written `k=`. So a file with values over several indented lines, as `tox.ini`
-and `setup.cfg` have them, is not read:
+written `k=`. A byte order mark at the start is skipped.
+
+The two differ in what continues a value and in what `\` means. The file name
+tells which is which: `.properties` files are the one, `.ini`, `.cfg`, standard input
+and any other name with `--input-format ini` the other.
+
+**INI** is read as Python's `configparser` reads it. A line indented deeper than
+the line of its key continues the value, whatever is in it:
 
 ```ini
 deps =
     pytest
+    coverage>=7
 ```
 
-What dq writes reads back as the same value: a character that would be read as
-something else is written with `\`, and a value with outer blanks in double
-quotes. An empty key, and a key or a section name that begins or ends with a
-blank, have no spelling in INI and are refused, exit 7, `convert` included. Lines
-end with LF. Keys of the section `""` go above the first header.
+is `{"deps": "\npytest\ncoverage>=7"}`. Every line loses its outer blanks,
+comment lines in between are skipped, blank lines inside are kept. `\` is a plain
+character, at the end of a line too, so patterns and Windows paths are read as
+they stand. The differences from Python:
 
-A byte order mark at the start is skipped, and is gone when the file is
-rewritten. Comments and quoting style are not kept on write. A section with no keys is written as its header alone: `del`
-of the last key of `[s]` leaves `[s]` in the file (as does `set` of a
-section to `{}`); `del /s` removes the section.
+- Quotes around the whole of a value of one line are taken off: `k = "a b"` is `a b`.
+  Any other quote is a plain character, as in `k = "a" b`, `k = 'tis` and in a value
+  over several lines.
+- Deeper means that the blanks of the line begin with those of the key's line and
+  go on. Where tabs and spaces are mixed, a line may be a key of its own that
+  Python, which counts characters, takes for a part of the value.
+- A header ends at its first `]`, and a key may follow it on the line.
+- Keys keep their case, and neither `[DEFAULT]` nor `%(name)s` means anything.
+
+It is written so that it reads back as the same value: as it stands, on one line or
+in lines as above, four blanks deep. One line that begins or ends with a blank, or
+has quotes around it, goes in quotes. The rest is refused, exit 7:
+
+- a value that ends with a line break, as a YAML `|` gives it (`|-` does not);
+- one with a later line that has outer blanks or would be a comment, or with a
+  carriage return;
+- one that needs quotes and has both kinds in it;
+- a key with `=`, `:` or a line break, or one that begins like a comment or a header;
+- a section name with `]` or a line break.
+
+**`.properties`**: the blanks before a key mean nothing, as in Java, so every line
+with a `=` is a key. `\` at the end of a line continues it on the next one, and
+`\n`, `\t`, `\\`, `\=` and the like are escapes; they are written where a character
+would be read as something else. A value with outer blanks is written in double
+quotes, which Java takes for a part of it.
+
+Both: an empty key, and a key or a section name that begins or ends with a
+blank, have no spelling and are refused, exit 7, `convert` included. Lines
+end with LF. Keys of the section `""` go above the first header. A byte order
+mark, comments and quoting style are not kept on write. A section with no keys is
+written as its header alone: `del` of the last key of `[s]` leaves `[s]` in the file
+(as does `set` of a section to `{}`); `del /s` removes the section. `convert -F ini`
+writes a `.properties` source in its own way and any other as INI.
 
 ### dotenv
 
