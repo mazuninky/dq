@@ -77,11 +77,17 @@ impl Home {
     }
 
     fn dq(&self) -> Command {
+        let mut cmd = self.dq_without_flags();
+        cmd.arg("--no-color");
+        cmd
+    }
+
+    /// The same with no argument yet: `jq` has to be the first word.
+    fn dq_without_flags(&self) -> Command {
         let mut cmd = Command::cargo_bin("dq").expect("dq binary built");
         cmd.env_clear();
         cmd.env("HOME", &self.root);
         cmd.current_dir(&self.root);
-        cmd.arg("--no-color");
         cmd
     }
 
