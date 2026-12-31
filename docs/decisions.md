@@ -511,6 +511,7 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 
 **Decisions and reasons**
 
+- **The span of a YAML value is its own text**, quotes or brackets included. The parser's token runs on over the blanks and the comment behind it; that end is kept beside the span, for the lines an entry covers and for `del`, which takes the comment of a deleted entry along.
 - **INI has a reader and a writer of dq's own**, and `rust-ini` is gone. It read a key across line breaks up to the next `=`, had no spelling for a value with outer blanks, and gave no positions. A check before it would have repeated its grammar of quotes, escapes and continued lines, and could drift from it.
 - **A line with neither `=` nor `:` is an error**, not a key without a value. The value model has no such key, and a guess would be written back as `k=`.
 - **A rewritten INI text is read again and compared**, as a textual edit is. What has no spelling is refused.

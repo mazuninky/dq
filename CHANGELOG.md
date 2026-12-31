@@ -20,6 +20,9 @@ breaking changes are listed first under Changed.
 
 - `set`, `merge`, `patch` and a rule's `fix.ops` keep the comment after a quoted
   YAML value: `a: "x" # why` became `a: "y"`. The same for an empty `{}` or `[]`.
+- Edits of a YAML flow mapping with a trailing comma: `del` of the only entry of
+  `{b: 1,}` panicked, and `set` over `{b: "x",}` was refused. `set` on an empty last
+  list item with a comment and no final line break panicked; it is refused, exit 7.
 - INI and `.properties`: a line with neither `=` nor `:` is a parse error at that
   line. It was glued to the lines after it up to the next `=`, section headers
   included, and a rewrite kept the damage. An indented comment is a comment, a
