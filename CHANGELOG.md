@@ -8,6 +8,8 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+## [2026.53.2] - 2026-12-31
+
 ### Added
 
 - `dq jq`: jq's arguments, output and exit codes, byte for byte those of jq 1.8.2
@@ -29,8 +31,7 @@ breaking changes are listed first under Changed.
   `exclude = ^foo\.py$` lost its `\`, on the disk too when another key was set.
   A comment may follow a header. A value with line breaks is written in lines, and
   one that INI cannot spell, such as one with a line break at the end, is refused,
-  exit 7.
-  `.properties` files are read and written as before, escapes included.
+  exit 7. `.properties` files keep their escapes.
 - `get`, `query`, `select`, `values` and `convert` print a result that is itself a
   string as it is: `dq get secret.yaml /cert > cert.pem` gives the certificate.
   Line breaks came out as `\x0a`. Through a pipe every character is exact; on a
