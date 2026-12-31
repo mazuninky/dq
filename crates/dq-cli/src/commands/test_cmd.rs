@@ -15,12 +15,14 @@
 //!
 //! A failed case lists its `missing` and `extra` violations and the rule
 //! expressions that `raised` a jq runtime error on the input — a rule
-//! that raises fails its case even when no violation is expected.
+//! that raises fails its case even when no violation is expected. A rule no
+//! case expects a finding of is an error on its rule file. YAML that holds no
+//! rule is passed over, and counted under `-v`.
 //!
 //! Exit-code policy:
 //! - Zero failures → exit 0.
 //! - Any fail/error → exit 4 via [`crate::error::LintFail`].
-//! - No fixtures found → exit 6 via [`crate::error::InvalidInput`].
+//! - Neither rules nor fixtures found → exit 6 via [`crate::error::InvalidInput`].
 
 use std::io::Write;
 
@@ -36,7 +38,7 @@ use crate::output::{OutputFormat, terminal_text};
 /// # Errors
 ///
 /// - [`InvalidInput`] (exit 6) when the rules directory does not exist or
-///   contains no fixtures, or when an unsupported output format is set.
+///   contains neither rules nor fixtures, or when an unsupported output format is set.
 /// - [`LintFail`] (exit 4) when at least one test outcome is `Fail` or
 ///   `Error`.
 /// - `dq_exec::ExecError` when the directory walk itself fails, or
@@ -46,7 +48,7 @@ pub fn run(cli: &Cli, args: &TestArgs, out: &mut dyn Write) -> anyhow::Result<()
 
     if outcomes.is_empty() {
         return Err(anyhow::Error::new(InvalidInput::new(format!(
-            "no test fixtures under {dir}",
+            "neither rules nor fixtures under {dir}",
             dir = args.rules_dir,
         ))));
     }
@@ -96,6 +98,9 @@ fn collect_outcomes(args: &TestArgs) -> anyhow::Result<Vec<TestOutcome>> {
     RuleTester::run_dir(&args.rules_dir).map_err(anyhow::Error::new)
 }
 
+/// What stands for the name of a case in an error that is about a file.
+const NO_CASE: &str = "<file>";
+
 /// A fixture's path, a case's name or an expected or actual diagnostic as
 /// the console and TAP lines print it: one line, its controls escaped
 /// ([`terminal_text`]) — they come from the fixture files.
@@ -139,13 +144,11 @@ fn render_console(outcomes: &[TestOutcome], out: &mut dyn Write) -> std::io::Res
                 error,
             } => {
                 errors += 1;
-                writeln!(
-                    out,
-                    "ERROR {}: {} ({})",
-                    shown(fixture),
-                    shown(name),
-                    shown(error)
-                )?;
+                let (fixture, error) = (shown(fixture), shown(error));
+                match name {
+                    Some(name) => writeln!(out, "ERROR {fixture}: {} ({error})", shown(name))?,
+                    None => writeln!(out, "ERROR {fixture}: {error}")?,
+                }
             }
         }
     }
@@ -191,7 +194,7 @@ fn outcome_to_json(outcome: &TestOutcome) -> serde_json::Value {
             error,
         } => serde_json::json!({
             "fixture": fixture.as_str(),
-            "name": name,
+            "name": name.as_deref().unwrap_or(NO_CASE),
             "outcome": "error",
             "error": error,
         }),
@@ -245,7 +248,7 @@ fn render_tap(outcomes: &[TestOutcome], out: &mut dyn Write) -> std::io::Result<
                     out,
                     "not ok {n} - {}: {} # ERROR",
                     shown(fixture),
-                    shown(name)
+                    shown(name.as_deref().unwrap_or(NO_CASE))
                 )?;
                 writeln!(out, "  ---")?;
                 writeln!(out, "  error: \"{}\"", yaml_escape_double_quoted(error))?;
@@ -338,7 +341,7 @@ tests:
         let invalid = err
             .downcast_ref::<InvalidInput>()
             .expect("empty dir is InvalidInput");
-        assert!(format!("{invalid}").contains("no test fixtures"));
+        assert!(format!("{invalid}").contains("neither rules nor fixtures"));
     }
 
     #[test]
@@ -388,6 +391,57 @@ tests:
         let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
         assert!(parsed["results"].is_array());
         assert_eq!(parsed["results"][0]["outcome"], "pass");
+    }
+
+    #[test]
+    fn a_rule_without_a_case_is_an_error_on_its_file_in_every_format() {
+        let temp = TempDir::new().expect("tempdir");
+        let dir = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).expect("UTF-8 path");
+        write_passing_fixture(&dir);
+        std::fs::remove_file(dir.join("name-not-empty.test.yml")).expect("no fixture");
+        let error = "rule test.name-not-empty has no case that expects a finding";
+        for (format, expected) in [
+            (
+                "console",
+                format!(
+                    "ERROR DIR/name-not-empty.yml: {error}\n\
+                     summary: 0 passed, 0 failed, 1 errored, 1 total\n"
+                ),
+            ),
+            (
+                "tap",
+                format!(
+                    "TAP version 13\n1..1\nnot ok 1 - DIR/name-not-empty.yml: <file> # ERROR\n  \
+                     ---\n  error: \"{error}\"\n  ...\n"
+                ),
+            ),
+        ] {
+            let cli =
+                Cli::try_parse_from(["dq", "-F", format, "test", dir.as_str()]).expect("parse");
+            let args = TestArgs {
+                rules_dir: dir.clone(),
+            };
+            let mut out: Vec<u8> = Vec::new();
+            let err = run(&cli, &args, &mut out).expect_err("an error outcome");
+            assert_eq!(err.downcast_ref::<LintFail>().expect("LintFail").count, 1);
+            let shown = String::from_utf8(out).expect("utf8");
+            // The separator of the system is between the two.
+            let shown = shown.replace(
+                dir.join("name-not-empty.yml").as_str(),
+                "DIR/name-not-empty.yml",
+            );
+            assert_eq!(shown, expected);
+        }
+        let outcome = RuleTester::run_dir(&dir).expect("run").remove(0);
+        assert_eq!(
+            outcome_to_json(&outcome),
+            serde_json::json!({
+                "fixture": dir.join("name-not-empty.yml").as_str(),
+                "name": "<file>",
+                "outcome": "error",
+                "error": error,
+            })
+        );
     }
 
     #[test]

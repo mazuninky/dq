@@ -306,6 +306,10 @@ pub struct Evaluation {
     /// nested in a composite one has no entry: it is part of the outer
     /// rule's check.
     pub reached: Vec<RuleReach>,
+    /// How many of `diagnostics` each rule has, in the order of
+    /// [`Evaluator::rules`]: rules may share an id, and a nested rule has one of
+    /// its own.
+    pub(crate) found: Vec<usize>,
     /// Which rule errors are logged instead of kept in `rule_errors`.
     logged: LoggedRuleErrors,
 }
@@ -800,6 +804,7 @@ impl Evaluator {
         // resolution.
         for rule in &self.rules {
             let mut exceptions = ExceptionRun::new(rule, except_path);
+            let found_before = evaluation.diagnostics.len();
             let reach = evaluate_one_rule_at_depth(
                 rule,
                 path,
@@ -815,6 +820,9 @@ impl Evaluator {
                     || matches!(reach, RuleReach::Raised | RuleReach::ExtractFailed),
             );
             evaluation.reached.push(reach);
+            evaluation
+                .found
+                .push(evaluation.diagnostics.len() - found_before);
             evaluation.exceptions.push(exceptions.into_uses());
         }
         evaluation
@@ -959,8 +967,8 @@ fn compile_check(
         } => {
             // For `@std/<ns>` rulesets, the schema file is embedded in
             // dq-lint and accessed via `dq_lint::std_schema(ns, file)`.
-            // For local rules, we resolve the path against the rule
-            // directory.
+            // For local rules, we resolve the path against the directory
+            // the rule file is in.
             if let RuleSource::Std(namespace) = source {
                 let key = schema_file.as_str();
                 // Strip any leading `./` so callers can write the
@@ -977,7 +985,12 @@ fn compile_check(
                 let compiled = compile_from_embedded(&rule.id, text, message.clone())?;
                 Ok(CompiledCheck::Schema(compiled))
             } else {
-                let compiled = compile_from_file(&rule.id, schema_file, source, message.clone())?;
+                let compiled = compile_from_file(
+                    &rule.id,
+                    schema_file,
+                    rule.schema_dir.as_deref(),
+                    message.clone(),
+                )?;
                 Ok(CompiledCheck::Schema(compiled))
             }
         }

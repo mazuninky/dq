@@ -12,7 +12,7 @@ Agent-friendly Rust CLI for structured data files (YAML, JSON, TOML, HCL, INI, .
 - **In-place edit** preserving comments, key order, and quote style for YAML/TOML.
 - **Convert** between any pair of supported formats; `dq fmt` canonicalizes & sorts keys.
 - **Patch** with RFC 6902 JSON Patch and RFC 7396 Merge Patch.
-- **Lint a repository** with one command: `dq lint`, `dq lint --staged` in a hook, `dq lint --changed master` on a branch; 66 standard rules across `@std/{k8s, dockerfile, github-actions, markdown, npm, jsonschema, terraform, openapi, skills}`, plus user rules in `.dq/rules/`.
+- **Lint a repository** with one command: `dq lint`, `dq lint --staged` in a hook, `dq lint --changed master` on a branch; 64 standard rules across `@std/{k8s, dockerfile, github-actions, markdown, npm, jsonschema, terraform, openapi, skills}`, plus user rules in `.dq/rules/`.
 - **Autofix** via `dq fix` — rules carry `fix.ops` edit scripts (comments kept) or `fix.jq` whole-document transforms; idempotency enforced at runtime.
 - **Schema validation** with JSON Schema 2020-12 (inline or file-based) as a first-class rule type.
 - **Composite rules** that extract one format embedded in another (e.g. YAML inside Markdown code blocks) and lint it with diagnostics projected back.
@@ -97,8 +97,10 @@ Once installed, `dq` can update itself from GitHub Releases:
 dq self check                  # is a newer release available?
 dq self update                 # download + verify SHA256 + atomic replace
 dq self update --to v2026.47.3 # pin to a specific YYYY.WW.BUILD release
-dq self update --dry-run       # download + verify SHA256, replace nothing
+dq self update --dry-run       # download, verify SHA256 and look into the archive, replace nothing
 ```
+
+Releases up to 2026.53.2 cannot do it: they look for the binary at the wrong place in the archive and end with "Could not find the required path in the archive". Update from them once through Homebrew or the install script.
 
 Before anything is extracted, `self update` checks the archive's SHA-256 against its line in the release's `dq-checksums.txt`. A mismatch, a release without `dq-checksums.txt`, a malformed file or one with no line for the archive refuses the update with exit 4 and leaves the installed binary untouched. The checksum comes from the same release as the archive, so it catches a corrupted or swapped download, not a compromised release; the build-provenance attestation is not checked — use `gh attestation verify` for that (see [Installation](#installation)).
 
@@ -187,7 +189,7 @@ description: A Deployment declares its replicas.
 severity: error
 match: { format: yaml, filter: ".kind == \"Deployment\"" }
 check: { jq: "select(.spec | has(\"replicas\") | not)", message: "no replicas" }' f.yaml
-dq test crates/dq-lint/rules/            # run *.test.yml fixtures
+dq test .dq/rules                        # run *.test.yml fixtures; a rule no case has seen fire is an error
 dq test @std/k8s                        # run the fixtures embedded for @std/k8s
 dq explain k8s.no-latest-tag             # rule description / severity / refs
 dq rules list                            # all available rulesets
@@ -399,7 +401,7 @@ dq skill status
 dq skill remove
 ```
 
-An installed skill follows dq: the first run of a newer version updates it, however dq was updated, unless you edited it. `DQ_NO_SKILL_UPDATE=1` turns that off. It needs no network. Details: [docs/reference/skill.md](docs/reference/skill.md).
+An installed skill follows the dq that `PATH` leads to: the first run of a newer version updates it, however dq was updated, unless you edited it. `DQ_NO_SKILL_UPDATE=1` turns that off. It needs no network. Details: [docs/reference/skill.md](docs/reference/skill.md).
 
 The skill covers reads, in-place edits with round-trip preservation, format conversion, JSON Patch / Merge Patch, lint + autofix, SARIF / JUnit / TAP reporters, and CI integration patterns.
 

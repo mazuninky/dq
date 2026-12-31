@@ -8,3 +8,13 @@ tests:
       Body.
     expected:
       violations: []
+  - name: heading that ends in a space entity is flagged
+    input: |
+      Intro.
+
+      ## Title&#32;
+    expected:
+      violations:
+        - rule: markdown.no-trailing-spaces-in-headings
+          message_contains: H2
+          line: 3

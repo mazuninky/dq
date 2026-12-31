@@ -63,7 +63,11 @@ with. With another one than at install, the old link stays and leads to nothing.
 ## Automatic update
 
 After a command, the first run of a newer dq updates the global skill, if dq
-wrote it and no file of it was edited or is missing. It prints nothing and does
+wrote it and no file of it was edited or is missing. Only the dq that `PATH` leads
+to does so: the first `dq` on it that can be run is the running binary, links
+resolved. A build in some directory, a second installation behind the first, and a
+dq behind a wrapper script leave the skill alone; `dq skill update` updates it all
+the same. It prints nothing and does
 not change the exit code; a failure is a debug log line. It also finishes an
 install or update of its own version that stopped half-way. An edited skill is
 left alone: `dq self check` and `dq skill status` say so, and what to do.

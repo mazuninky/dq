@@ -686,10 +686,14 @@ fix:
                 .output()
                 .expect("ls");
             let listed = String::from_utf8(listed.stdout).expect("utf-8");
+            // `ls` prints the UUID of `nobody` in place of the name when the
+            // directory service answers late.
             listed
                 .lines()
                 .skip(1)
-                .map(str::to_owned)
+                .map(|line| {
+                    line.replace(": FFFFEEEE-DDDD-CCCC-BBBB-AAAAFFFFFFFE ", ": user:nobody ")
+                })
                 .collect::<Vec<_>>()
         };
         let chmod = |args: &[&str]| {

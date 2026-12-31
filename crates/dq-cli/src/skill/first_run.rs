@@ -3,17 +3,21 @@
 //!
 //! A package manager that replaces the binary has no moment to update the
 //! skill; the first run of the new binary is the moment there is. So this is
-//! an exception to "one command, one operation", and a narrow one: it writes
-//! only into the directory the user had dq install the skill to, only when
-//! nobody touched it since, only when its version is behind or a run of this
-//! one did not come to its end, and it never changes what the command printed
-//! or how it exits.
+//! an exception to "one command, one operation", and a narrow one: only the dq
+//! that `PATH` leads to does it, not a build or a download that is tried out
+//! beside it; it writes only into the directory the user had dq install the
+//! skill to, only when nobody touched it since, only when its version is
+//! behind or a run of this one did not come to its end, and it never changes
+//! what the command printed or how it exits.
+
+use std::path::PathBuf;
 
 use camino::Utf8Path;
 
 use super::content::Edition;
 use super::error::SkillError;
 use super::manifest::{MANIFEST, Manifest};
+use super::on_path::{first_dq, leads_to};
 use super::ops::{Freshness, write_files};
 use super::place::{Place, other_owner, place, try_lock};
 use super::survey::{FileState, Installed, files, read_manifest};
@@ -29,6 +33,8 @@ pub struct FirstRun {
     /// The command was `dq skill` or `dq self`, which see to the skill
     /// themselves.
     pub own_command: bool,
+    /// The binary that runs; `None` when the system does not say.
+    pub exe: Option<PathBuf>,
     /// The process environment.
     pub env: Environment,
 }
@@ -52,6 +58,8 @@ pub enum Skipped {
     Unusable,
     /// The installed skill is of this version, all of it, or a newer one.
     NotOlder,
+    /// `PATH` leads to another dq, or to none.
+    NotOnPath,
     /// Root, in another user's home directory.
     ForeignHome,
     /// The skill directory is another user's.
@@ -75,12 +83,14 @@ pub enum Outcome {
 }
 
 impl FirstRun {
-    /// After `command`, in the environment of this process.
+    /// After `command`, run by the binary at `exe`, in the environment of
+    /// this process.
     #[must_use]
-    pub fn after(command: &Command, release_build: bool) -> Self {
+    pub fn after(command: &Command, release_build: bool, exe: Option<PathBuf>) -> Self {
         Self {
             release_build,
             own_command: matches!(command, Command::Skill(_) | Command::Self_(_)),
+            exe,
             env: Environment::from_process(),
         }
     }
@@ -94,6 +104,11 @@ impl FirstRun {
             SkillError::File(err) => Outcome::Failed(err.to_string()),
         });
         match &outcome {
+            Outcome::Skipped(Skipped::NotOnPath) => {
+                let first = self.env.path.as_deref().and_then(first_dq);
+                let first = first.map_or("no dq".to_owned(), |dq| dq.display().to_string());
+                tracing::debug!("the dq skill was not updated: PATH leads to {first}, not here");
+            }
             Outcome::Skipped(_) => {}
             Outcome::Updated => tracing::debug!("the dq skill is now v{}", edition.version),
             Outcome::Failed(err) => tracing::debug!("the dq skill was not updated: {err}"),
@@ -140,6 +155,12 @@ impl FirstRun {
         let user = self.env.euid;
         if let Decision::Skip(why) = decide(&dir, user, edition)? {
             return Ok(Outcome::Skipped(why));
+        }
+        // Every directory on `PATH` may cost a `stat`, so only now that there
+        // is something to write.
+        match (self.env.path.as_deref(), self.exe.as_deref()) {
+            (Some(path), Some(exe)) if leads_to(path, exe) => {}
+            _ => return Ok(Outcome::Skipped(Skipped::NotOnPath)),
         }
         let Some(_lock) = try_lock(&dir)? else {
             return Ok(Outcome::Skipped(Skipped::Busy));
@@ -283,14 +304,29 @@ mod tests {
         }
     }
 
-    /// A run of a release build in a home directory of its own.
+    /// A dq that can be run, as far as anyone can see, in `dir`.
+    fn make_dq(dir: &std::path::Path) -> PathBuf {
+        fs::create_dir_all(dir).expect("mkdir");
+        let exe = dir.join(format!("dq{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&exe, "").expect("write");
+        #[cfg(unix)]
+        fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+        exe
+    }
+
+    /// A run of a release build in a home directory of its own, by the dq in
+    /// `bin` there, to which `PATH` leads.
     fn run() -> (tempfile::TempDir, FirstRun) {
         let home = tempfile::tempdir().expect("tempdir");
+        let bin = home.path().join("bin");
         let run = FirstRun {
             release_build: true,
             own_command: false,
+            exe: Some(make_dq(&bin)),
             env: Environment {
                 home: Some(home.path().into()),
+                path: Some(bin.into()),
                 ..Environment::default()
             },
         };
@@ -326,7 +362,91 @@ mod tests {
     fn where_nothing_is_installed_nothing_is_made() {
         let (home, run) = run();
         assert_eq!(update(&run, &V2), Outcome::Skipped(Skipped::NotInstalled));
-        assert_eq!(fs::read_dir(home.path()).expect("home").count(), 0);
+        let names: Vec<_> = fs::read_dir(home.path())
+            .expect("home")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["bin"]);
+    }
+
+    #[test]
+    fn only_the_dq_path_leads_to_updates_the_skill() {
+        let (home, run, target) = run_with_v1();
+        let other = home.path().join("other");
+        make_dq(&other);
+        let bin = home.path().join("bin");
+        let empty = home.path().join("empty");
+        fs::create_dir(&empty).expect("mkdir");
+        let after = |path: Option<std::ffi::OsString>, exe: Option<PathBuf>| {
+            let mut run = run.clone();
+            run.env.path = path;
+            run.exe = exe;
+            update(&run, &V2)
+        };
+        let join = |dirs: &[&PathBuf]| Some(std::env::join_paths(dirs).expect("PATH"));
+        let exe = || run.exe.clone();
+        for (what, path, exe) in [
+            ("no PATH", None, exe()),
+            ("an empty PATH", Some("".into()), exe()),
+            ("no dq on it", join(&[&empty]), exe()),
+            ("another dq", join(&[&other]), exe()),
+            ("another dq before it", join(&[&other, &bin]), exe()),
+            ("not known what runs", join(&[&bin]), None),
+            ("gone", join(&[&bin]), Some(empty.join("dq"))),
+        ] {
+            assert_eq!(
+                after(path, exe),
+                Outcome::Skipped(Skipped::NotOnPath),
+                "{what}"
+            );
+        }
+        assert_eq!(status(&target, &V2).expect("status").state, State::Older);
+        assert_eq!(
+            after(join(&[&empty, &bin, &other]), exe()),
+            Outcome::Updated
+        );
+    }
+
+    /// As with a package manager: a link on `PATH`, the binary elsewhere.
+    #[test]
+    #[cfg(unix)]
+    fn a_link_on_path_leads_to_the_binary() {
+        let (home, mut run, _target) = run_with_v1();
+        let links = home.path().join("links");
+        fs::create_dir(&links).expect("mkdir");
+        std::os::unix::fs::symlink("../bin/dq", links.join("dq")).expect("symlink");
+        run.env.path = Some(links.into());
+        assert_eq!(update(&run, &V2), Outcome::Updated);
+    }
+
+    /// Whoever wonders why the skill stays behind finds it with `-vv`.
+    #[test]
+    fn the_log_says_what_path_leads_to() {
+        let (home, mut run, _target) = run_with_v1();
+        let other = home.path().join("other");
+        let dq = make_dq(&other);
+        for (path, first) in [
+            (Some(other.into_os_string()), dq.display().to_string()),
+            (None, "no dq".to_owned()),
+        ] {
+            run.env.path = path;
+            let said = logged(tracing::Level::DEBUG, || {
+                assert_eq!(update(&run, &V2), Outcome::Skipped(Skipped::NotOnPath));
+            });
+            let line = format!("the dq skill was not updated: PATH leads to {first}, not here\n");
+            assert!(said.ends_with(&line), "{said}");
+            assert_eq!(said.lines().count(), 1, "{said}");
+        }
+    }
+
+    /// Where there is nothing to update, `PATH` is not what decides.
+    #[test]
+    fn path_is_looked_at_last() {
+        let (_home, mut run, _target) = run_with_v1();
+        run.env.path = None;
+        assert_eq!(update(&run, &V1), Outcome::Skipped(Skipped::NotOlder));
+        run.release_build = false;
+        assert_eq!(update(&run, &V2), Outcome::Skipped(Skipped::NotARelease));
     }
 
     #[test]
@@ -429,7 +549,7 @@ mod tests {
     /// What a release build decides after `dq ARGS`. Not to be run: its home
     /// directory is the developer's.
     fn after(args: &[&str]) -> FirstRun {
-        FirstRun::after(&command(args), true)
+        FirstRun::after(&command(args), true, None)
     }
 
     #[test]
@@ -454,7 +574,7 @@ mod tests {
             let run = after(args);
             assert!(!run.own_command && run.release_build, "{args:?}");
         }
-        let debug = FirstRun::after(&command(&["man"]), false);
+        let debug = FirstRun::after(&command(&["man"]), false, None);
         assert!(!debug.release_build);
     }
 
@@ -605,8 +725,8 @@ mod tests {
         }
     }
 
-    /// What the log takes of warnings and above while `act` runs.
-    fn logged(act: impl FnOnce()) -> String {
+    /// What the log takes of `level` and above while `act` runs.
+    fn logged(level: tracing::Level, act: impl FnOnce()) -> String {
         use std::io::Write;
         use std::sync::{Arc, Mutex, OnceLock};
         #[derive(Clone, Default)]
@@ -627,7 +747,7 @@ mod tests {
         });
         let log = Log::default();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
             .with_writer({
                 let log = log.clone();
                 move || log.clone()
@@ -642,7 +762,7 @@ mod tests {
 
     #[test]
     fn silence_is_kept_for_as_long_as_it_is_asked_for() {
-        let said = logged(|| {
+        let said = logged(tracing::Level::WARN, || {
             tracing::warn!("before");
             silently(|| tracing::error!("meanwhile"));
             tracing::warn!("after");
@@ -667,7 +787,7 @@ mod tests {
         };
         let (_home, _run, target) = run_with_v1();
         let before = of_wheel(&target);
-        let said = logged(|| {
+        let said = logged(tracing::Level::WARN, || {
             crate::skill::update(&target, &V2, false).expect("update");
         });
         if fs::metadata(target.dir.join("SKILL.md"))
@@ -680,7 +800,9 @@ mod tests {
         assert!(said.contains("group could not be kept"), "{said}");
         let (_home, run, target) = run_with_v1();
         of_wheel(&target);
-        let said = logged(|| assert_eq!(update(&run, &V2), Outcome::Updated));
+        let said = logged(tracing::Level::WARN, || {
+            assert_eq!(update(&run, &V2), Outcome::Updated)
+        });
         assert_eq!(said, "");
     }
 

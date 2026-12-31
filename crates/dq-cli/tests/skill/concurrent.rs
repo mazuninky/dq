@@ -50,8 +50,10 @@ fn first_run(home: &Home) -> FirstRun {
     FirstRun {
         release_build: true,
         own_command: false,
+        exe: Some(release::installed()),
         env: Environment {
             home: Some(home.root.as_os_str().to_owned()),
+            path: Some(release::installed_dir().into()),
             ..Environment::default()
         },
     }

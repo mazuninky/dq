@@ -12,6 +12,7 @@ mod error;
 mod first_run;
 mod link;
 mod manifest;
+mod on_path;
 mod ops;
 mod place;
 mod survey;
@@ -54,6 +55,8 @@ pub struct Environment {
     pub ci: Option<OsString>,
     /// `DQ_NO_SKILL_UPDATE`.
     pub no_skill_update: Option<OsString>,
+    /// `PATH`.
+    pub path: Option<OsString>,
     /// The effective user id; `None` where there is none.
     pub euid: Option<u32>,
     /// The current directory, for `--project`; `None` when there is none
@@ -70,6 +73,7 @@ impl Environment {
             claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR"),
             ci: std::env::var_os("CI"),
             no_skill_update: std::env::var_os("DQ_NO_SKILL_UPDATE"),
+            path: std::env::var_os("PATH"),
             euid: effective_user(),
             current_dir: None,
         }

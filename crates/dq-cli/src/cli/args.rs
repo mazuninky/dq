@@ -596,9 +596,9 @@ pub enum Command {
     ///
     /// The skill tells a coding agent how to use dq. It goes to
     /// `~/.agents/skills/dq`, which several agents read, and Claude Code gets
-    /// a link to it. An installed skill follows dq: the first run of a newer
-    /// version updates it, unless a file in it was changed, `CI` is set, or
-    /// `DQ_NO_SKILL_UPDATE` is set to anything but 0.
+    /// a link to it. An installed skill follows the dq that `PATH` leads to:
+    /// the first run of a newer version updates it, unless a file in it was
+    /// changed, `CI` is set, or `DQ_NO_SKILL_UPDATE` is set to anything but 0.
     Skill(SkillArgs),
     /// Lint files with one or more rulesets.
     Lint(LintArgs),

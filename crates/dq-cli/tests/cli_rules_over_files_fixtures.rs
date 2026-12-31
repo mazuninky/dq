@@ -118,3 +118,31 @@ fn a_case_with_files_checks_each_of_them_with_an_ordinary_rule() {
     let (code, outcome, result) = fixture(&rule, &case(wrong));
     assert_eq!((code, outcome.as_str()), (4, "fail"), "{result}");
 }
+
+/// A rule over several files needs a case that expects its finding as any
+/// rule does.
+#[test]
+fn a_rule_over_several_files_nobody_saw_fire_is_an_error() {
+    let unproven = "ERROR set/r.yml: rule t.cross has no case that expects a finding\n";
+    let scratch = Scratch::new(&[("set/r.yml", &fixture_rule())]);
+    let run = scratch.run(&["test", "set"]);
+    assert_eq!(
+        (run.code, run.stdout.as_str()),
+        (
+            4,
+            &*format!("{unproven}summary: 0 passed, 0 failed, 1 errored, 1 total\n")
+        )
+    );
+
+    let entry = "{rule: t.cross, path: route.hcl}";
+    let case = format!("tests:\n  - name: one\n{}{}", files(), expected(entry));
+    scratch.write("set/r.test.yml", &case);
+    let run = scratch.run(&["test", "set"]);
+    assert_eq!(
+        (run.code, run.stdout.as_str()),
+        (
+            0,
+            "ok set/r.test.yml: one\nsummary: 1 passed, 0 failed, 0 errored, 1 total\n"
+        )
+    );
+}

@@ -2,6 +2,7 @@
 //! files it leaves out. A run over named files does not read it.
 //!
 //! ```yaml
+//! min_version: 2026.53.3 # an older dq stops here
 //! rules: [.dq/rules, "@std/github-actions"] # as --rules, from the root
 //! ignore: ["**/testdata/**"] # globs: no rule sees these files
 //! override: # a rule by its id: `off`, or another severity
@@ -9,7 +10,7 @@
 //! ```
 
 use camino::{Utf8Component, Utf8Path};
-use dq_exec::{Check, Rule, RuleSet, RuleSource, Severity};
+use dq_exec::{Rule, RuleSet, RuleSource, Severity};
 use indexmap::{IndexMap, IndexSet};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -17,6 +18,7 @@ use serde::{Deserialize, Deserializer};
 use crate::commands::io_helpers::name_source;
 use crate::commands::lint_core::NOTHING_CHECKED;
 use crate::commands::lint_files::RunFiles;
+use crate::commands::self_cmd::version_is_newer;
 use crate::commands::{rule_coverage, rule_errors, rule_exceptions};
 use crate::git::GitError;
 
@@ -41,6 +43,9 @@ const OWN_RESULTS: [&str; 6] = [
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct LintConfig {
+    /// The oldest dq that may check the repository, `YYYY.WW.BUILD`, with or
+    /// without `v`. Looked at before the other keys ([`ensure_new_enough`]).
+    pub(crate) min_version: Option<String>,
     /// The rule sources when `--rules` names none; `None` for the automatic
     /// ones.
     pub(crate) rules: Option<Vec<String>>,
@@ -104,7 +109,8 @@ impl<'de> Deserialize<'de> for Overrides {
 }
 
 /// What is wrong with the config. Exit code 3 (`PARSE_ERROR`), as for a rule
-/// that cannot be read.
+/// that cannot be read; 6 (`INVALID_INPUT`) for [`ConfigError::OldDq`], where
+/// nothing is wrong but the dq that runs.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfigError {
     /// It has the other extension of YAML.
@@ -127,6 +133,17 @@ pub(crate) enum ConfigError {
     Invalid {
         /// What.
         reason: String,
+    },
+    /// `min_version` is newer than the dq that runs.
+    #[error(
+        "'{PATH}' asks for dq {wanted} or newer, this is {running}; update it, e.g. \
+         `brew upgrade dq` or `dq self update`"
+    )]
+    OldDq {
+        /// The version it asks for, without `v`.
+        wanted: String,
+        /// That of this dq.
+        running: String,
     },
     /// A source of `rules` is outside the repository, or may be.
     #[error(
@@ -176,13 +193,15 @@ pub(crate) enum ConfigError {
 }
 
 impl LintConfig {
-    /// The config of the repository of `files`, read from where the files are.
+    /// The config of the repository of `files`, read from where the files are,
+    /// for a dq of the version `running`.
     ///
     /// # Errors
     ///
     /// [`ConfigError`]; a [`dq_core::Error::Parse`] when it is no YAML. Exit
-    /// code 3 for both. A [`GitError`] (exit 6) when git fails to hand it out.
-    pub(crate) fn load(files: &mut RunFiles) -> anyhow::Result<Self> {
+    /// code 3 for both, 6 for [`ConfigError::OldDq`]. A [`GitError`] (exit 6)
+    /// when git fails to hand it out.
+    pub(crate) fn load(files: &mut RunFiles, running: &str) -> anyhow::Result<Self> {
         // A git that fails says nothing of the config.
         let unread = |err: anyhow::Error| match err.downcast::<GitError>() {
             Ok(err) => anyhow::Error::new(err),
@@ -200,22 +219,42 @@ impl LintConfig {
             return Err(ConfigError::Misspelled.into());
         }
         match files.find(Utf8Path::new(PATH)).map_err(unread)? {
-            Some(bytes) => Self::parse(&bytes),
+            Some(bytes) => Self::parse(&bytes, running),
             None => Ok(Self::default()),
         }
     }
 
-    fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
+    fn parse(bytes: &[u8], running: &str) -> anyhow::Result<Self> {
         let document = dq_core::parse_yaml_stream_with_spans(bytes)
             .map_err(|err| name_source(err, Utf8Path::new(PATH)))?;
         let invalid = |reason: String| ConfigError::Invalid { reason };
-        let config: Self = match document.value().to_serde_json() {
+        // Nothing after a last `---` is no document of its own.
+        let documents = document
+            .values()
+            .unwrap_or(std::slice::from_ref(document.value()));
+        let mut documents: Vec<_> = documents
+            .iter()
+            .map(dq_core::Value::to_serde_json)
+            .filter(|document| !document.is_null())
+            .collect();
+        // Before anything else is refused: a key this dq does not know yet, or
+        // several documents, may be why it is too old.
+        for wanted in documents.iter().filter_map(|it| it.get("min_version")) {
+            ensure_new_enough(wanted, running)?;
+        }
+        let settings = if documents.len() > 1 {
+            serde_json::Value::Array(documents)
+        } else {
+            documents.pop().unwrap_or_default()
+        };
+        let config: Self = match settings {
             serde_json::Value::Null => Self::default(),
-            settings @ serde_json::Value::Object(_) => {
-                serde_json::from_value(settings).map_err(|err| invalid(err.to_string()))?
+            serde_json::Value::Object(settings) => {
+                serde_json::from_value(settings.into()).map_err(|err| invalid(err.to_string()))?
             }
             _ => {
-                let reason = "it must be a mapping with the keys `rules`, `ignore` and `override`";
+                let reason = "it must be a mapping with the keys `min_version`, `rules`, `ignore` \
+                              and `override`";
                 return Err(invalid(reason.to_owned()).into());
             }
         };
@@ -226,6 +265,38 @@ impl LintConfig {
         }
         Ok(config)
     }
+}
+
+/// Refuse to go on when `wanted`, the value of `min_version`, is newer than
+/// `running`.
+fn ensure_new_enough(wanted: &serde_json::Value, running: &str) -> Result<(), ConfigError> {
+    let version = wanted
+        .as_str()
+        .map(|text| text.strip_prefix('v').unwrap_or(text));
+    let Some(version) = version.filter(|version| is_release(version)) else {
+        return Err(ConfigError::Invalid {
+            reason: format!(
+                "min_version: {wanted} is no version of dq, which is YYYY.WW.BUILD, as in \
+                 {running}"
+            ),
+        });
+    };
+    if version_is_newer(version, running) {
+        return Err(ConfigError::OldDq {
+            wanted: version.to_owned(),
+            running: running.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Whether `version` is `YYYY.WW.BUILD`, each a number that can be compared.
+fn is_release(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    let is_number =
+        |part: &&str| part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u64>().is_ok();
+    matches!(parts[..], [year, week, _] if year.len() == 4 && week.len() <= 2)
+        && parts.iter().all(is_number)
 }
 
 impl Overrides {
@@ -307,7 +378,7 @@ impl Overrides {
         for id in self.0.keys() {
             let rules = sets.iter().flat_map(|set| &set.rules);
             let outer: IndexSet<&str> = rules
-                .filter(|rule| rule.id != *id && reports_as(rule, id))
+                .filter(|rule| rule.id != *id && rule.reports_as(id))
                 .map(|rule| rule.id.as_str())
                 .collect();
             for outer in outer {
@@ -334,24 +405,11 @@ pub(crate) struct TurnedOff {
 /// The rules of `known` whose id may be meant by `id`: the composite that
 /// reports under it, else those spelled alike.
 fn close_ids(id: &str, known: &[&Rule]) -> Vec<String> {
-    if let Some(outer) = known.iter().find(|rule| reports_as(rule, id)) {
+    if let Some(outer) = known.iter().find(|rule| rule.reports_as(id)) {
         return vec![outer.id.clone()];
     }
     let ids: IndexSet<&str> = known.iter().map(|rule| rule.id.as_str()).collect();
     dq_core::pointer::did_you_mean(id, &ids.into_iter().collect::<Vec<_>>())
-}
-
-/// Whether `rule` is a composite with findings under `id`, which is not its
-/// own: that of the innermost rule, or `<id>.parse-failed` of it or of a
-/// composite nested in it.
-fn reports_as(rule: &Rule, id: &str) -> bool {
-    let Check::Composite { nested, .. } = &rule.check else {
-        return false;
-    };
-    let is_leaf = !matches!(nested.check, Check::Composite { .. });
-    id.strip_suffix(".parse-failed") == Some(rule.id.as_str())
-        || is_leaf && nested.id == id
-        || reports_as(nested, id)
 }
 
 /// Whether the source `entry` of rules, taken from the root of the repository,
@@ -364,7 +422,99 @@ fn may_leave(entry: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exit_code::{PARSE_ERROR, exit_code_for_error};
+    use crate::exit_code::{INVALID_INPUT, PARSE_ERROR, exit_code_for_error};
+    use dq_exec::Check;
+
+    const RUNNING: &str = "2026.53.2";
+
+    #[test]
+    fn a_min_version_up_to_the_running_one_changes_nothing_else() {
+        for version in [
+            "2026.53.2",
+            "v2026.53.2",
+            "2026.9.17",
+            "2026.09.17",
+            "2025.53.9",
+        ] {
+            let text = format!("min_version: {version}\nignore: [a]\n");
+            let config = LintConfig::parse(text.as_bytes(), RUNNING).expect(version);
+            assert_eq!(config.ignore, ["a"], "{version}");
+        }
+    }
+
+    #[test]
+    fn an_older_dq_is_told_so_before_a_key_it_does_not_know() {
+        for wanted in [
+            "2026.53.3",
+            "v2026.53.3",
+            "2026.53.10",
+            "2027.1.0",
+            "v2027.01.0",
+        ] {
+            let text = format!("rules: 1\nnew_key: [x]\nmin_version: {wanted}\n");
+            let err = LintConfig::parse(text.as_bytes(), RUNNING).expect_err(wanted);
+            assert_eq!(exit_code_for_error(&err), INVALID_INPUT, "{wanted}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "'.dq/config.yaml' asks for dq {} or newer, this is 2026.53.2; update it, \
+                     e.g. `brew upgrade dq` or `dq self update`",
+                    wanted.trim_start_matches('v')
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_is_one_document_and_a_min_version_in_any_counts() {
+        let newer = "min_version: 2027.1.0\n";
+        for text in [
+            format!("{newer}---\n"),
+            format!("{newer}---\nignore: [a]\n"),
+            format!("ignore: [a]\n---\n{newer}"),
+        ] {
+            let err = LintConfig::parse(text.as_bytes(), RUNNING).expect_err(&text);
+            assert_eq!(exit_code_for_error(&err), INVALID_INPUT, "{text}: {err}");
+        }
+        let text = "min_version: 2026.1.0\n---\nignore: [a]\n";
+        let err = LintConfig::parse(text.as_bytes(), RUNNING).expect_err(text);
+        assert_eq!(exit_code_for_error(&err), PARSE_ERROR, "{err}");
+        let config = LintConfig::parse(b"ignore: [a]\n---\n", RUNNING).expect("one document");
+        assert_eq!(config.ignore, ["a"]);
+    }
+
+    #[test]
+    fn a_min_version_that_is_no_version_is_an_error_first() {
+        for value in [
+            "",
+            "~",
+            "2026",
+            "2026.53",
+            "2026.53.3.1",
+            "2026.53.x",
+            "2026.53.",
+            "2026..3",
+            "vv2026.53.3",
+            "V2026.53.3",
+            "26.53.3",
+            "2026.053.3",
+            "2026.53.3-rc1",
+            "' 2026.53.3'",
+            "+2026.53.3",
+            "2026.53.99999999999999999999",
+            "[2026.53.3]",
+            "latest",
+        ] {
+            let text = format!("min_version: {value}\nnew_key: 1\n");
+            let err = LintConfig::parse(text.as_bytes(), RUNNING).expect_err(value);
+            assert_eq!(exit_code_for_error(&err), PARSE_ERROR, "{value}");
+            let shown = err.to_string();
+            assert!(
+                shown.contains(PATH) && shown.contains("YYYY.WW.BUILD"),
+                "{shown}"
+            );
+        }
+    }
 
     #[test]
     fn every_key_is_optional() {
@@ -391,7 +541,7 @@ mod tests {
                 },
             ),
         ] {
-            let config = LintConfig::parse(text.as_bytes()).expect(text);
+            let config = LintConfig::parse(text.as_bytes(), RUNNING).expect(text);
             assert_eq!(config, expected, "{text}");
         }
     }
@@ -421,7 +571,7 @@ mod tests {
                 "duplicate entry with key 1",
             ),
         ] {
-            let err = LintConfig::parse(text.as_bytes()).expect_err(text);
+            let err = LintConfig::parse(text.as_bytes(), RUNNING).expect_err(text);
             assert_eq!(exit_code_for_error(&err), PARSE_ERROR, "{text}");
             let shown = err.to_string();
             assert!(shown.contains(PATH) && shown.contains(word), "{shown}");
@@ -449,7 +599,7 @@ mod tests {
 
     fn overrides(text: &str) -> Overrides {
         let text = format!("override: {text}\n");
-        LintConfig::parse(text.as_bytes())
+        LintConfig::parse(text.as_bytes(), RUNNING)
             .expect("config")
             .overrides
     }
@@ -507,14 +657,5 @@ mod tests {
             sets[0].rules[0].id = id.to_owned();
             assert!(overrides.apply(&mut sets, false).is_ok(), "{id}");
         }
-    }
-
-    #[test]
-    fn a_composite_reports_as_its_innermost_rule_and_its_failures() {
-        let sets = loaded();
-        let reports = |rule: usize, id: &str| reports_as(&sets[0].rules[rule], id);
-        assert!(reports(2, "b.leaf") && reports(2, "a.outer.parse-failed"));
-        assert!(!reports(2, "a.outer") && !reports(2, "a.outer.x"));
-        assert!(!reports(0, "a.one") && !reports(0, "a.one.parse-failed"));
     }
 }

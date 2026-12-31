@@ -33,7 +33,6 @@ use camino::{Utf8Path, Utf8PathBuf};
 use jsonschema::Uri;
 
 use crate::error::{ExecError, Result};
-use crate::ruleset::RuleSource;
 use crate::schema_value::SchemaNotes;
 
 /// One compiled schema check, cached on the per-rule
@@ -588,20 +587,17 @@ fn subschemas(
 
 /// Compile a `schema_file:` path into a [`CompiledSchemaCheck`].
 ///
-/// `rule_source` is the provenance of the rule that declared
-/// `schema_file:` — used to derive the rule directory for relative-path
-/// resolution. Inline rules ([`RuleSource::Inline`]) and `@std/`
-/// embedded rulesets ([`RuleSource::Std`]) need a different path: the
-/// former isn't supported (no rule directory exists), the latter is
-/// handled via the `dq-lint` embedding table by the caller and never
-/// reaches this function.
+/// `rule_dir` is the [`crate::rule::Rule::schema_dir`] of the rule that
+/// declared `schema_file:`. An inline rule has none, which isn't
+/// supported; a rule of `@std/` is handled via the `dq-lint` embedding
+/// table by the caller and never reaches this function.
 pub(crate) fn compile_from_file(
     rule_id: &str,
     schema_file: &Utf8Path,
-    rule_source: &RuleSource,
+    rule_dir: Option<&Utf8Path>,
     message_prefix: Option<String>,
 ) -> Result<CompiledSchemaCheck> {
-    let path = resolve_schema_file_path(rule_id, schema_file, rule_source)?;
+    let path = resolve_schema_file_path(rule_id, schema_file, rule_dir)?;
     let bytes = std::fs::read(path.as_std_path()).map_err(|err| ExecError::Io {
         path: path.clone(),
         source: err,
@@ -672,7 +668,7 @@ fn source_spellings(text: &[u8], schema: &serde_json::Value) -> SchemaNotes {
 pub(crate) fn resolve_schema_file_path(
     rule_id: &str,
     schema_file: &Utf8Path,
-    rule_source: &RuleSource,
+    rule_dir: Option<&Utf8Path>,
 ) -> Result<Utf8PathBuf> {
     if schema_file.is_absolute() {
         return Err(ExecError::SchemaFileAbsolutePath {
@@ -683,17 +679,19 @@ pub(crate) fn resolve_schema_file_path(
     // Inline rules can't address sibling files because there's no parent
     // directory; embedded `@std/` rules go through the dedicated
     // `compile_from_embedded` path. Without a directory a caller mis-routed
-    // the rule source — treat it as a SchemaFile escape so the user sees a
+    // the rule — treat it as a SchemaFile escape so the user sees a
     // structured error rather than a panic.
-    let rule_dir = schema_dir(rule_source).ok_or_else(|| ExecError::SchemaFileEscapesRuleDir {
+    let rule_dir = rule_dir.ok_or_else(|| ExecError::SchemaFileEscapesRuleDir {
         rule_id: rule_id.to_owned(),
         path: schema_file.to_path_buf(),
     })?;
-    let canonical_rule_dir = canonicalize_utf8(&rule_dir).map_err(|err| ExecError::Io {
-        path: rule_dir,
+    let canonical_rule_dir = canonicalize_utf8(rule_dir).map_err(|err| ExecError::Io {
+        path: rule_dir.to_path_buf(),
         source: err,
     })?;
-    let candidate = canonical_rule_dir.join(schema_file);
+    // The place as an error names it, `dir/a.json` for `./a.json`.
+    let named = schema_file.strip_prefix(".").unwrap_or(schema_file);
+    let candidate = canonical_rule_dir.join(named);
     let canonical_candidate = canonicalize_utf8(&candidate).map_err(|err| ExecError::Io {
         path: candidate.clone(),
         source: err,
@@ -705,23 +703,6 @@ pub(crate) fn resolve_schema_file_path(
         });
     }
     Ok(canonical_candidate)
-}
-
-/// The directory a `schema_file` of a rule from `rule_source` is relative to;
-/// `None` for a rule that has no place on the disk.
-pub(crate) fn schema_dir(rule_source: &RuleSource) -> Option<Utf8PathBuf> {
-    let RuleSource::Local(rule_path) = rule_source else {
-        return None;
-    };
-    // The rule path may be either a single rule file or a directory
-    // (when the loader walked a directory). Use the parent for files.
-    if rule_path.is_dir() {
-        return Some(rule_path.clone());
-    }
-    // A bare `rule.yml` has the parent `""`, which names no
-    // directory: it is the current one.
-    let parent = rule_path.parent().filter(|dir| !dir.as_str().is_empty());
-    Some(parent.map_or_else(|| Utf8PathBuf::from("."), Utf8Path::to_path_buf))
 }
 
 /// Canonicalise a [`Utf8Path`], preserving UTF-8-ness.
@@ -738,7 +719,6 @@ fn canonicalize_utf8(path: &Utf8Path) -> std::io::Result<Utf8PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ruleset::RuleSource;
     use pretty_assertions::assert_eq;
 
     /// Whether the document `instance` is valid against `compiled`.
@@ -931,8 +911,8 @@ $defs:
 
     #[test]
     fn resolve_schema_file_rejects_absolute_path() {
-        let source = RuleSource::Local(Utf8PathBuf::from("/tmp/dq-rules/a.yml"));
-        let err = resolve_schema_file_path("test.rule", Utf8Path::new("/etc/passwd"), &source)
+        let dir = Some(Utf8Path::new("/tmp/dq-rules"));
+        let err = resolve_schema_file_path("test.rule", Utf8Path::new("/etc/passwd"), dir)
             .expect_err("absolute path must be rejected");
         match err {
             ExecError::SchemaFileAbsolutePath { rule_id, path } => {
@@ -945,8 +925,7 @@ $defs:
 
     #[test]
     fn resolve_schema_file_rejects_inline_source() {
-        let source = RuleSource::Inline;
-        let err = resolve_schema_file_path("test.rule", Utf8Path::new("./x.json"), &source)
+        let err = resolve_schema_file_path("test.rule", Utf8Path::new("./x.json"), None)
             .expect_err("inline source has no rule dir");
         match err {
             ExecError::SchemaFileEscapesRuleDir { rule_id, .. } => {
@@ -960,15 +939,15 @@ $defs:
     fn resolve_schema_file_finds_relative_sibling() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dir_path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("UTF-8 path");
-        let rule_path = dir_path.join("rule.yml");
-        std::fs::write(&rule_path, "id: a.b\n").expect("write rule file");
         let schema_path = dir_path.join("shape.schema.json");
         std::fs::write(&schema_path, r#"{"type":"object"}"#).expect("write schema");
 
-        let source = RuleSource::Local(rule_path);
-        let resolved =
-            resolve_schema_file_path("test.rule", Utf8Path::new("./shape.schema.json"), &source)
-                .expect("resolve ok");
+        let resolved = resolve_schema_file_path(
+            "test.rule",
+            Utf8Path::new("./shape.schema.json"),
+            Some(&dir_path),
+        )
+        .expect("resolve ok");
         // The canonical resolved path must end in shape.schema.json
         // (canonicalize may resolve symlinks like /private/tmp).
         assert!(resolved.ends_with("shape.schema.json"), "got: {resolved}");
@@ -977,22 +956,19 @@ $defs:
     #[test]
     fn resolve_schema_file_rejects_dotdot_escape() {
         // Layout:
-        //   <tmp>/rules/foo/rule.yml
+        //   <tmp>/rules/foo/, the directory of the rule
         //   <tmp>/secrets.json
         // schema_file: ../../secrets.json — must be rejected.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("UTF-8 path");
         let foo = root.join("rules").join("foo");
         std::fs::create_dir_all(&foo).expect("create rule dir");
-        let rule_path = foo.join("rule.yml");
-        std::fs::write(&rule_path, "id: a.b\n").expect("write rule");
         // The escape target must exist for canonicalize to resolve it.
         let secret = root.join("secrets.json");
         std::fs::write(&secret, "{}").expect("write secret");
 
-        let source = RuleSource::Local(rule_path);
         let err =
-            resolve_schema_file_path("test.rule", Utf8Path::new("../../secrets.json"), &source)
+            resolve_schema_file_path("test.rule", Utf8Path::new("../../secrets.json"), Some(&foo))
                 .expect_err("escape must be rejected");
         match err {
             ExecError::SchemaFileEscapesRuleDir { rule_id, .. } => {

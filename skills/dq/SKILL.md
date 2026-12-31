@@ -195,7 +195,7 @@ dq diff a.yaml b.yaml --unified      # unified textual diff over canonical forms
 
 ## Lint & autofix
 
-66 standard rules across `@std/{k8s, dockerfile, github-actions, markdown, npm, jsonschema, terraform, openapi, skills}`, plus user rules under `./.dq/rules/`. Auto-binding picks `@std/<ns>` by filename heuristics (`Dockerfile` → `@std/dockerfile`, `*.tf` → `@std/terraform`, `.github/workflows/*.yml` → `@std/github-actions`, etc.). Full guide: [references/linting.md](references/linting.md).
+64 standard rules across `@std/{k8s, dockerfile, github-actions, markdown, npm, jsonschema, terraform, openapi, skills}`, plus user rules under `./.dq/rules/`. Auto-binding picks `@std/<ns>` by filename heuristics (`Dockerfile` → `@std/dockerfile`, `*.tf` → `@std/terraform`, `.github/workflows/*.yml` → `@std/github-actions`, etc.). Full guide: [references/linting.md](references/linting.md).
 
 ```bash
 # The whole git repository, what the next commit changes, what the branch changes

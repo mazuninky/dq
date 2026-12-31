@@ -357,6 +357,14 @@ pub fn parent_rule_path(fixture: &Utf8Path) -> Option<Utf8PathBuf> {
     })
 }
 
+/// The name of the fixture of the rule file `rule`, beside it: `foo.test.yml`
+/// for `foo.yml`. `None` for a path that is no rule file.
+#[must_use]
+pub fn fixture_path(rule: &Utf8Path) -> Option<Utf8PathBuf> {
+    let extension = rule.extension().filter(|_| is_rule_file(rule))?;
+    Some(rule.with_extension(format!("test.{extension}")))
+}
+
 fn has_rule_extension(path: &Utf8Path) -> bool {
     path.extension().is_some_and(|extension| {
         RULE_FILE_EXTENSIONS

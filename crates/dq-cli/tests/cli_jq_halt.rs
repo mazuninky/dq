@@ -136,10 +136,16 @@ fn fix_makes_the_other_fixes_and_fails() {
 
 #[test]
 fn a_rule_that_halts_fails_its_fixture() {
-    let scratch = scratch(&rule("true", "halt", FIX));
+    // It halts on a document without `fire`, and reports one with it.
+    let scratch = scratch(&rule("true", "if .fire then . else halt end", FIX));
     scratch.write(
         "halts.test.yml",
-        "tests:\n  - name: clean\n    input: 'kind: Thing'\n    expected:\n      violations: []\n",
+        "tests:\n  - name: clean\n    input: 'kind: Thing'\n    expected:\n      violations: []\n  \
+         - name: fires\n    input: 'fire: true'\n    expected:\n      violations: [{rule: t.halts}]\n",
+    );
+    scratch.write(
+        "fires.test.yml",
+        "tests:\n  - name: thing\n    input: 'kind: Thing'\n    expected:\n      violations: [{rule: t.fires}]\n",
     );
     let run = scratch.run(&["test", "."]);
     assert_eq!(
@@ -147,8 +153,10 @@ fn a_rule_that_halts_fails_its_fixture() {
         (
             4,
             format!(
-                "FAIL ./halts.test.yml: clean\n  raised: rule=t.halts check.jq: {ERROR}\n\
-                 summary: 0 passed, 1 failed, 0 errored, 1 total\n"
+                "ok ./fires.test.yml: thing\n\
+                 FAIL ./halts.test.yml: clean\n  raised: rule=t.halts check.jq: {ERROR}\n\
+                 ok ./halts.test.yml: fires\n\
+                 summary: 2 passed, 1 failed, 0 errored, 3 total\n"
             )
         )
     );

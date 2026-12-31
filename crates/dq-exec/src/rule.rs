@@ -74,6 +74,12 @@ pub struct Rule {
     /// for the `nested:` rule of a composite, which is in the file of the
     /// composite.
     pub file: Option<Utf8PathBuf>,
+    /// The directory a `check.schema_file` is relative to: the one the file of
+    /// the rule is in, or the link that led to the file. Not always the
+    /// directory of [`Rule::file`], whose path may go by way of more links than
+    /// a system follows. `None` for a rule that is not on the disk; a `nested:`
+    /// rule has that of its composite.
+    pub schema_dir: Option<Utf8PathBuf>,
 }
 
 /// Wire-shape for [`Rule`]: which of `match`, `loc` and `fix` a rule takes
@@ -135,6 +141,7 @@ impl RawRule {
             except: self.except,
             // The loader knows it, not the text.
             file: None,
+            schema_dir: None,
         })
     }
 }
@@ -336,6 +343,20 @@ impl Rule {
         self.parse_failed_severity = severity;
         if let Check::Composite { nested, .. } = &mut self.check {
             nested.set_severity(severity);
+        }
+    }
+
+    /// Whether a finding of the rule about a file can have the id `id`. That of
+    /// a composite has the id of the innermost rule nested in it, or
+    /// `<id>.parse-failed` of the composite or of one nested in it; its own id
+    /// is on none.
+    #[must_use]
+    pub fn reports_as(&self, id: &str) -> bool {
+        match &self.check {
+            Check::Composite { nested, .. } => {
+                id.strip_suffix(".parse-failed") == Some(self.id.as_str()) || nested.reports_as(id)
+            }
+            _ => self.id == id,
         }
     }
 
@@ -1675,5 +1696,27 @@ loc:
         assert!(CheckParseError::from_sentinel("plain serde error").is_none());
         assert!(CheckParseError::from_sentinel("dq:other-error:foo").is_none());
         assert!(CheckParseError::from_sentinel("dq:check-error:bogus_kind").is_none());
+    }
+
+    #[test]
+    fn a_composite_reports_as_its_innermost_rule_and_its_failures() {
+        let leaf = "{id: a.leaf, description: d, severity: error, match: {format: json}, \
+                    check: {jq: ., message: m}}";
+        let around = |id: &str, nested: &str| {
+            format!(
+                "{{id: {id}, description: d, severity: error, match: {{format: yaml}}, \
+                 check: {{extract: ., message: m, nested: {nested}}}}}"
+            )
+        };
+        let text = around("a.outer", &around("a.inner", leaf));
+        let outer: Rule = serde_norway::from_str(&text).expect("rule");
+        for id in ["a.leaf", "a.outer.parse-failed", "a.inner.parse-failed"] {
+            assert!(outer.reports_as(id), "{id}");
+        }
+        for id in ["a.outer", "a.inner", "a.leaf.parse-failed", "a.outer.x"] {
+            assert!(!outer.reports_as(id), "{id}");
+        }
+        let leaf: Rule = serde_norway::from_str(leaf).expect("rule");
+        assert!(leaf.reports_as("a.leaf") && !leaf.reports_as("a.leaf.parse-failed"));
     }
 }

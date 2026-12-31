@@ -100,6 +100,7 @@ ignore: ['**/testdata/**']                  # no rule sees these files
 override:
   github-actions.has-timeout: off           # does not run
   org.no-debug: warn                        # error, warn or info
+min_version: 2026.53.3                      # an older dq says what to install
 ```
 
 `rules` takes what `--rules` takes, with paths from the root, but nothing outside the
@@ -123,6 +124,11 @@ value, an entry given twice, and a result of dq itself (`lint.parse`) or of a pl
 With `--rules` unknown ids are allowed, since other rules are loaded then. `-v` says which
 rules are off. Where all your own rules are off, "nothing checked" is asked of those of
 `@std`. To accept single findings instead, use [`except`](#exceptions) in the rule.
+
+`min_version` is a version `YYYY.WW.BUILD`, with or without `v`. An older dq ends with exit 6,
+names the version asked for and how to get it; it looks at this key before the others, so
+that a key it does not know yet does not hide the reason. Releases up to 2026.53.2 do not
+know the key and end with exit 3.
 
 Files named alone, `dq check` and `dq fix` do not read the config.
 
@@ -418,7 +424,10 @@ directory whose name gives no directory name in `.dq/rules` (`...yml`).
 `--force` replaces what is in the way, a link itself and never what it points
 to. `--symlink` links to the real file, links on the way to it resolved. A rule
 reached by several names is added once, under the first of them; a fixture of
-a name that is left out is left out with a warning.
+a name that is left out is left out with a warning. Fixtures and JSON
+schemas are added with their rules, those of `@std` too, so `dq test .dq/rules` tests
+the copy. `--symlink` copies a schema, since a rule reads one from its own directory
+only; add the set again when it changes.
 
 Everything is staged beside its target and renamed at the end, so a failure
 (exit 7 for writing) leaves each file old or new, never missing or cut short,
@@ -504,8 +513,8 @@ tests:
       violations: [{ rule: org.route-has-job, path: routes.yml }]
 ```
 
-The input is read as `format`; without it, as the format the name of `path`
-implies; else as the first of the rule's `match.format`. A case that would pass
+The input is read as `format`, any format dq reads; without it, as the format the name of
+`path` implies; else as the first of the rule's `match.format`. A case that would pass
 without testing anything is an error (`ERROR`):
 
 - it has no `path`, and a rule that takes its format has a `match.glob`, its own
@@ -513,6 +522,16 @@ without testing anything is an error (`ERROR`):
 - it has a `path`, and no rule of the file takes its format;
 - it has neither `path` nor `files`, and a rule of the file is one over several files;
 - a source of such a rule got none of the case's `files`.
+
+**A rule nobody saw fire is an error**, `ERROR RULEFILE: rule <id> has no case that
+expects a finding`: for every rule below the directory some case has to expect a finding
+of it, by its id, or for a composite rule by that of a rule nested in it or
+`<id>.parse-failed`. That holds for a rule file without a fixture and for each rule of a
+file with several, also when two of them share an id. Below `.dq/rules` every YAML file is
+a rule file, as for `lint`, and has to load. Elsewhere it is one whose top, a document or a
+list item, is a mapping with `check` or `match` and one more of `id`, `description`,
+`severity`, `match` and `check`. Any other YAML is passed over, so `dq test .` works in an
+ordinary repository; a warning gives the number of files that do not parse.
 
 The summary line reads `summary: N passed, F failed, E errored,
 T total`. `dq test @std/<ns>` runs the fixtures embedded in the binary for one
