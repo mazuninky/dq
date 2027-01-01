@@ -267,8 +267,8 @@ The rule never reports from a part of what it needs:
   rule counts as having checked no file, which is an error under
   [`--require-used`](lint-engine.md#a-rule-that-checks-nothing). Where "none" is a
   fair answer, test for it in `jq`, not in `filter`.
-- **A file a source matches does not parse, or the source raises on it.** The run
-  exits 3 for that reason already; where it has other files too, stderr also says
+- **A file a source matches does not parse or cannot be read, or the source raises on
+  it.** The run exits 3, or 5 for the unread file, for that reason already; where it has other files too, stderr also says
   that the rule did not run. Under `--allow-rule-errors` it does not run either.
 
 dq cannot know of a file the run was not given. **Run such a rule over the

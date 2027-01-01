@@ -1159,3 +1159,282 @@ fn a_rule_directory_with_a_hostile_name_and_no_rule_is_named_escaped() {
         );
     }
 }
+
+/// How the system words the error of reading `path`, which must have one.
+fn read_error(scratch: &Scratch, path: &str) -> String {
+    let error = std::fs::read(scratch.path(path)).expect_err("unreadable");
+    error.to_string()
+}
+
+/// The line on stderr for a file that was not read.
+fn not_read(path: &str, error: &str) -> String {
+    format!("I/O error reading '{path}': {error}")
+}
+
+/// Take every permission from `path`; `false` when it can be read anyway.
+#[cfg(unix)]
+fn deny(scratch: &Scratch, path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = scratch.path(path);
+    let none = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(&path, none).expect("chmod");
+    let readable = std::fs::read(&path).is_ok();
+    if readable {
+        eprintln!("skipped: a file of mode 000 can be read (root)");
+    }
+    !readable
+}
+
+/// The message of each `lint.io` result, as `path severity line message`.
+fn unread_results(run: &Run) -> Vec<String> {
+    let report: serde_json::Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("no JSON report ({e}): {run:?}"));
+    let mut results: Vec<String> = report["diagnostics"]
+        .as_array()
+        .expect("diagnostics")
+        .iter()
+        .filter(|d| d["rule_id"] == "lint.io")
+        .map(|d| {
+            format!(
+                "{} {} {} {}",
+                d["path"].as_str().unwrap_or("-"),
+                d["severity"].as_str().unwrap_or("-"),
+                d["line"],
+                d["message"].as_str().unwrap_or("-")
+            )
+        })
+        .collect();
+    results.sort();
+    results
+}
+
+/// Of several files named one by one, each that cannot be read, a missing one
+/// among them, is named, and the others are linted.
+fn the_others_are_linted(scratch: &Scratch, unread: &[&str]) {
+    let errors: Vec<String> = unread.iter().map(|p| read_error(scratch, p)).collect();
+    let files = with(unread, &["pod.yaml"]);
+    for command in [
+        &["lint", "--rules", "fires.yml"][..],
+        &["check", "--rule", "fires.yml"],
+    ] {
+        let args = with(command, &files);
+        let run = scratch.run(&args);
+        assert_eq!(run.code, 5, "{args:?}: {run:?}");
+        // `check` and `lint` print the same finding.
+        assert_eq!(run.stdout, FINDING_CONSOLE, "{args:?}: {run:?}");
+        for (path, error) in unread.iter().zip(&errors) {
+            let line = not_read(path, error);
+            let lines = run.stderr.lines().filter(|l| l.ends_with(&line));
+            assert_eq!(lines.count(), 1, "{args:?} {line:?}: {run:?}");
+        }
+
+        let run = scratch.run(&with(&["-F", "json"], &args));
+        assert_eq!(run.code, 5, "{args:?}: {run:?}");
+        let mut expected: Vec<String> = unread
+            .iter()
+            .zip(&errors)
+            .map(|(path, error)| format!("{path} error 1 cannot be read: {error}"))
+            .collect();
+        expected.sort();
+        assert_eq!(unread_results(&run), expected, "{args:?}");
+        assert!(run.stdout.contains("t.fires"), "{args:?}: {run:?}");
+    }
+}
+
+#[test]
+fn a_missing_file_among_several_named_does_not_hide_the_others() {
+    the_others_are_linted(&scratch(), &["gone.yaml"]);
+    the_others_are_linted(&scratch(), &["gone.yaml", "gone2.yaml"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_files_and_links_among_several_named_do_not_hide_the_others() {
+    let scratch = scratch();
+    scratch.write("locked.yaml", POD);
+    scratch.write("secret.yaml", POD);
+    std::os::unix::fs::symlink("secret.yaml", scratch.path("link.yaml")).expect("symlink");
+    std::os::unix::fs::symlink("nowhere.yaml", scratch.path("dangling.yaml")).expect("symlink");
+    if !deny(&scratch, "locked.yaml") || !deny(&scratch, "secret.yaml") {
+        return;
+    }
+
+    the_others_are_linted(
+        &scratch,
+        &["locked.yaml", "link.yaml", "dangling.yaml", "gone.yaml"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn with_no_finding_among_named_files_the_console_prints_the_errors_alone() {
+    let scratch = scratch();
+    scratch.write("ok.yaml", "kind: Job\n");
+    scratch.write("locked.yaml", POD);
+    if !deny(&scratch, "locked.yaml") {
+        return;
+    }
+
+    for files in [["ok.yaml", "locked.yaml"], ["locked.yaml", "gone.yaml"]] {
+        let run = scratch.run(&with(&["lint", "--rules", "fires.yml"], &files));
+
+        assert_eq!((run.code, run.stdout.as_str()), (5, ""), "{run:?}");
+        for word in ["no findings", "nothing checked"] {
+            assert!(!run.stderr.contains(word), "{run:?}");
+        }
+        assert!(run.stderr.contains("'locked.yaml'"), "{run:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_file_that_cannot_be_read_outranks_a_parse_error_and_a_rule_error() {
+    let scratch = scratch();
+    scratch.write("broken.yaml", "a: [\n");
+    scratch.write("locked.yaml", POD);
+    if !deny(&scratch, "locked.yaml") {
+        return;
+    }
+
+    for flags in [&[][..], &["--strict"]] {
+        let files = ["broken.yaml", "locked.yaml", "pod.yaml"];
+        let run = scratch.run(&with(flags, &with(&LINT_BOTH, &files)));
+
+        assert_eq!(run.code, 5, "{run:?}");
+        assert_eq!(run.stdout, FINDING_CONSOLE, "{run:?}");
+        for word in [
+            "parse error in broken.yaml",
+            "t.raises",
+            "I/O error reading 'locked.yaml'",
+        ] {
+            assert!(run.stderr.contains(word), "{word}: {run:?}");
+        }
+    }
+}
+
+/// One file named alone: on the console the error and nothing else, in a
+/// structured report a result too.
+#[test]
+fn a_single_named_file_that_cannot_be_read_is_exit_5_in_every_format() {
+    let scratch = scratch();
+    let mut files = vec!["gone.yaml"];
+    #[cfg(unix)]
+    {
+        scratch.write("locked.yaml", POD);
+        if deny(&scratch, "locked.yaml") {
+            files.push("locked.yaml");
+        }
+    }
+
+    for file in files {
+        let error = read_error(&scratch, file);
+        let stderr = not_read(file, &error) + "\n";
+        let args = ["lint", "--rules", "fires.yml", file];
+        let expected = Run {
+            code: 5,
+            stdout: String::new(),
+            stderr: stderr.clone(),
+        };
+        assert_eq!(scratch.run(&args), expected, "{args:?}");
+
+        let run = scratch.run(&with(&["-F", "json"], &args));
+        assert_eq!((run.code, &run.stderr), (5, &stderr), "{run:?}");
+        assert_eq!(
+            unread_results(&run),
+            [format!("{file} error 1 cannot be read: {error}")]
+        );
+        for format in ["jsonl", "yaml", "toml", "toon", "sarif", "junit", "tap"] {
+            let run = scratch.run(&with(&["-F", format], &args));
+            assert_eq!((run.code, &run.stderr), (5, &stderr), "{format}: {run:?}");
+            assert!(run.stdout.contains("lint.io"), "{format}: {run:?}");
+        }
+    }
+}
+
+#[test]
+fn a_glob_without_a_match_still_ends_the_run_before_any_file() {
+    let scratch = scratch();
+
+    let files = ["pod.yaml", "gone.yaml", "nope*.yaml"];
+    let run = scratch.run(&with(&["lint", "--rules", "fires.yml"], &files));
+
+    assert_eq!((run.code, run.stdout.as_str()), (6, ""), "{run:?}");
+    assert!(run.stderr.contains("nope*.yaml"), "{run:?}");
+}
+
+/// `--doc N` that the readable file has no document for: the unreadable one
+/// is still reported, whatever kind of rule wants it.
+#[cfg(unix)]
+#[test]
+fn doc_does_not_hide_a_named_file_that_cannot_be_read() {
+    let text = "{id: t.s, description: d, severity: error, match: {glob: '*.txt'}, check: {pattern: x, message: m}}\n";
+    for (unreadable, rules) in [
+        ("s.txt", &["--rules", "r.yml", "--rules", "fires.yml"][..]),
+        ("u.yaml", &["--rules", "fires.yml"]),
+    ] {
+        let scratch = scratch();
+        scratch.write(unreadable, "x\n");
+        scratch.write("r.yml", text);
+        if !deny(&scratch, unreadable) {
+            return;
+        }
+
+        let files = with(rules, &[unreadable, "pod.yaml"]);
+        let run = scratch.run(&with(&["--doc", "5", "-F", "json", "lint"], &files));
+
+        assert_eq!(run.code, 5, "{unreadable}: {run:?}");
+        assert_eq!(
+            unread_results(&run),
+            [format!(
+                "{unreadable} error 1 cannot be read: {}",
+                read_error(&scratch, unreadable)
+            )]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doc_reports_the_findings_of_its_document_beside_an_unreadable_file() {
+    let scratch = scratch();
+    scratch.write("six.yaml", &"kind: Pod\n---\n".repeat(6));
+    scratch.write("locked.yaml", POD);
+    if !deny(&scratch, "locked.yaml") {
+        return;
+    }
+
+    let args = ["--doc", "5", "-F", "json", "lint", "--rules", "fires.yml"];
+    let run = scratch.run(&with(&args, &["locked.yaml", "six.yaml"]));
+
+    assert_eq!(run.code, 5, "{run:?}");
+    assert_eq!(unread_results(&run).len(), 1, "{run:?}");
+    assert_eq!(
+        places(&run)
+            .iter()
+            .filter(|p| p.0 == "t.fires" && p.1 == "six.yaml")
+            .count(),
+        1,
+        "{run:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_reports_an_unreadable_file_beside_a_good_one() {
+    let scratch = scratch();
+    scratch.write("locked.yaml", POD);
+    if !deny(&scratch, "locked.yaml") {
+        return;
+    }
+
+    let args = ["-F", "json", "check", "--rule", "fires.yml"];
+    let run = scratch.run(&with(&args, &["locked.yaml", "pod.yaml"]));
+
+    assert_eq!(run.code, 5, "{run:?}");
+    assert_eq!(unread_results(&run).len(), 1, "{run:?}");
+    assert!(
+        places(&run).contains(&place("t.fires", "pod.yaml", 1)),
+        "{run:?}"
+    );
+}

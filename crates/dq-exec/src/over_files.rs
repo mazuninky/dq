@@ -237,6 +237,7 @@ struct SourceFacts {
 enum Failure {
     NotAdded,
     Unparsed,
+    Unread,
     Raised,
 }
 
@@ -321,7 +322,8 @@ impl<'e> RunFacts<'e> {
 
     /// Open the file at `path`, read as `format_name`, to gather its facts.
     /// Hand it back with [`Self::add`], also when it has no document to add,
-    /// and after [`FileFacts::mark_unparsed`] when it cannot be read. The run
+    /// and after [`FileFacts::mark_unparsed`] when it does not parse or
+    /// [`FileFacts::mark_unread`] when it cannot be read. The run
     /// knows of the file from here on: one that never comes back keeps every
     /// rule with a source that matches it from running
     /// ([`MissingFacts::NotAdded`]).
@@ -465,12 +467,21 @@ impl FileFacts<'_> {
         errors
     }
 
-    /// Say that the file does not parse, or cannot be read at all: a rule with
-    /// a source whose format and glob let the file through does not run.
+    /// Say that the file does not parse: a rule with a source whose format and
+    /// glob let the file through does not run.
     pub fn mark_unparsed(&mut self) {
+        self.fail(Failure::Unparsed);
+    }
+
+    /// [`Self::mark_unparsed`] for a file that cannot be read at all.
+    pub fn mark_unread(&mut self) {
+        self.fail(Failure::Unread);
+    }
+
+    fn fail(&mut self, failure: Failure) {
         for gathered in self.gathered.iter_mut().flatten() {
             if gathered.reach >= RuleReach::NoDocument {
-                gathered.failure = Some(Failure::Unparsed);
+                gathered.failure = Some(failure);
             }
         }
     }
@@ -595,6 +606,14 @@ pub enum MissingFacts {
     /// A file that the format and the glob of the source let through does not
     /// parse.
     Unparsed {
+        /// The name of the source.
+        source: String,
+        /// The file, as the run named it.
+        file: Utf8PathBuf,
+    },
+    /// A file that the format and the glob of the source let through cannot be
+    /// read.
+    Unread {
         /// The name of the source.
         source: String,
         /// The file, as the run named it.
@@ -736,6 +755,7 @@ impl CollectRule<'_> {
                 missing.extend(gathered.failure.map(|failure| match failure {
                     Failure::NotAdded => MissingFacts::NotAdded { source, file },
                     Failure::Unparsed => MissingFacts::Unparsed { source, file },
+                    Failure::Unread => MissingFacts::Unread { source, file },
                     Failure::Raised => MissingFacts::Raised { source, file },
                 }));
             }
@@ -1165,6 +1185,24 @@ mod tests {
         let others = [good, ("bad.yaml", "n: [\n"), ("raises.yaml", "n: 1\n")];
         let (evaluation, errors) = run(&evaluator, &others);
         assert_eq!((found(&evaluation).len(), errors.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_keeps_the_rule_from_running_and_says_so() {
+        let sources = "all: {match: {format: yaml, glob: 'x/*'}, jq: .n}";
+        let evaluator = evaluator(sources, ".all[]", "");
+        let mut facts = evaluator.run_facts();
+        for path in ["x/locked.yaml", "locked.yaml"] {
+            let mut file = facts.file(Utf8Path::new(path), "yaml");
+            file.mark_unread();
+            facts.add(file);
+        }
+        let outcome = facts.evaluate().remove(0).outcome;
+        let reason = MissingFacts::Unread {
+            source: "all".to_owned(),
+            file: Utf8PathBuf::from("x/locked.yaml"),
+        };
+        assert_eq!(outcome, RunOutcome::NotRun(vec![reason]));
     }
 
     #[test]

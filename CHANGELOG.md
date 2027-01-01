@@ -27,6 +27,11 @@ breaking changes are listed first under Changed.
   controls of a message, as the console does.
 - An error in a rule is reported before a file of an unsupported format.
 
+### Fixed
+
+- A file that cannot be read does not end `dq lint` and `dq check` before the others are
+  checked. It is a finding, `lint.io`, and the run still ends with exit 5.
+
 ## [2026.53.3] - 2026-12-31
 
 ### Added

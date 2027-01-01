@@ -35,3 +35,6 @@ mod rule_files;
 mod staged;
 #[path = "lint_repository/text_rules.rs"]
 mod text_rules;
+#[cfg(unix)]
+#[path = "lint_repository/unreadable.rs"]
+mod unreadable;
