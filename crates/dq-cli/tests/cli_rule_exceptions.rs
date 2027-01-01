@@ -3,6 +3,7 @@
 //! covers nothing fails the run, and what `dq fix` and `dq test` do with it.
 
 mod scratch;
+mod stopping;
 
 use pretty_assertions::assert_eq;
 use scratch::{Run, Scratch};
@@ -1205,9 +1206,12 @@ fn a_run_that_stopped_names_the_rule_error_and_calls_no_entry_unused() {
         "{where: '.task.x', reason: raises}",
         "{path: a.yaml, where: '.task == \"gone\"', reason: long gone}",
     ];
-    let scratch = scratch(&rule(&entries), &[("a.yaml", SERVER)]);
-    let run = lint(&scratch, &[], &["a.yaml", "absent.yaml"]);
-    assert_eq!((run.code, run.stdout.as_str()), (5, ""), "{run:?}");
+    let scratch = scratch(&rule(&entries), &[("a.yaml", SERVER), ("z.yaml", CLEAN)]);
+    stopping::stage(&scratch.path(""));
+    stopping::lose(&scratch.path(""), "z.yaml");
+    let run = lint(&scratch, &[], &["--staged", "a.yaml", "z.yaml"]);
+    assert_eq!((run.code, run.stdout.as_str()), (6, ""), "{run:?}");
+    assert!(run.stderr.contains("z.yaml"), "{run:?}");
     assert!(
         stderr_line(&run, &["rule_id=t.r", "except.where"]),
         "{run:?}"

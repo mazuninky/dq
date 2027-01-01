@@ -11,6 +11,8 @@
 use assert_cmd::Command;
 use tempfile::TempDir;
 
+mod stopping;
+
 /// Build a `dq` command with a clean environment (same discipline as
 /// `cli_smoke.rs::dq`).
 fn dq() -> Command {
@@ -836,31 +838,33 @@ fn rule_errors_are_named_when_a_later_file_ends_the_run() {
     let dir = TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("r.yml"), RAISES_IN_CHECK).expect("write rule");
     std::fs::write(dir.path().join("pod.yaml"), WRONG_TYPE_SPEC).expect("write input");
+    std::fs::write(dir.path().join("zz.yaml"), "kind: Z\n").expect("write input");
+    stopping::stage(dir.path());
+    stopping::lose(dir.path(), "zz.yaml");
     let error = CHECK_RAISED.lines().next().expect("a line");
     for flags in [&[][..], &["-q"], &["-F", "json"], &["-F", "sarif"]] {
-        for command in [["lint", "--rules"], ["check", "--rule"]] {
-            let run = |args: &[&str]| {
-                dq().current_dir(dir.path())
-                    .arg("--no-color")
-                    .args(flags)
-                    .args(command)
-                    .arg("r.yml")
-                    .args(args)
-                    .assert()
-                    .stdout("")
-            };
-            let out = run(&["pod.yaml", "nope.yaml"]).code(5);
-            let stderr = rule_errors(&out.get_output().stderr);
-            assert!(
-                stderr.starts_with(&format!("{error}\n")) && stderr.contains("nope.yaml"),
-                "{flags:?} {command:?}: {stderr}"
-            );
-            assert_eq!(stderr.matches("rule did not run").count(), 1, "{stderr}");
-            // Accepted, they are the warnings they are in any run.
-            let out = run(&["--allow-rule-errors", "pod.yaml", "nope.yaml"]).code(5);
-            let stderr = rule_errors(&out.get_output().stderr);
-            assert!(!stderr.contains("rule did not run"), "{stderr}");
-        }
+        let run = |args: &[&str]| {
+            dq().current_dir(dir.path())
+                .arg("--no-color")
+                .args(flags)
+                .args([
+                    "lint", "--rules", "r.yml", "--staged", "pod.yaml", "zz.yaml",
+                ])
+                .args(args)
+                .assert()
+                .stdout("")
+        };
+        let out = run(&[]).code(6);
+        let stderr = rule_errors(&out.get_output().stderr);
+        assert!(
+            stderr.starts_with(&format!("{error}\n")) && stderr.contains("zz.yaml"),
+            "{flags:?}: {stderr}"
+        );
+        assert_eq!(stderr.matches("rule did not run").count(), 1, "{stderr}");
+        // Accepted, they are the warnings they are in any run.
+        let out = run(&["--allow-rule-errors"]).code(6);
+        let stderr = rule_errors(&out.get_output().stderr);
+        assert!(!stderr.contains("rule did not run"), "{stderr}");
     }
     // A format no report is written in.
     let out = dq()
@@ -882,42 +886,37 @@ fn files_that_do_not_parse_are_named_when_a_later_file_ends_the_run() {
         ("broken.yaml", "a: [1\n"),
         ("worse.yaml", "a: b: c\n"),
         ("pod.yaml", WRONG_TYPE_SPEC),
+        ("zz.yaml", "kind: Z\n"),
     ] {
         std::fs::write(dir.path().join(name), text).expect("write");
     }
+    stopping::stage(dir.path());
+    stopping::lose(dir.path(), "zz.yaml");
     for flags in [&[][..], &["-q"], &["-F", "json"], &["-F", "sarif"]] {
-        for command in [["lint", "--rules"], ["check", "--rule"]] {
-            let out = dq()
-                .current_dir(dir.path())
-                .arg("--no-color")
-                .args(flags)
-                .args(command)
-                .args([
-                    "r.yml",
-                    "broken.yaml",
-                    "pod.yaml",
-                    "worse.yaml",
-                    "nope.yaml",
-                ])
-                .assert()
-                .code(5)
-                .stdout("");
-            let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-            let lines: Vec<&str> = stderr.lines().collect();
-            // Each with its position, then the rule, then the run's error.
-            for (line, (what, place)) in lines.iter().zip([
-                ("ERROR parse error in broken.yaml: ", "(line 2, column 1)"),
-                ("ERROR parse error in worse.yaml: ", "(line 1, column 5)"),
-                ("ERROR rule did not run rule_id=", ""),
-                ("I/O error reading 'nope.yaml': ", ""),
-            ]) {
-                assert!(
-                    line.contains(what) && line.ends_with(place),
-                    "{flags:?} {command:?}: {what}{place}: {stderr}"
-                );
-            }
-            assert_eq!(lines.len(), 4, "{stderr}");
+        let out = dq()
+            .current_dir(dir.path())
+            .arg("--no-color")
+            .args(flags)
+            .args(["lint", "--rules", "r.yml", "--staged"])
+            .args(["broken.yaml", "pod.yaml", "worse.yaml", "zz.yaml"])
+            .assert()
+            .code(6)
+            .stdout("");
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        let lines: Vec<&str> = stderr.lines().collect();
+        // Each with its position, then the rule, then the run's error.
+        for (line, (what, place)) in lines.iter().zip([
+            ("ERROR parse error in broken.yaml: ", "(line 2, column 1)"),
+            ("ERROR parse error in worse.yaml: ", "(line 1, column 5)"),
+            ("ERROR rule did not run rule_id=", ""),
+            ("git cat-file failed: 'zz.yaml': ", ""),
+        ]) {
+            assert!(
+                line.contains(what) && line.contains(place),
+                "{flags:?}: {what}{place}: {stderr}"
+            );
         }
+        assert_eq!(lines.len(), 4, "{stderr}");
     }
 }
 

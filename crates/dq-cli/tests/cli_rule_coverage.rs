@@ -3,6 +3,7 @@
 //! fails the run on a rule that checked none.
 
 mod scratch;
+mod stopping;
 
 use pretty_assertions::assert_eq;
 use scratch::{Run, Scratch};
@@ -907,11 +908,27 @@ fn a_composite_rule_whose_extract_failed_is_not_unused_as_well() {
 #[test]
 fn a_run_that_stopped_before_the_last_file_calls_no_rule_unused() {
     let scratch = scratch();
-    for files in [["a.yaml", "absent.yaml"], ["absent.yaml", "a.yaml"]] {
-        let run = lint_used(&scratch, &["glob.yml"], &files);
-        assert_eq!((run.code, run.stdout.as_str()), (5, ""), "{files:?}");
-        assert!(!run.stderr.contains("checked no file"), "{run:?}");
-    }
+    // A rule over several files reads the file a sparse checkout left out.
+    scratch.write(
+        "over.yml",
+        "{id: t.over, description: d, severity: error, check: {collect: {all: {match: \
+         {format: yaml, glob: 'z/*.yaml'}, jq: .kind}}, jq: empty, message: m}}\n",
+    );
+    scratch.write("z/z.yaml", "kind: Z\n");
+    let dir = scratch.path("");
+    stopping::stage(&dir);
+    stopping::git(&dir, &["commit", "-q", "-m", "base"]);
+    stopping::git(&dir, &["sparse-checkout", "set", "--no-cone", "/*", "!/z/"]);
+    let rules = ["glob.yml", "over.yml"];
+    let whole = lint_used(&scratch, &rules, &[]);
+    assert!(whole.stderr.contains("checked no file"), "{whole:?}");
+
+    stopping::lose(&scratch.path(""), "z/z.yaml");
+    let run = lint_used(&scratch, &rules, &[]);
+
+    assert_eq!((run.code, run.stdout.as_str()), (6, ""), "{run:?}");
+    assert!(run.stderr.contains("z/z.yaml"), "{run:?}");
+    assert!(!run.stderr.contains("checked no file"), "{run:?}");
 }
 
 // ---------------------------------------------------------------------------

@@ -104,9 +104,10 @@ struct Tally<'a> {
     rule: &'a Rule,
     source: RuleSource,
     files: BTreeMap<RuleReach, usize>,
-    /// A file that does not parse passed the rule's format and glob: whether
-    /// the rule checks it is not known, and the run fails on the file.
-    unparsed: bool,
+    /// A file that does not parse or cannot be read passed the rule's format
+    /// and glob: whether the rule checks it is not known, and the run fails on
+    /// the file.
+    faulty: bool,
     /// What became of a rule over several files, once the last file is read.
     /// Its `files` say nothing of it.
     over_files: Option<RunOutcome>,
@@ -168,8 +169,8 @@ impl Tally<'_> {
     /// The files that kept a rule over several files from running, each once,
     /// with what is wrong with it. A file a source raised on is left out
     /// unless `rule_errors_allowed`: the error line of the run names it. One
-    /// that does not parse is left out unless the run has `several` files: the
-    /// parse error of a lone file says it all.
+    /// that does not parse or cannot be read is left out unless the run has
+    /// `several` files: the error of a lone file says it all.
     fn files_not_gathered(
         &self,
         rule_errors_allowed: bool,
@@ -181,7 +182,8 @@ impl Tally<'_> {
                 let (file, wrong) = match missing {
                     MissingFacts::NoFile { .. } => continue,
                     MissingFacts::Unparsed { file, .. } if several => (file, "does not parse"),
-                    MissingFacts::Unparsed { .. } => continue,
+                    MissingFacts::Unread { file, .. } if several => (file, "cannot be read"),
+                    MissingFacts::Unparsed { .. } | MissingFacts::Unread { .. } => continue,
                     MissingFacts::Raised { file, .. } if rule_errors_allowed => {
                         (file, "made it raise")
                     }
@@ -220,6 +222,7 @@ impl Tally<'_> {
                 }
                 MissingFacts::Raised { .. }
                 | MissingFacts::Unparsed { .. }
+                | MissingFacts::Unread { .. }
                 | MissingFacts::NoFile { .. } => None,
             });
         }
@@ -233,7 +236,7 @@ impl Tally<'_> {
         if let Some(outcome) = &self.over_files {
             return self.run_unused_reason(outcome, rule_errors_allowed);
         }
-        if self.unparsed {
+        if self.faulty {
             return None;
         }
         // The greatest reach is the gate that closed last.
@@ -308,7 +311,7 @@ impl<'a> RuleCoverage<'a> {
                 rule,
                 source,
                 files: BTreeMap::new(),
-                unparsed: false,
+                faulty: false,
                 over_files: None,
             })
             .collect();
@@ -352,11 +355,11 @@ impl<'a> RuleCoverage<'a> {
         }
     }
 
-    /// Count `file`, which does not parse: `reach` is what format and glob
-    /// say of it.
-    pub(crate) fn record_unparsed(&mut self, file: &Utf8Path, reach: FileReach) {
+    /// Count `file`, which does not parse or cannot be read: `reach` is what
+    /// format and glob say of it.
+    pub(crate) fn record_fault(&mut self, file: &Utf8Path, reach: FileReach) {
         for (tally, reach) in self.rules.iter_mut().zip(&reach.0) {
-            tally.unparsed |= *reach == RuleReach::NoDocument;
+            tally.faulty |= *reach == RuleReach::NoDocument;
         }
         self.record(file, reach);
     }
@@ -688,10 +691,10 @@ mod tests {
         // A file that does not parse, which the rule may be about.
         let mut coverage = covered(&set, &[&[RuleReach::GlobMissed]]);
         let missed = FileReach::before_documents(vec![RuleReach::GlobMissed]);
-        coverage.record_unparsed(Utf8Path::new("other.yaml"), missed);
+        coverage.record_fault(Utf8Path::new("other.yaml"), missed);
         assert!(message(&coverage, false).is_some());
         let matched = FileReach::before_documents(vec![RuleReach::NoDocument]);
-        coverage.record_unparsed(Utf8Path::new("jobs/a.yaml"), matched);
+        coverage.record_fault(Utf8Path::new("jobs/a.yaml"), matched);
         assert_eq!(message(&coverage, false), None);
     }
 

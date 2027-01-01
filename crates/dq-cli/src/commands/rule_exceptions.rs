@@ -37,8 +37,9 @@ struct EntryTally<'a> {
     /// A document of a file its `path` matches was left out by `--doc N`, or
     /// checked in part: a finding there might be the one it covers.
     unseen: bool,
-    /// A file its `path` matches and the rule may be about does not parse.
-    unparsed: bool,
+    /// A file its `path` matches and the rule may be about does not parse or
+    /// cannot be read.
+    faulty: bool,
 }
 
 impl<'a> EntryTally<'a> {
@@ -49,7 +50,7 @@ impl<'a> EntryTally<'a> {
             raised: false,
             checked: false,
             unseen: false,
-            unparsed: false,
+            faulty: false,
         }
     }
 
@@ -67,7 +68,7 @@ impl<'a> EntryTally<'a> {
     /// has all the files. An entry the run already fails on is not reported: a
     /// file that does not parse, or its `where`, unless `rule_errors_allowed`.
     fn is_unused(&self, required: bool, rule_errors_allowed: bool) -> bool {
-        if self.covered || self.unparsed || (self.raised && !rule_errors_allowed) {
+        if self.covered || self.faulty || (self.raised && !rule_errors_allowed) {
             return false;
         }
         required || (self.entry.names_one_file() && self.checked && !self.unseen)
@@ -175,15 +176,15 @@ impl<'a> ExceptionCoverage<'a> {
         }
     }
 
-    /// Add a file that does not parse, of which `reached` and `uses` are what
+    /// Add a file that does not parse or cannot be read, of which `reached` and `uses` are what
     /// the evaluator says before a document is read.
-    pub(crate) fn record_unparsed(&mut self, reached: &[RuleReach], uses: &[Vec<ExceptionUse>]) {
+    pub(crate) fn record_fault(&mut self, reached: &[RuleReach], uses: &[Vec<ExceptionUse>]) {
         for rule in &mut self.rules {
             if reached[rule.index] != RuleReach::NoDocument {
                 continue;
             }
             for (entry, on_file) in rule.entries.iter_mut().zip(&uses[rule.index]) {
-                entry.unparsed |= on_file.path_matched;
+                entry.faulty |= on_file.path_matched;
             }
         }
     }
@@ -413,9 +414,9 @@ mod tests {
             &[false],
             &[vec![ExceptionUse::default()]],
         );
-        unparsed.record_unparsed(&[RuleReach::GlobMissed], &[vec![MATCHED]]);
+        unparsed.record_fault(&[RuleReach::GlobMissed], &[vec![MATCHED]]);
         assert_eq!(unused(&unparsed, RequireUsed::All, false), [1]);
-        unparsed.record_unparsed(&[RuleReach::NoDocument], &[vec![MATCHED]]);
+        unparsed.record_fault(&[RuleReach::NoDocument], &[vec![MATCHED]]);
         assert!(unused(&unparsed, RequireUsed::All, true).is_empty());
 
         // The rule checked nothing.

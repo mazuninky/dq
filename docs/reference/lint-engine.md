@@ -34,8 +34,9 @@ syntax with no escape hatch) does not stop the run: every other file is
 linted and the report written, the file a result of its own under
 `lint.parse` (`lint.templated_file`), severity `error`, at the error's line
 and column — in every structured format, so a SARIF upload in CI gets the
-full report — and the run then exits 3. The console prints the other
-files' findings and the parse error on stderr, as before. `dq fix` still
+full report — and the run then exits 3. A file that cannot be read is
+`lint.io` in the same way, and the run exits 5, whatever else it found. The
+console prints the other files' findings, and these errors on stderr. `dq fix` still
 stops at such a file: it writes files.
 
 A rule that raises a jq error did not run, and its findings may be missing, so
@@ -61,8 +62,9 @@ linted as they are, ignored by git or not.
 - **Paths are from the root of the repository**, wherever dq is started: for
   `match.glob`, `except` and the report. `.dq/rules` is the one at the root.
 - **A file is opened only when a rule asks for it**, by format and glob. One that is
-  asked for and does not parse is a finding and exit 3; a file no rule wants may be
-  broken. Files of a format dq does not know and symbolic links are checked by [rules
+  asked for and does not parse is a finding and exit 3, one that cannot be read is a
+  finding (`lint.io`) and exit 5, and the run goes on with the others; a file no rule
+  wants may be broken. Files of a format dq does not know and symbolic links are checked by [rules
   on text](rule-checks.md#text-pattern) only. Submodules and repositories inside this
   one are passed over. Files a sparse checkout leaves out are not checked, and a
   warning says how many; a rule over several files still gathers from them.

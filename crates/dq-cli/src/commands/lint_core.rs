@@ -15,7 +15,8 @@
 //!    bytes of the file, which is not parsed if no other rule is for it. A
 //!    file that does not parse is a `lint.parse` diagnostic of its own
 //!    (structured reporters only — the console prints the error) and the run
-//!    goes on to the next file. So is a rule that raised and did not run on
+//!    goes on to the next file; so is one that cannot be read, a `lint.io`
+//!    diagnostic no rule sees. So is a rule that raised and did not run on
 //!    the file: `lint.rule_error`, see
 //!    [`crate::commands::rule_errors`]. A finding the rule's `except` covers
 //!    is kept apart from the diagnostics
@@ -27,6 +28,7 @@
 //!    ([`crate::commands::rule_coverage`]), and the covered findings under
 //!    `suppressed` when a rule has `except`.
 //! 6. Compute the lint exit code:
+//!    - a file that cannot be read → exit 5.
 //!    - a file that does not parse, a rule that raised, one that checked
 //!      no file under `--require-used`, an `except` entry that covers
 //!      nothing, or a run over a repository that checked no file → exit 3.
@@ -54,7 +56,7 @@ use crate::commands::io_helpers::{
     checked_index, every_file_lacks, parse_for_lint, pick_format, skip_out_of_range,
 };
 use crate::commands::lint_config::{self, Overrides};
-use crate::commands::lint_files::{self, RunFiles, Scope};
+use crate::commands::lint_files::{self, LintFile, RunFiles, Scope};
 use crate::commands::plugin_loader::{self, LoadedPlugins};
 use crate::commands::rule_coverage::{self, FileReach, RequireUsed, RuleCoverage, UnusedRules};
 use crate::commands::rule_errors::{self, Place, RuleErrors};
@@ -121,6 +123,8 @@ pub(crate) struct LintRun {
 ///   not parse (or is templated) is reported as a `lint.parse`
 ///   (`lint.templated_file`) result with the others, every other file still
 ///   linted, and its error is returned once the report is written (exit 3).
+///   A file that cannot be read goes the same way as `lint.io`, and its error
+///   is the one returned (exit 5).
 /// - [`crate::error::RuleErrorFail`] (exit 3) when a rule raised in its
 ///   filter, its check or the `where` of an `except` entry and
 ///   [`LintRun::allow_rule_errors`] is off: the report
@@ -230,7 +234,7 @@ pub(crate) fn run(
     let mut report = Report {
         diagnostics: Vec::new(),
         suppressed: Vec::new(),
-        unparsed: Vec::new(),
+        faults: Vec::new(),
         rule_errors: RuleErrors::default(),
         exceptions: ExceptionCoverage::new(evaluator.rules(), sources.iter().cloned()),
         coverage: RuleCoverage::new(evaluator.rules(), sources),
@@ -243,7 +247,7 @@ pub(crate) fn run(
     let Report {
         mut diagnostics,
         suppressed,
-        unparsed,
+        mut faults,
         rule_errors,
         coverage,
         exceptions,
@@ -255,12 +259,12 @@ pub(crate) fn run(
         // far might have checked one of the others, and an exception might
         // have covered a finding there.
         let (rules, entries) = (UnusedRules::default(), UnusedExceptions::default());
-        log_unreported(&unparsed, &rule_errors, &rules, &entries);
+        log_unreported(&faults, &rule_errors, &rules, &entries);
         return Err(err);
     }
     let unused = coverage.unused(require_used, allow_rule_errors, &dir);
     let unused_exceptions = exceptions.unused(require_used, allow_rule_errors, &dir);
-    let mut failed = !unparsed.is_empty()
+    let mut failed = !faults.is_empty()
         || !rule_errors.is_empty()
         || !unused.is_empty()
         || !unused_exceptions.is_empty();
@@ -302,7 +306,7 @@ pub(crate) fn run(
     };
     if let Err(err) = reported {
         coverage.log_not_run(allow_rule_errors);
-        log_unreported(&unparsed, &rule_errors, &unused, &unused_exceptions);
+        log_unreported(&faults, &rule_errors, &unused, &unused_exceptions);
         return Err(err);
     }
     coverage.log();
@@ -314,11 +318,14 @@ pub(crate) fn run(
     unused.log();
     unused_exceptions.log();
 
-    let mut unparsed = unparsed.into_iter();
-    if let Some(first) = unparsed.next() {
+    // A file that cannot be read is the run's error, and its exit code,
+    // before one that does not parse.
+    faults.sort_by_key(|err| !is_unread(err));
+    let mut faults = faults.into_iter();
+    if let Some(first) = faults.next() {
         // The first is printed as the run's error; the console names the
         // others here, each with its position, as it names a file skipped.
-        for err in unparsed {
+        for err in faults {
             tracing::warn!("{err}{}", position_note(&err));
         }
         return Err(first);
@@ -355,16 +362,16 @@ fn rule_sources(rulesets: &[RuleSet]) -> Vec<RuleSource> {
         .collect()
 }
 
-/// Name every file that does not parse, every rule error, every unused rule
-/// and every unused exception on stderr: no report does, and the run's error
-/// is another one.
+/// Name every file that does not parse or cannot be read, every rule error,
+/// every unused rule and every unused exception on stderr: no report does, and
+/// the run's error is another one.
 fn log_unreported(
-    unparsed: &[anyhow::Error],
+    faults: &[anyhow::Error],
     rule_errors: &RuleErrors,
     unused: &UnusedRules,
     unused_exceptions: &UnusedExceptions,
 ) {
-    for err in unparsed {
+    for err in faults {
         tracing::error!("{err}{}", position_note(err));
     }
     rule_errors.log();
@@ -387,10 +394,11 @@ struct Opened<'a> {
     checks: bool,
 }
 
-/// Lint `files` into `report`. A file that does not parse is kept there with
-/// its error, and is a `lint.<kind>` result of its own in a structured report
-/// (the console prints the error itself): the run still lints every other
-/// file before it fails with exit 3.
+/// Lint `files` into `report`. A file that does not parse or cannot be read is
+/// kept there with its error, and is a `lint.<kind>`
+/// result of its own in a structured report (the console prints the error
+/// itself): the run still lints every other file before it fails, with exit 5
+/// for a file that cannot be read and 3 for one that does not parse.
 ///
 /// Over a repository a file is opened only when a rule that runs is for its
 /// format and path, or a plugin may be for it. It is read once, for the rules
@@ -400,10 +408,10 @@ struct Opened<'a> {
 ///
 /// # Errors
 ///
-/// What ends the run: a file that does not load for another reason, a plugin
-/// that fails, a `--doc N` no file holds. `report` keeps what was found
-/// before; the rules over several files are not checked then, as they have
-/// seen a part of the files.
+/// What ends the run: git failing on a file, a file that does not load for
+/// another reason, a plugin that fails, a `--doc N` no file holds. `report`
+/// keeps what was found before; the rules over several files are not checked
+/// then, as they have seen a part of the files.
 fn lint_files(
     cli: &Cli,
     files: &mut RunFiles,
@@ -434,10 +442,35 @@ fn lint_files(
                 || engine.plugins.is_some() && listed.format.is_some());
         let gathers = gathered.as_ref().is_some_and(FileFacts::is_wanted);
         let format = listed.format.filter(|_| checks || gathers);
-        let bytes = if on_text || format.is_some() {
-            files.reader.read_listed(listed)?
+        let read = if on_text || format.is_some() {
+            files.reader.read_listed(listed)
         } else {
-            Vec::new()
+            Ok(Vec::new())
+        };
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let Some(diagnostic) = fault_diagnostic(file, &err) else {
+                    return Err(err);
+                };
+                // Which documents it holds is not known, so `--doc N` does
+                // not count it among the files that lack one.
+                opened += 1;
+                // No rule has seen the text either: to those on it the file is
+                // as unknown as to the others.
+                let unseen = without_document.iter().map(|reach| match reach {
+                    RuleReach::NoText => RuleReach::NoDocument,
+                    other => *other,
+                });
+                let unseen: Vec<_> = unseen.collect();
+                let reach = FileReach::before_documents(unseen.clone());
+                report.set_aside(evaluator, listed, diagnostic, err, &unseen, reach);
+                if let Some(mut gathered) = gathered {
+                    gathered.mark_unread();
+                    facts.add(gathered);
+                }
+                continue;
+            }
         };
         let mut reach = FileReach::before_documents(if on_text {
             report.evaluate_text(evaluator, file, &bytes, format_name)
@@ -461,19 +494,9 @@ fn lint_files(
         // provenance they record. See `parse_for_lint` for the rationale.
         let doc = match parse_for_lint(file, format, &bytes, cli.template_mode()) {
             Ok(doc) => doc,
-            Err(err) => match unparsed_diagnostic(file, &err) {
+            Err(err) => match fault_diagnostic(file, &err) {
                 Some(diagnostic) => {
-                    if report.structured {
-                        report.diagnostics.push(diagnostic);
-                    }
-                    report.unparsed.push(err);
-                    if listed.checked {
-                        if !report.exceptions.is_empty() {
-                            let uses = evaluator.exceptions_before_documents(file);
-                            report.exceptions.record_unparsed(&without_document, &uses);
-                        }
-                        report.coverage.record_unparsed(file, reach);
-                    }
+                    report.set_aside(evaluator, listed, diagnostic, err, &without_document, reach);
                     if let Some(mut gathered) = gathered {
                         gathered.mark_unparsed();
                         facts.add(gathered);
@@ -577,17 +600,23 @@ fn nothing_checked_diagnostic(fail: &NothingCheckedFail) -> Diagnostic {
     }
 }
 
-/// The diagnostic for `file`, which did not load with `err`, when that is
-/// a parse error or a templated file (exit 3): `lint.<kind>` — `lint.parse`,
-/// `lint.templated_file` — as `validate` reports under `validate.<kind>`,
-/// at the error's line and column. `None` for any other error.
-fn unparsed_diagnostic(file: &Utf8Path, err: &anyhow::Error) -> Option<Diagnostic> {
+/// Whether `err` says that a file cannot be read.
+fn is_unread(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref(), Some(dq_core::Error::Io { .. }))
+}
+
+/// The diagnostic for `file`, which did not load with `err`, when that is a
+/// fault of the file: `lint.<kind>` — `lint.parse`, `lint.templated_file`
+/// (exit 3) as `validate` reports under `validate.<kind>`, at the error's line
+/// and column, and `lint.io` (exit 5), on line 1. `None` for any other error.
+fn fault_diagnostic(file: &Utf8Path, err: &anyhow::Error) -> Option<Diagnostic> {
     let core = err.downcast_ref::<dq_core::Error>()?;
     let (line, col, message) = match core {
         dq_core::Error::Parse {
             line, col, message, ..
         } => (*line, *col, message.clone()),
         dq_core::Error::TemplatedFile { line, .. } => (*line, 0, core.to_string()),
+        dq_core::Error::Io { source, .. } => (1, 1, format!("cannot be read: {source}")),
         _ => return None,
     };
     Some(Diagnostic {
@@ -604,7 +633,7 @@ fn unparsed_diagnostic(file: &Utf8Path, err: &anyhow::Error) -> Option<Diagnosti
 }
 
 /// The rule catalogue entries of dq's own ids — the `lint.<kind>` ones
-/// [`unparsed_diagnostic`] reports under, [`rule_errors::RULE_ID`],
+/// [`fault_diagnostic`] reports under, [`rule_errors::RULE_ID`],
 /// [`rule_coverage::RULE_ID`], [`rule_exceptions::RULE_ID`] and
 /// [`NOTHING_CHECKED`] — one per id `diagnostics` holds. `rule_errors` are those of the run.
 fn own_catalog(diagnostics: &[Diagnostic], rule_errors: &RuleErrors) -> Vec<serde_json::Value> {
@@ -615,6 +644,7 @@ fn own_catalog(diagnostics: &[Diagnostic], rule_errors: &RuleErrors) -> Vec<serd
     ids.into_iter()
         .filter_map(|id| {
             let description = match id {
+                "lint.io" => "The file cannot be read.",
                 "lint.parse" => "The file does not parse in its format.",
                 "lint.templated_file" => {
                     "The file holds template syntax dq reads only with --allow-templates or \
@@ -644,8 +674,9 @@ struct Report<'a> {
     diagnostics: Vec<Diagnostic>,
     /// The findings an `except` entry covers, in the same order.
     suppressed: Vec<SuppressedFinding>,
-    /// The errors of the files that do not parse, in file order.
-    unparsed: Vec<anyhow::Error>,
+    /// The errors of the files that do not parse or cannot be read, in file
+    /// order.
+    faults: Vec<anyhow::Error>,
     /// The rules that raised on a file, in a check or an exception.
     rule_errors: RuleErrors,
     /// What the `except` entries covered.
@@ -654,8 +685,8 @@ struct Report<'a> {
     coverage: RuleCoverage<'a>,
     /// A plugin has checked a document.
     plugins_ran: bool,
-    /// The report is a structured one: a file that does not parse and a rule
-    /// error are results among `diagnostics`.
+    /// The report is a structured one: a file that does not parse or cannot be
+    /// read and a rule error are results among `diagnostics`.
     structured: bool,
     /// `--allow-rule-errors`: rule errors are logged as warnings instead.
     allow_rule_errors: bool,
@@ -692,6 +723,31 @@ impl Report<'_> {
     ) -> Vec<RuleReach> {
         let evaluation = evaluator.evaluate_text_reporting(file, text, format_name);
         self.record_evaluation(file, evaluation)
+    }
+
+    /// Keep `listed`, which does not parse or cannot be read, with its error:
+    /// `diagnostic` is the result it is in a structured report. `about` and
+    /// `reach` say which rules might have checked it.
+    fn set_aside(
+        &mut self,
+        evaluator: &Evaluator,
+        listed: &LintFile,
+        diagnostic: Diagnostic,
+        err: anyhow::Error,
+        about: &[RuleReach],
+        reach: FileReach,
+    ) {
+        if self.structured {
+            self.diagnostics.push(diagnostic);
+        }
+        self.faults.push(err);
+        if listed.checked {
+            if !self.exceptions.is_empty() {
+                let uses = evaluator.exceptions_before_documents(&listed.path);
+                self.exceptions.record_fault(about, &uses);
+            }
+            self.coverage.record_fault(&listed.path, reach);
+        }
     }
 
     /// Add what the rules found in `file`. Returns how far each got.
@@ -884,6 +940,19 @@ mod tests {
             references: Vec::new(),
             fix: None,
         }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_a_result_of_its_own() {
+        let err = anyhow::Error::new(dq_core::Error::Io {
+            path: Utf8PathBuf::from("b.yaml"),
+            source: std::io::Error::other("no access"),
+        });
+        let diagnostic = fault_diagnostic(Utf8Path::new("b.yaml"), &err).expect("a result");
+        assert_eq!(diagnostic.rule_id, "lint.io");
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert_eq!(diagnostic.message, "cannot be read: no access");
+        assert_eq!((diagnostic.line, diagnostic.col), (1, 1));
     }
 
     #[test]
