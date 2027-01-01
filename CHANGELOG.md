@@ -8,6 +8,8 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+## [2026.53.4] - 2027-01-01
+
 ### Added
 
 - Rules on the text of any file: `check.pattern`, a regular expression line by line, with
