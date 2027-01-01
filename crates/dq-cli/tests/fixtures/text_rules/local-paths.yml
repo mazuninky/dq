@@ -1,0 +1,14 @@
+id: example.no-local-paths
+description: A path that exists on one machine only.
+severity: error
+match:
+  glob: ['**']
+  not: ['docs/examples/**', '**/*_test.go']
+  segments: true
+check:
+  # A home directory starts a path or follows the other directories of an
+  # absolute one. Where `/home/` or `/Users/` comes after a letter, a digit, a
+  # dot, a dash, a slash or a closing bracket, it is a part of a URL or of a
+  # relative path.
+  pattern: '((^|[^A-Za-z0-9._/)}-])|(^|[^A-Za-z0-9._/)}-])_+|\\[nrt]|(^|[\s"''=,;(])-[A-Za-z]|://file|/@fs)(/[A-Za-z0-9_.@+-]+)*(/Users|/home)/[A-Za-z0-9_.-]+/|/Volumes/[^/]+/Users/[A-Za-z0-9_.-]+/|file:///[A-Za-z]|(^|[\s"''(=])[A-Za-z]:\\\\?[A-Za-z]|/private/var/folders/|/var/folders/[A-Za-z0-9_]{2}/'
+  message: "'{{ .match }}' exists on one machine only"

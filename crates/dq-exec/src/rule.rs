@@ -20,7 +20,7 @@ use std::fmt;
 use camino::Utf8PathBuf;
 use indexmap::{IndexMap, IndexSet};
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{Error as _, MapAccess, Visitor};
+use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::diagnostic::Severity;
@@ -48,8 +48,9 @@ pub struct Rule {
     /// whatever `severity` says, until [`Rule::set_severity`].
     pub(crate) parse_failed_severity: Severity,
     /// Applicability filter — format match, optional jq pre-filter,
-    /// optional path glob. Renamed from `match` to `match_` because
-    /// `match` is a Rust keyword.
+    /// optional path globs. Renamed from `match` to `match_` because
+    /// `match` is a Rust keyword. A rule on text ([`Check::Pattern`]) may be
+    /// written without one, and then takes every file.
     ///
     /// A rule over several files ([`Check::Collect`]) is written without
     /// one: here it has the formats of all its sources and neither glob nor
@@ -91,7 +92,7 @@ struct RawRule {
     description: String,
     severity: Severity,
     #[serde(default, rename = "match", deserialize_with = "present")]
-    match_: Option<RuleMatch>,
+    match_: Option<RawRuleMatch>,
     #[serde(default, deserialize_with = "present")]
     check: Option<Check>,
     #[serde(default)]
@@ -125,7 +126,25 @@ impl RawRule {
                 return Err(CollectProblem::Fix.to_error());
             }
             (Check::Collect { sources, .. }, None) => formats_of(sources),
-            (_, Some(match_)) => match_,
+            (Check::Pattern { .. }, match_) => {
+                let match_ = match_.unwrap_or_default();
+                let no_format = match_.format.as_ref().is_some_and(Vec::is_empty);
+                for (there, problem) in [
+                    (no_format, PatternProblem::NoFormat),
+                    (match_.filter.is_some(), PatternProblem::Filter),
+                    (self.loc.is_some(), PatternProblem::Loc),
+                    (self.fix.is_some(), PatternProblem::Fix),
+                ] {
+                    if there {
+                        return Err(problem.to_error());
+                    }
+                }
+                match_.with_format(Vec::new())
+            }
+            (_, Some(mut match_)) => match match_.format.take() {
+                Some(format) => match_.with_format(format),
+                None => return Err(E::custom(format!("match: {NO_FORMAT}"))),
+            },
             (_, None) => return Err(E::missing_field("match")),
         };
         Ok(Rule {
@@ -151,8 +170,7 @@ fn formats_of(sources: &IndexMap<String, CollectSource>) -> RuleMatch {
     let formats: IndexSet<&String> = sources.values().flat_map(|s| &s.match_.format).collect();
     RuleMatch {
         format: formats.into_iter().cloned().collect(),
-        filter: None,
-        glob: None,
+        ..RuleMatch::default()
     }
 }
 
@@ -172,10 +190,11 @@ impl<'de> Visitor<'de> for RuleVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Rule, A::Error> {
         let raw = RawRule::deserialize(MapAccessDeserializer::new(map))?;
-        if self.nested && matches!(raw.check, Some(Check::Collect { .. })) {
-            return Err(CollectProblem::Nested.to_error());
+        match raw.check {
+            Some(Check::Collect { .. }) if self.nested => Err(CollectProblem::Nested.to_error()),
+            Some(Check::Pattern { .. }) if self.nested => Err(PatternProblem::Nested.to_error()),
+            _ => raw.into_rule(),
         }
-        raw.into_rule()
     }
 }
 
@@ -370,10 +389,11 @@ impl Rule {
         }
     }
 
-    /// Check that `match.format` lists a format and that every name in it
-    /// is one dq reads — in this rule, in the sources of one over several
-    /// files and in the `nested:` rules of a composite. A rule without a format, or with a name that is none,
-    /// would never apply to a file.
+    /// Check that `match.format` lists a format, but for a rule on text, and
+    /// that every name in it is one dq reads — in this rule, in the sources of
+    /// one over several files and in the `nested:` rules of a composite. A rule
+    /// without a format, or with a name that is none, would never apply to a
+    /// file.
     ///
     /// # Errors
     ///
@@ -381,7 +401,7 @@ impl Rule {
     /// first unknown name; the outer rule's before a nested one's.
     pub(crate) fn check_formats(&self) -> crate::error::Result<()> {
         for match_ in self.matches() {
-            if match_.format.is_empty() {
+            if match_.format.is_empty() && !matches!(self.check, Check::Pattern { .. }) {
                 return Err(ExecError::NoFormat {
                     rule_id: self.id.clone(),
                 });
@@ -461,31 +481,93 @@ impl<'de> Deserialize<'de> for RuleFix {
 
 /// Applicability filter for a rule.
 ///
-/// `format` accepts either a single format name (`format: yaml`) or an
-/// array (`format: [yaml, json]`). Both forms deserialize into a
-/// `Vec<String>` via [`deserialize_format_list`].
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `format`, `glob` and `not` accept either a single string (`format: yaml`)
+/// or an array (`format: [yaml, json]`).
+#[derive(Debug, Clone, Default)]
 pub struct RuleMatch {
     /// One or more format names that this rule applies to, as dq's parsers
     /// name themselves ([`dq_core::by_name`]). [`crate::RuleSet`]'s loaders
-    /// refuse a name dq does not have, and an empty list.
-    #[serde(deserialize_with = "deserialize_format_list")]
+    /// refuse a name dq does not have, and an empty list. Empty here is a file
+    /// of any format and of none: only a rule on text ([`Check::Pattern`]) can
+    /// be written so, without the key.
     pub format: Vec<String>,
     /// Optional jq predicate over the parsed document — the rule applies
     /// when this expression evaluates to a truthy value.
-    #[serde(default)]
     pub filter: Option<String>,
-    /// Optional shell-glob pattern matched against the file's path as the
-    /// run names it, a leading `./` of either left out.
+    /// Shell-glob patterns matched against the file's path as the run names
+    /// it, a leading `./` of either left out: one of them must match. Without
+    /// any the rule takes a file at any path.
+    pub glob: Vec<String>,
+    /// Patterns as those of `glob`: a file that one of them matches is left
+    /// out.
+    pub not: Vec<String>,
+    /// Whether `*` and `?` in `glob` and `not` stay within a directory, as in
+    /// the globs of the command line. Without it they cross a `/`.
+    pub segments: bool,
+}
+
+/// Wire-shape for [`RuleMatch`]: whether `format` may be missing depends on
+/// the `check` of the rule.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, expecting = "a mapping")]
+struct RawRuleMatch {
+    #[serde(default, deserialize_with = "formats_if_present")]
+    format: Option<Vec<String>>,
     #[serde(default)]
-    pub glob: Option<String>,
+    filter: Option<String>,
+    #[serde(default, deserialize_with = "glob_if_present")]
+    glob: Vec<String>,
+    #[serde(default, deserialize_with = "not_if_present")]
+    not: Vec<String>,
+    #[serde(default)]
+    segments: bool,
+}
+
+impl RawRuleMatch {
+    /// The `match`, `format` being that of one without the key.
+    fn with_format(self, format: Vec<String>) -> RuleMatch {
+        RuleMatch {
+            format: self.format.unwrap_or(format),
+            filter: self.filter,
+            glob: self.glob,
+            not: self.not,
+            segments: self.segments,
+        }
+    }
+}
+
+/// What is wrong with a [`RuleMatch`] that has to have a `format`.
+pub(crate) const NO_FORMAT: &str = "missing field `format`";
+
+impl<'de> Deserialize<'de> for RuleMatch {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// Reads a `match` out of a mapping, so that the error of one without
+        /// a `format` has its place.
+        struct MatchVisitor;
+
+        impl<'de> Visitor<'de> for MatchVisitor {
+            type Value = RuleMatch;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a mapping")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RuleMatch, A::Error> {
+                let mut raw = RawRuleMatch::deserialize(MapAccessDeserializer::new(map))?;
+                let format = raw.format.take();
+                let format = format.ok_or_else(|| A::Error::custom(NO_FORMAT))?;
+                Ok(raw.with_format(format))
+            }
+        }
+
+        deserializer.deserialize_map(MatchVisitor)
+    }
 }
 
 impl RuleMatch {
-    /// Whether `format` lists the format named `name`.
+    /// Whether `format` lists the format named `name`, or is not there.
     pub(crate) fn takes_format(&self, name: &str) -> bool {
-        self.format.iter().any(|format| format == name)
+        self.format.is_empty() || self.format.iter().any(|format| format == name)
     }
 }
 
@@ -549,7 +631,8 @@ where
 /// The violation finder.
 ///
 /// Phase 3 of `add-validation-and-extended-formats` turned this into a
-/// four-variant enum; a rule over several files is the fifth. Existing `check: { jq: ..., message: ... }` rules
+/// four-variant enum; a rule over several files is the fifth and one on text
+/// the sixth. Existing `check: { jq: ..., message: ... }` rules
 /// continue to parse — they land in [`Check::Jq`]. The `Schema` /
 /// `SchemaFile` variants drive JSON Schema 2020-12 validation; the
 /// `Composite` variant is the parser-side stub for cross-format checks
@@ -557,8 +640,8 @@ where
 ///
 /// The custom [`Deserialize`] impl below enforces mutual exclusion at
 /// parse time: exactly one of `jq` / `schema` / `schema_file` /
-/// `extract+nested` / `collect+jq` MUST be present. Rule authors that mix variants get
-/// a [`CheckParseError`] tagged with the offending field names; the
+/// `extract+nested` / `collect+jq` / `pattern` MUST be present. Rule authors that
+/// mix variants get a [`CheckParseError`] tagged with the offending field names; the
 /// loader (`RuleSet::from_str`) maps that to a structured
 /// [`crate::error::ExecError`] in a follow-up pass once it has the rule
 /// id in hand.
@@ -646,6 +729,85 @@ pub enum Check {
         /// [`Check::Jq::message`].
         message: String,
     },
+    /// A check of the text of a file, line by line, whatever its format: the
+    /// file is not parsed. Such a rule has no `match.filter`, `loc` or `fix`,
+    /// and is no `nested` rule. [`crate::Evaluator::evaluate_text_reporting`]
+    /// runs it.
+    Pattern {
+        /// Regular expression in the syntax of the `regex` crate. Every match
+        /// that is not empty is a violation at its line and column.
+        pattern: String,
+        /// Turns the check round: one violation at 1:1 for a file in which no
+        /// line matches, and none for any other.
+        absent: bool,
+        /// Keep what matched out of every report: the message and
+        /// `except.where` get `***` in its place.
+        secret: bool,
+        /// Message template — `{{ .match }}` is the text that matched, and
+        /// every named group is a field.
+        message: String,
+    },
+}
+
+/// Why a rule with `check.pattern` cannot be one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PatternProblem {
+    /// `absent` or `secret` without a `pattern`.
+    NoPattern,
+    /// `match.format` is an empty list.
+    NoFormat,
+    /// `match` has a `filter`.
+    Filter,
+    /// The rule has a `loc`.
+    Loc,
+    /// The rule has a `fix`.
+    Fix,
+    /// The rule is the `nested:` one of a composite.
+    Nested,
+}
+
+impl PatternProblem {
+    const ALL: [Self; 6] = [
+        Self::NoPattern,
+        Self::NoFormat,
+        Self::Filter,
+        Self::Loc,
+        Self::Fix,
+        Self::Nested,
+    ];
+
+    /// The name of the problem in a [`CheckParseError`] sentinel.
+    fn code(self) -> &'static str {
+        match self {
+            Self::NoPattern => "pattern",
+            Self::NoFormat => "format",
+            Self::Filter => "filter",
+            Self::Loc => "loc",
+            Self::Fix => "fix",
+            Self::Nested => "nested",
+        }
+    }
+
+    /// What the rule author reads.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::NoPattern => "check.absent and check.secret go with a `pattern` only",
+            Self::NoFormat => "match.format lists no format: leave it out to take files of any",
+            Self::Filter => {
+                "a rule with check.pattern takes no `match.filter`: the file is not parsed"
+            }
+            Self::Loc => {
+                "a rule with check.pattern takes no `loc`: a violation stands where the pattern \
+                 matches"
+            }
+            Self::Fix => "a rule with check.pattern takes no `fix`: the file is not parsed",
+            Self::Nested => "a nested rule takes no check.pattern: it sees a document, not a text",
+        }
+    }
+
+    fn to_error<E: serde::de::Error>(self) -> E {
+        E::custom(CheckParseError::Pattern(self).to_sentinel())
+    }
 }
 
 /// Why a rule with `check.collect` cannot be one.
@@ -727,6 +889,9 @@ pub(crate) enum CheckParseError {
     CompositeIncomplete { missing_field: String },
     /// `collect` is set in a rule that cannot have it as it is.
     Collect(CollectProblem),
+    /// `pattern` is set in a rule that cannot have it as it is, or a key that
+    /// goes with it is there alone.
+    Pattern(PatternProblem),
 }
 
 impl CheckParseError {
@@ -757,6 +922,9 @@ impl CheckParseError {
             Self::Collect(problem) => {
                 format!("{}collect:{}", Self::SENTINEL_PREFIX, problem.code())
             }
+            Self::Pattern(problem) => {
+                format!("{}pattern:{}", Self::SENTINEL_PREFIX, problem.code())
+            }
         }
     }
 
@@ -785,6 +953,10 @@ impl CheckParseError {
                 .into_iter()
                 .find(|problem| problem.code() == rest)
                 .map(Self::Collect),
+            "pattern" => PatternProblem::ALL
+                .into_iter()
+                .find(|problem| problem.code() == rest)
+                .map(Self::Pattern),
             _ => None,
         }
     }
@@ -809,6 +981,12 @@ struct RawCheck {
     extract: Option<String>,
     #[serde(default)]
     nested: Option<NestedRule>,
+    #[serde(default)]
+    pattern: Option<String>,
+    #[serde(default)]
+    absent: Option<bool>,
+    #[serde(default)]
+    secret: Option<bool>,
     #[serde(default)]
     message: Option<String>,
 }
@@ -856,6 +1034,11 @@ impl<'de> Deserialize<'de> for Check {
             // `nested` is paired with `extract` and counted under the
             // same `extract+nested` discriminator slot below.
             present_fields.push("extract".to_owned());
+        }
+        if raw.pattern.is_some() {
+            present_fields.push("pattern".to_owned());
+        } else if raw.absent.is_some() || raw.secret.is_some() {
+            return Err(PatternProblem::NoPattern.to_error());
         }
 
         match present_fields.len() {
@@ -918,6 +1101,17 @@ fn build_one_variant<E: serde::de::Error>(raw: RawCheck) -> Result<Check, E> {
             message,
         });
     }
+    if let Some(pattern) = raw.pattern {
+        let message = raw
+            .message
+            .ok_or_else(|| serde::de::Error::custom("check.pattern requires `message`"))?;
+        return Ok(Check::Pattern {
+            pattern,
+            absent: raw.absent.unwrap_or_default(),
+            secret: raw.secret.unwrap_or_default(),
+            message,
+        });
+    }
     // The discriminator-counting gate above guarantees this branch is
     // unreachable, but emitting an explicit error keeps the function
     // total without an `unwrap`.
@@ -968,47 +1162,129 @@ pub struct RuleLoc {
     pub line: Option<String>,
 }
 
-/// Deserialize `format:` accepting either a single string or an array.
+/// Read `match.format`, when it is there.
+fn formats_if_present<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let expecting = "a string or an array of strings naming a format";
+    deserializer.deserialize_any(OneOrMany(expecting)).map(Some)
+}
+
+/// [`globs_if_present`] of `match.glob`.
+fn glob_if_present<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    globs_if_present(deserializer, "glob")
+}
+
+/// [`globs_if_present`] of `match.not`.
+fn not_if_present<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    globs_if_present(deserializer, "not")
+}
+
+/// Read the globs of `key`. An empty list is an error, as it could mean every
+/// file or none; a key without a value is as one that is not there.
+///
+/// A file may be named `1`, so a whole number or a boolean is a glob too, as
+/// in a list. A number with a fraction is one only there: alone it comes
+/// without its spelling, and the glob `1.10` must not become `1.1`, which
+/// silently takes no file.
+fn globs_if_present<'de, D>(deserializer: D, key: &'static str) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    /// The key they are of.
+    struct Globs(&'static str);
+
+    impl<'de> Visitor<'de> for Globs {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a glob or an array of globs")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_str<E>(self, glob: &str) -> Result<Self::Value, E> {
+            Ok(vec![glob.to_owned()])
+        }
+
+        fn visit_bool<E>(self, glob: bool) -> Result<Self::Value, E> {
+            Ok(vec![glob.to_string()])
+        }
+
+        fn visit_u64<E>(self, glob: u64) -> Result<Self::Value, E> {
+            Ok(vec![glob.to_string()])
+        }
+
+        fn visit_i64<E>(self, glob: i64) -> Result<Self::Value, E> {
+            Ok(vec![glob.to_string()])
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            let key = self.0;
+            Err(E::custom(format!(
+                "`{key}` is a number with a fraction or an exponent: put it in quotes"
+            )))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let key = self.0;
+            let mut globs = Vec::new();
+            // As a `String` a null would be the glob `null`.
+            while let Some(glob) = seq.next_element::<Option<String>>()? {
+                let glob = glob.ok_or_else(|| {
+                    A::Error::custom(format!("`{key}` lists a null, which is no glob"))
+                })?;
+                globs.push(glob);
+            }
+            if globs.is_empty() {
+                return Err(A::Error::custom(format!("`{key}` lists no glob")));
+            }
+            Ok(globs)
+        }
+    }
+
+    deserializer.deserialize_any(Globs(key))
+}
+
+/// Reads a string or an array of strings; holds what an error says was
+/// expected.
 ///
 /// `serde_norway`'s native enum deserializer can't cleanly express
 /// "string-or-list" in a single field, so we hand-roll a `Visitor` that
 /// accepts both shapes.
-fn deserialize_format_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    use serde::de::{self, SeqAccess};
+struct OneOrMany(&'static str);
 
-    struct FormatVisitor;
+impl<'de> Visitor<'de> for OneOrMany {
+    type Value = Vec<String>;
 
-    impl<'de> Visitor<'de> for FormatVisitor {
-        type Value = Vec<String>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a string or an array of strings naming a format")
-        }
-
-        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            Ok(vec![value.to_owned()])
-        }
-
-        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-            Ok(vec![value])
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            let mut formats = Vec::new();
-            while let Some(value) = seq.next_element::<String>()? {
-                formats.push(value);
-            }
-            Ok(formats)
-        }
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
     }
 
-    deserializer.deserialize_any(FormatVisitor)
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(vec![value.to_owned()])
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(vec![value])
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut texts = Vec::new();
+        while let Some(text) = seq.next_element()? {
+            texts.push(text);
+        }
+        Ok(texts)
+    }
 }
 
 #[cfg(test)]
@@ -1033,6 +1309,39 @@ check:
     fn parse(yaml: &str) -> Rule {
         serde_norway::from_str(yaml)
             .unwrap_or_else(|err| panic!("parse failed: {err}\n----\n{yaml}"))
+    }
+
+    #[test]
+    fn a_glob_alone_is_what_it_is_in_a_list() {
+        let read =
+            |keys: &str| serde_norway::from_str::<RuleMatch>(&format!("{{format: yaml, {keys}}}"));
+        for (glob, text) in [
+            ("a", "a"),
+            ("1", "1"),
+            ("-1", "-1"),
+            ("007", "007"),
+            ("true", "true"),
+            ("'1.10'", "1.10"),
+            ("'null'", "null"),
+        ] {
+            for keys in [format!("glob: {glob}"), format!("glob: [{glob}]")] {
+                assert_eq!(read(&keys).expect(&keys).glob, [text], "{keys}");
+            }
+        }
+        assert_eq!(read("glob: [1.10]").expect("a list").glob, ["1.10"]);
+        for absent in ["glob: ", "glob: null", "glob: ~"] {
+            assert!(read(absent).expect(absent).glob.is_empty(), "{absent}");
+        }
+        for (keys, problem) in [
+            ("glob: 1.10", "`glob` is a number with a fraction"),
+            ("glob: [a, null]", "`glob` lists a null"),
+            ("not: [~]", "`not` lists a null"),
+            ("not: []", "`not` lists no glob"),
+            ("not: {a: 1}", "expected a glob or an array of globs"),
+        ] {
+            let err = read(keys).expect_err(keys).to_string();
+            assert!(err.contains(problem), "{keys}: {err}");
+        }
     }
 
     #[test]
@@ -1661,7 +1970,7 @@ loc:
             rule.match_.filter.as_deref(),
             Some(".kind == \"Deployment\"")
         );
-        assert_eq!(rule.match_.glob.as_deref(), Some("**/*.yaml"));
+        assert_eq!(rule.match_.glob, ["**/*.yaml"]);
     }
 
     // -- Sentinel encode / decode round-trip ----------------------------
@@ -1683,7 +1992,8 @@ loc:
                 missing_field: "nested".to_owned(),
             },
         ];
-        for input in &inputs {
+        let patterns = PatternProblem::ALL.map(CheckParseError::Pattern);
+        for input in inputs.iter().chain(&patterns) {
             let encoded = input.to_sentinel();
             let decoded = CheckParseError::from_sentinel(&encoded)
                 .unwrap_or_else(|| panic!("decode failed for {encoded}"));

@@ -9,8 +9,10 @@
 //!   touches, narrowed by the arguments. The others are for the rules over
 //!   several files, which see all or nothing.
 //!
-//! The list of a repository holds files of any format, a known one or not:
-//! whether a file is read is for the rules to say.
+//! The list holds files of any format, a known one or not: whether a file is
+//! read is for the rules to say.
+
+use std::collections::HashMap;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use dq_core::Format;
@@ -56,6 +58,9 @@ pub(crate) struct LintFile {
     pub(crate) format: Option<&'static dyn Format>,
     /// The run checks it. If not, only a rule over several files may read it.
     pub(crate) checked: bool,
+    /// A symbolic link of a repository: a line of text, its target, and a
+    /// document of no format, whatever it leads to.
+    pub(crate) is_link: bool,
 }
 
 impl LintFile {
@@ -65,11 +70,12 @@ impl LintFile {
             format: dq_core::detect(&path),
             path,
             checked: false,
+            is_link: false,
         }
     }
 
-    /// The name of its format, as `match.format` has it; empty, which no rule
-    /// is for, when there is none.
+    /// The name of its format, as `match.format` has it; empty, which no
+    /// `match.format` names, when there is none.
     pub(crate) fn format_name(&self) -> &'static str {
         self.format.map_or("", |format| format.name())
     }
@@ -88,6 +94,29 @@ pub(crate) enum Reader {
 }
 
 impl Reader {
+    /// What there is to check of `file`: its content, or the target of a link
+    /// as git stores it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    pub(crate) fn read_listed(&mut self, file: &LintFile) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::Disk(root) | Self::Sparse(root, _) if file.is_link => {
+                let target = root.join(&file.path).read_link();
+                let target = target.map_err(|source| unread(&file.path, source))?;
+                let mut target = target.into_os_string().into_encoded_bytes();
+                if cfg!(windows) {
+                    for byte in target.iter_mut().filter(|byte| **byte == b'\\') {
+                        *byte = b'/';
+                    }
+                }
+                Ok(target)
+            }
+            _ => self.read(&file.path),
+        }
+    }
+
     /// The content of the file at `path`.
     ///
     /// # Errors
@@ -144,7 +173,8 @@ pub(crate) struct RunFiles {
 }
 
 impl RunFiles {
-    /// The files `paths` name, globs expanded.
+    /// The files `paths` name, globs expanded. One of a format dq does not know
+    /// is among them, for the rules to say whether they take it.
     ///
     /// # Errors
     ///
@@ -154,9 +184,14 @@ impl RunFiles {
         let mut files = Vec::new();
         for path in expand_lint_inputs(paths)? {
             files.push(LintFile {
-                format: Some(pick_format(&path, input_format)?),
+                format: if input_format.is_none() && path != "-" {
+                    dq_core::detect(&path)
+                } else {
+                    Some(pick_format(&path, input_format)?)
+                },
                 path,
                 checked: true,
+                is_link: false,
             });
         }
         Ok(Self {
@@ -176,8 +211,10 @@ impl RunFiles {
         let (paths, reader, changed) = match selection {
             Selection::Staged => {
                 let staged = git.staged()?;
-                let files = staged.files.iter().filter(|file| !file.is_link);
-                let paths: Vec<Utf8PathBuf> = files.map(|file| file.path.clone()).collect();
+                let files = staged.files.iter();
+                let paths: Vec<_> = files
+                    .map(|file| (file.path.clone(), file.is_link))
+                    .collect();
                 let contents = git.contents(staged.files)?;
                 let reader = Reader::Index(git.root().to_owned(), contents);
                 (paths, reader, Some(staged.changed))
@@ -192,14 +229,27 @@ impl RunFiles {
                 (paths, reader, Some(changed))
             }
         };
-        let mut files: Vec<LintFile> = paths.into_iter().map(LintFile::listed).collect();
+        let mut files: Vec<LintFile> = paths
+            .into_iter()
+            .map(|(path, is_link)| match LintFile::listed(path) {
+                file if is_link => LintFile {
+                    format: None,
+                    is_link,
+                    ..file
+                },
+                file => file,
+            })
+            .collect();
         let mut gone = changed.clone().unwrap_or_default();
         for file in &mut files {
             file.checked = match &changed {
                 Some(changed) => changed.contains(&file.path),
                 None => true,
             };
-            gone.swap_remove(&file.path);
+            // To a rule over several files, a link is no file.
+            if !file.is_link {
+                gone.swap_remove(&file.path);
+            }
         }
         Ok(Self {
             files,
@@ -314,7 +364,9 @@ impl RunFiles {
         let mut number = 0;
         for file in self.files.iter_mut().filter(is_off) {
             file.checked = false;
-            self.gone.push(LintFile::listed(file.path.clone()));
+            if !file.is_link {
+                self.gone.push(LintFile::listed(file.path.clone()));
+            }
             number += 1;
         }
         if number > 0 {
@@ -364,27 +416,35 @@ impl RunFiles {
     }
 }
 
-/// The regular files of the work tree of `git`, sorted, and what reads them.
-/// Those a sparse checkout leaves off the disk are among them.
-fn on_disk(git: &Git) -> anyhow::Result<(Vec<Utf8PathBuf>, Reader)> {
+/// The regular files and the symbolic links of the work tree of `git`, sorted,
+/// each with whether it is a link, and what reads them. Those a sparse checkout
+/// leaves off the disk are among them.
+fn on_disk(git: &Git) -> anyhow::Result<(Vec<(Utf8PathBuf, bool)>, Reader)> {
     let mut tree = git.work_tree()?;
     let root = git.root().to_owned();
     tree.sparse
         .retain(|file| is_off_disk(&root.join(&file.path)));
-    let regular = tree.sparse.iter().filter(|file| !file.is_link);
-    let off_disk: IndexSet<Utf8PathBuf> = regular.map(|file| file.path.clone()).collect();
-    tree.paths
-        .retain(|path| match root.join(path).symlink_metadata() {
-            Ok(metadata) => metadata.is_file(),
+    let sparse = tree.sparse.iter();
+    let off_disk: HashMap<&Utf8Path, bool> =
+        sparse.map(|file| (&*file.path, file.is_link)).collect();
+    let listed = tree.paths.into_iter().filter_map(|path| {
+        let is_link = match root.join(&path).symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => false,
+            Ok(metadata) if metadata.is_symlink() => true,
+            Ok(_) => return None,
+            Err(err) if is_absent(&err) => *off_disk.get(&*path)?,
             // What cannot be looked at stays: to read it will say why.
-            Err(err) => !is_absent(&err) || off_disk.contains(path),
-        });
+            Err(_) => false,
+        };
+        Some((path, is_link))
+    });
+    let paths = listed.collect();
     let reader = if tree.sparse.is_empty() {
         Reader::Disk(root)
     } else {
         Reader::Sparse(root, git.contents(tree.sparse)?)
     };
-    Ok((tree.paths, reader))
+    Ok((paths, reader))
 }
 
 /// Whether nothing is at `path`; a link that leads nowhere is something.

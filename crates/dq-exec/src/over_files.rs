@@ -44,16 +44,16 @@ use std::sync::Arc;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use dq_core::Value;
 use dq_transform::{JqEngine, JqError};
-use globset::GlobMatcher;
 use indexmap::IndexMap;
 
 use crate::diagnostic::Diagnostic;
 use crate::error::{ExecError, Result};
 use crate::evaluator::{
-    CompiledCheck, CompiledRule, JqCache, RuleError, RuleErrorStage, RuleReach, compile_glob,
-    compile_or_cached, is_truthy, pointer_position, run_on_document,
+    CompiledCheck, CompiledRule, JqCache, RuleError, RuleErrorStage, RuleReach, compile_or_cached,
+    is_truthy, pointer_position, run_on_document,
 };
 use crate::exceptions::{ExceptionRun, ExceptionUse, SuppressedFinding};
+use crate::file_globs::FileGlobs;
 use crate::rule::{CollectSource, RuleMatch};
 use crate::template;
 
@@ -72,7 +72,7 @@ pub(crate) struct CompiledCollect {
 struct CompiledSource {
     name: String,
     match_: RuleMatch,
-    glob: Option<GlobMatcher>,
+    globs: FileGlobs,
     filter: Option<Arc<JqEngine>>,
     jq: Arc<JqEngine>,
     pointer: Option<Arc<JqEngine>>,
@@ -139,11 +139,7 @@ fn compile_source(
         filter: filter.map(|e| compile("match.filter", e)).transpose()?,
         jq: compile("jq", &source.jq)?,
         pointer: pointer.map(|e| compile("pointer", e)).transpose()?,
-        glob: match_
-            .glob
-            .as_deref()
-            .map(|pattern| compile_glob(pattern, rule_id))
-            .transpose()?,
+        globs: FileGlobs::compile(match_, rule_id)?,
         match_: match_.clone(),
     })
 }
@@ -154,7 +150,7 @@ impl CompiledSource {
     fn reach_before_documents(&self, key: &str, format_name: &str) -> RuleReach {
         if !self.match_.takes_format(format_name) {
             RuleReach::OtherFormat
-        } else if self.glob.as_ref().is_some_and(|glob| !glob.is_match(key)) {
+        } else if !self.globs.admit(key) {
             RuleReach::GlobMissed
         } else {
             RuleReach::NoDocument

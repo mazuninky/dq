@@ -58,6 +58,7 @@
 use std::io::Write;
 
 use crate::error::InvalidInput;
+use crate::output::console::escaped_char;
 use crate::output::{Reporter, diagnostic_path};
 
 /// TAP 13 reporter — writes one TAP document per call.
@@ -129,8 +130,19 @@ fn write_diagnostic(out: &mut String, idx: usize, d: &serde_json::Value) {
     //
     // `\n` inside the message would split the `not ok` line — strip those
     // out so the test description stays single-line. Multi-line context
-    // belongs in the YAML block.
-    let single_line_message = message.replace(['\n', '\r'], " ");
+    // belongs in the YAML block. What else a terminal obeys is shown as on the
+    // console.
+    let mut single_line_message = String::with_capacity(message.len());
+    for ch in message.chars() {
+        match ch {
+            '\n' | '\r' => single_line_message.push(' '),
+            '\t' => single_line_message.push(ch),
+            _ => match escaped_char(ch) {
+                Some(escape) => single_line_message.push_str(&escape),
+                None => single_line_message.push(ch),
+            },
+        }
+    }
     out.push_str(&format!(
         "not ok {idx} - {rule_id}: {single_line_message}\n"
     ));
@@ -180,9 +192,9 @@ fn normalize_severity(sev: Option<&str>) -> &'static str {
 ///
 /// YAML double-quoted strings interpret `\` and `"`, plus escapes for
 /// control characters: backslash, double quote, newline, carriage return
-/// and tab get their short form, every other control character (and the
-/// NEL / line / paragraph separators) a `\x` / `\u` escape. Anything else
-/// passes through unchanged.
+/// and tab get their short form, as do the line and paragraph separators;
+/// every other control character, also one that reorders what a terminal
+/// shows, a `\x` / `\u` escape. Anything else passes through unchanged.
 pub(crate) fn yaml_escape_double_quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -202,7 +214,9 @@ pub(crate) fn yaml_escape_double_quoted(s: &str) -> String {
             }
             '\u{2028}' => out.push_str("\\L"),
             '\u{2029}' => out.push_str("\\P"),
-            '\u{FEFF}' => out.push_str("\\uFEFF"),
+            c if c == '\u{FEFF}' || escaped_char(c).is_some() => {
+                out.push_str(&format!("\\u{:04X}", u32::from(c)));
+            }
             _ => out.push(ch),
         }
     }
@@ -346,12 +360,14 @@ mod tests {
             "diagnostics": [{
                 "rule_id": "rule.x",
                 "severity": "error",
-                "message": "first line\nsecond line",
+                "message": "first line\nsecond \u{1b}[1mline\t\u{202e}\u{2028}",
                 "path": "p", "line": 1, "col": 1,
             }]
         }));
-        assert!(out.contains("not ok 1 - rule.x: first line second line"));
-        assert!(out.contains("message: \"first line\\nsecond line\""));
+        assert!(
+            out.contains("not ok 1 - rule.x: first line second \\x1b[1mline\t\\u202e\\u2028\n")
+        );
+        assert!(out.contains("message: \"first line\\nsecond \\x1B[1mline\\t\\u202E\\L\""));
     }
 
     #[test]
@@ -413,8 +429,8 @@ mod tests {
     #[test]
     fn escapes_control_characters_in_double_quoted_scalars() {
         assert_eq!(
-            yaml_escape_double_quoted("a\u{1}b\u{7f}\u{85}\u{2028}c\\\"d"),
-            "a\\x01b\\x7F\\x85\\Lc\\\\\\\"d"
+            yaml_escape_double_quoted("a\u{1}b\u{7f}\u{85}\u{2028}\u{202e}\u{feff}c\\\"d"),
+            "a\\x01b\\x7F\\x85\\L\\u202E\\uFEFFc\\\\\\\"d"
         );
     }
 

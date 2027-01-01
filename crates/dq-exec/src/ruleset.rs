@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
-use serde::de::{Deserializer as _, Error as _, SeqAccess, Visitor};
+use serde::de::{Deserializer as _, Error as _, IgnoredAny, SeqAccess, Visitor};
 use serde_norway::Value as YamlValue;
 
 use crate::error::{ExecError, Result};
-use crate::rule::{Check, CheckParseError, Rule};
+use crate::rule::{Check, CheckParseError, NO_FORMAT, Rule, RuleMatch};
 use crate::rule_dir::{self, WalkedFile};
 use crate::schema_check::resolve_schema_file_path;
 
@@ -91,6 +91,9 @@ impl RuleSet {
     ///   in a rule, in a source of it or in a rule nested in it.
     /// - [`ExecError::InvalidCollect`] for `check.collect` without a `jq` or a
     ///   source, in a nested rule, or in one with a `match`, `loc` or `fix`.
+    /// - [`ExecError::InvalidPattern`] for `check.pattern` in a nested rule or
+    ///   in one with a `match.filter`, `loc` or `fix`, and for `absent` or
+    ///   `secret` without it.
     /// - [`ExecError::InvalidExcept`] for an `except` entry that has no
     ///   `reason`, or neither `path` nor `where`, and for `except` in a
     ///   nested rule.
@@ -351,6 +354,7 @@ fn parse_rules(yaml: &str) -> Result<Vec<Rule>> {
             rule.check_except()?;
         }
         if let Some(err) = failure {
+            let err = place_of_no_format(err, yaml, document, item);
             let rule_id = recover_rule_id(yaml, document, item);
             return Err(map_rule_parse_error(err, rule_id, rules.len() + 1));
         }
@@ -633,12 +637,73 @@ fn recover_rule_id(yaml: &str, document: usize, item: Option<usize>) -> Option<S
     rule.as_mapping()?.get("id")?.as_str().map(str::to_owned)
 }
 
+/// `err`, with the place of the `match` when that is without the `format` its
+/// rule needs.
+///
+/// Whether a rule needs one is known only after its `check`, when the place of
+/// the `match` is gone. So the rule, found as in [`recover_rule_id`], is read
+/// again with a `match` that always needs one.
+fn place_of_no_format(
+    err: serde_norway::Error,
+    yaml: &str,
+    document: usize,
+    item: Option<usize>,
+) -> serde_norway::Error {
+    /// The `match` of a rule and of those nested in it.
+    #[derive(Deserialize)]
+    struct Matches {
+        #[serde(rename = "match")]
+        _match: Option<RuleMatch>,
+        #[serde(rename = "check")]
+        _check: Option<Nested>,
+    }
+
+    #[derive(Deserialize)]
+    struct Nested {
+        #[serde(rename = "nested")]
+        _nested: Option<Box<Matches>>,
+    }
+
+    /// Reads the rule at this place of a list.
+    struct Item(usize);
+
+    impl<'de> Visitor<'de> for Item {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of rules")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<(), A::Error> {
+            for _ in 0..self.0 {
+                items.next_element::<IgnoredAny>()?;
+            }
+            items.next_element::<Matches>()?;
+            Ok(())
+        }
+    }
+
+    let no_format = |err: &serde_norway::Error| err.to_string().contains(NO_FORMAT);
+    if !no_format(&err) {
+        return err;
+    }
+    let placed = serde_norway::Deserializer::from_str(yaml)
+        .nth(document)
+        .and_then(|de| match item {
+            Some(item) => de.deserialize_seq(Item(item)).err(),
+            None => Matches::deserialize(de).err(),
+        });
+    // A source of `collect` has its place already, and is not read here.
+    placed.filter(no_format).unwrap_or(err)
+}
+
 /// Translate a `serde_norway::Error` produced by `Rule::deserialize` into
 /// the appropriate [`ExecError`] variant.
 ///
 /// Sentinel-encoded [`CheckParseError`] payloads become structured
 /// [`ExecError::CheckMutuallyExclusive`] / [`ExecError::CheckMissing`]
 /// / [`ExecError::CompositeIncomplete`] / [`ExecError::InvalidCollect`]
+/// / [`ExecError::InvalidPattern`]
 /// errors. Everything else falls
 /// through to [`ExecError::Parse`].
 fn map_rule_parse_error(
@@ -667,10 +732,15 @@ fn map_rule_parse_error(
                 rule_id,
                 message: problem.message(),
             },
+            CheckParseError::Pattern(problem) => ExecError::InvalidPattern {
+                rule_id,
+                message: problem.message().to_owned(),
+            },
         };
     }
+    let id = rule_id.map_or_else(String::new, |id| format!(" (rule {id})"));
     ExecError::Parse {
-        hint: format!("rule #{rule_index} failed to parse: {err}"),
+        hint: format!("rule #{rule_index} failed to parse: {err}{id}"),
         source: err,
     }
 }
@@ -700,6 +770,51 @@ mod tests {
     const RULE_A: &str = "id: a.one\ndescription: A1\nseverity: error\nmatch:\n  format: yaml\ncheck:\n  jq: '.'\n  message: m\n";
     const RULE_B: &str = "id: a.two\ndescription: A2\nseverity: warn\nmatch:\n  format: json\ncheck:\n  jq: '.'\n  message: m\n";
     const RULE_C: &str = "id: a.three\ndescription: A3\nseverity: info\nmatch:\n  format: yaml\ncheck:\n  jq: '.'\n  message: m\n";
+
+    #[test]
+    fn a_wrong_match_is_an_error_with_its_place() {
+        let head = "description: d\nseverity: warn\n";
+        let jq = "check: {jq: ., message: m}\n";
+        let rule = format!("id: a\n{head}match: {{glob: x}}\n{jq}");
+        let text = "{id: p, description: d, severity: warn, check: {pattern: x, message: m}}";
+        let nested = format!(
+            "id: c\n{head}match: {{format: yaml}}\ncheck:\n  extract: .\n  message: m\n  nested:\n    id: n\n    description: d\n    severity: warn\n    match:\n      glob: x\n    {jq}"
+        );
+        let source = format!(
+            "id: s\n{head}check:\n  collect:\n    s: {{match: {{glob: x}}, jq: .}}\n  jq: .\n  message: m\n"
+        );
+        for (yaml, problem) in [
+            (
+                rule.clone(),
+                "rule #1 failed to parse: match: missing field `format` at line 4 column 8 (rule a)",
+            ),
+            (
+                format!("{text}\n---\n{rule}"),
+                "rule #2 failed to parse: match: missing field `format` at line 6 column 8 (rule a)",
+            ),
+            (
+                format!("- {text}\n- {}", rule.trim_end().replace('\n', "\n  ")),
+                "match: missing field `format` at line 5 column 10 (rule a)",
+            ),
+            (
+                nested,
+                "match: missing field `format` at line 13 column 7 (rule c)",
+            ),
+            (
+                source,
+                "match: missing field `format` at line 6 column 16 (rule s)",
+            ),
+            (
+                rule.replace("{glob: x}", "null"),
+                "match: invalid type: unit value, expected a mapping at line 4 column 8 (rule a)",
+            ),
+        ] {
+            let err = RuleSet::from_str(&yaml, RuleSource::Inline)
+                .expect_err(&yaml)
+                .to_string();
+            assert!(err.ends_with(problem), "{err}\n{problem}");
+        }
+    }
 
     #[test]
     fn a_rule_has_the_file_it_is_from_and_its_errors_name_it() {
@@ -1074,6 +1189,45 @@ check:
         assert!(err.to_string().contains("wherre"), "{err}");
     }
 
+    #[test]
+    fn from_str_refuses_a_pattern_rule_that_says_what_it_cannot() {
+        let error_of = |rest: &str| {
+            let yaml = format!("{{id: t.p, description: d, severity: error, {rest}}}");
+            match RuleSet::from_str(&yaml, RuleSource::Inline) {
+                Err(ExecError::InvalidPattern { rule_id, message }) => {
+                    assert_eq!(rule_id, "t.p");
+                    message
+                }
+                other => panic!("{rest}: expected InvalidPattern, got {other:?}"),
+            }
+        };
+        let check = "check: {pattern: x, message: m}";
+        for (rest, word) in [
+            (format!("match: {{format: []}}, {check}"), "match.format"),
+            (format!("match: {{filter: .a}}, {check}"), "filter"),
+            (format!("loc: {{pointer: /a}}, {check}"), "loc"),
+            (format!("fix: {{jq: .}}, {check}"), "fix"),
+            (
+                "match: {format: yaml}, check: {jq: ., message: m, secret: true}".to_owned(),
+                "pattern",
+            ),
+        ] {
+            let message = error_of(&rest);
+            assert!(message.contains(word), "{rest}: {message}");
+        }
+    }
+
+    #[test]
+    fn from_str_reads_a_pattern_rule_without_a_match() {
+        let yaml = "{id: t.p, description: d, severity: error, check: {pattern: x, message: m}}";
+        let set = RuleSet::from_str(yaml, RuleSource::Inline).expect("parse");
+        assert!(set.rules[0].match_.takes_format(""));
+        let data = "{id: t.d, description: d, severity: error, match: {glob: a}, \
+                     check: {jq: ., message: m}}";
+        let err = RuleSet::from_str(data, RuleSource::Inline).expect_err("no format");
+        assert!(err.to_string().contains("missing field `format`"), "{err}");
+    }
+
     /// A rule over several files: `check` is the inside of its `check`, and
     /// `rest` further keys, both in flow style.
     fn over_files(check: &str, rest: &str) -> Result<RuleSet> {
@@ -1092,7 +1246,7 @@ check:
         let set = over_files(&format!("collect: {{{sources}}}, jq: '.b[]'"), "").expect("parse");
         let rule = &set.rules[0];
         assert_eq!(rule.match_.format, ["json", "yaml", "toml"]);
-        assert_eq!(rule.match_.glob, None);
+        assert!(rule.match_.glob.is_empty());
         match &rule.check {
             Check::Collect { sources, jq, .. } => {
                 let names: Vec<_> = sources.keys().map(String::as_str).collect();

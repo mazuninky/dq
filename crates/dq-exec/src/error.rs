@@ -134,6 +134,19 @@ pub enum ExecError {
         message: &'static str,
     },
 
+    /// A rule with `check.pattern` cannot be one: the pattern does not compile
+    /// or can match no text, `absent` has a message about a match, the rule has
+    /// a key that only a rule on a document takes, or it is a `nested:` rule.
+    #[error("rule {rule_id}: {message}")]
+    InvalidPattern {
+        /// The `id:` field of the offending rule; of the outermost one for a
+        /// `nested:` rule.
+        rule_id: String,
+        /// What is wrong with it; for a pattern that does not compile, over
+        /// several lines, with a `^` under the place.
+        message: String,
+    },
+
     /// I/O failure reading a rule file or directory entry. Distinct from
     /// `dq_core::Error::Io` because the failing artifact is a *rule*
     /// source — the exit-code mapper can route this differently.
@@ -157,7 +170,7 @@ pub enum ExecError {
         message: String,
     },
 
-    /// A rule's `match.glob` or an `except` entry's `path` failed to compile
+    /// A rule's `match.glob` or `match.not` or an `except` entry's `path` failed to compile
     /// in the `globset` crate. The `rule_id` lets the reporter point the user at the
     /// offending rule without re-parsing the source YAML; `source` carries
     /// the underlying parse error from `globset`.
@@ -192,8 +205,8 @@ pub enum ExecError {
 
     /// M11 Phase 3: rule `check` block contains more than one of the
     /// mutually-exclusive variants (`jq`, `schema`, `schema_file`,
-    /// `extract`+`nested`, `collect`+`jq`). `present_fields` lists the offending field
-    /// names so the CLI can render an actionable error.
+    /// `extract`+`nested`, `collect`+`jq`, `pattern`). `present_fields` lists
+    /// the offending field names so the CLI can render an actionable error.
     #[error("rule {rule_id} check has mutually exclusive fields: {}", present_fields.join(", "))]
     CheckMutuallyExclusive {
         /// The `id:` field of the offending rule.
@@ -204,10 +217,10 @@ pub enum ExecError {
 
     /// M11 Phase 3: rule `check` block declares none of the
     /// variants. The block must contain one of `jq`, `schema`,
-    /// `schema_file`, `extract`+`nested`, or `collect`+`jq`.
+    /// `schema_file`, `extract`+`nested`, `collect`+`jq`, or `pattern`.
     #[error(
         "rule {rule_id} check is empty (need one of jq, schema, schema_file, extract+nested, \
-         collect+jq)"
+         collect+jq, pattern)"
     )]
     CheckMissing {
         /// The `id:` field of the offending rule.
@@ -358,6 +371,7 @@ impl ExecError {
             Self::UnknownFormat { .. } => "unknown_format",
             Self::InvalidExcept { .. } => "invalid_except",
             Self::InvalidCollect { .. } => "invalid_collect",
+            Self::InvalidPattern { .. } => "invalid_pattern",
             Self::Io { .. } => "io",
             Self::TestFixture { .. } => "test_fixture",
             Self::GlobCompile { .. } => "glob_compile",

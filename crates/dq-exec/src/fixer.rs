@@ -338,7 +338,8 @@ impl Fixer {
             crate::evaluator::CompiledCheck::Jq { engine, .. } => engine,
             crate::evaluator::CompiledCheck::Schema { .. }
             | crate::evaluator::CompiledCheck::Composite(_)
-            | crate::evaluator::CompiledCheck::Collect(_) => {
+            | crate::evaluator::CompiledCheck::Collect(_)
+            | crate::evaluator::CompiledCheck::Pattern(_) => {
                 tracing::warn!(
                     rule_id = %rule.rule.id,
                     "fix on non-jq check is not supported yet; skipping rule",
@@ -780,10 +781,10 @@ fn rule_applies_to(
     format_name: &str,
     audit: &mut Audit,
 ) -> bool {
-    if !rule.rule.match_.format.iter().any(|f| f == format_name) {
+    if !rule.rule.match_.takes_format(format_name) {
         return false;
     }
-    if !rule.glob_admits(path) {
+    if !rule.globs.admit(path.as_str()) {
         return false;
     }
     if let Some(filter) = rule.filter_engine.as_ref() {

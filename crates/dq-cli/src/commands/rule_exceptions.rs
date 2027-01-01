@@ -161,10 +161,14 @@ impl<'a> ExceptionCoverage<'a> {
         }
     }
 
-    /// `--doc N` leaves out a document of a file, of which `uses` is what
-    /// [`dq_exec::Evaluator::exceptions_before_documents`] says.
-    pub(crate) fn record_left_out(&mut self, uses: &[Vec<ExceptionUse>]) {
+    /// `--doc N` leaves out a document of a file, of which `reached` and `uses`
+    /// are what the evaluator says before a document is read. A rule on text
+    /// has seen all of the file.
+    pub(crate) fn record_left_out(&mut self, reached: &[RuleReach], uses: &[Vec<ExceptionUse>]) {
         for rule in &mut self.rules {
+            if reached[rule.index] == RuleReach::NoText {
+                continue;
+            }
             for (entry, on_file) in rule.entries.iter_mut().zip(&uses[rule.index]) {
                 entry.unseen |= on_file.path_matched;
             }
@@ -388,7 +392,7 @@ mod tests {
 
         let mut coverage = coverage(&set);
         coverage.record_document(&[Checked], &[false], &[vec![MATCHED]]);
-        coverage.record_left_out(&[vec![MATCHED]]);
+        coverage.record_left_out(&[RuleReach::NoDocument], &[vec![MATCHED]]);
         assert!(unused(&coverage, RequireUsed::Nothing, false).is_empty());
         assert_eq!(unused(&coverage, RequireUsed::All, false), [1]);
     }

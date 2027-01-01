@@ -1055,6 +1055,8 @@ dependencies = [
  "jsonschema",
  "pretty_assertions",
  "rand",
+ "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "serde_norway",

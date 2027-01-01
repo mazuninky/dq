@@ -8,6 +8,25 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+### Added
+
+- Rules on the text of any file: `check.pattern`, a regular expression line by line, with
+  a finding at every match. `absent: true` reports files without a match, `secret: true`
+  keeps what matched out of every report. Files no reader of dq knows, such as `.swift`
+  and `.sh`, can be linted so.
+- `match.glob` takes a list, `match.not` leaves files out, and `match.segments: true` keeps
+  `*` and `?` within a directory, for every kind of rule.
+- An expected violation in a fixture may name its `col`.
+
+### Changed
+
+- `dq test` reads YAML and JSON with positions, so the `line` of a finding is the real
+  one. It was always 1: a fixture that expects `line: 1` for a finding further down has
+  to be corrected.
+- `-F junit` and the test lines of `-F tap` escape control characters and direction
+  controls of a message, as the console does.
+- An error in a rule is reported before a file of an unsupported format.
+
 ## [2026.53.3] - 2026-12-31
 
 ### Added

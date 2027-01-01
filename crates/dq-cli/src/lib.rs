@@ -526,6 +526,7 @@ fn rule_error_fields(err: &dq_exec::ExecError) -> Vec<&str> {
         | X::NoFormat { rule_id }
         | X::InvalidExcept { rule_id, .. }
         | X::InvalidCollect { rule_id, .. }
+        | X::InvalidPattern { rule_id, .. }
         | X::GlobCompile { rule_id, .. }
         | X::FixApply { rule_id, .. }
         | X::CheckMutuallyExclusive { rule_id, .. }

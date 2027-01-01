@@ -1,0 +1,110 @@
+tests:
+  # Paths of one machine.
+  - name: a home directory of macOS
+    input: "see /Users/alice/notes.md here"
+    expected: {violations: [{rule: example.no-local-paths, line: 1, col: 4}]}
+  - name: a home directory of Linux, on the second line
+    input: "ok\nsee /home/bob/.config/x here\n"
+    expected: {violations: [{rule: example.no-local-paths, line: 2, col: 4}]}
+  - name: a file URL
+    input: "see file:///etc/hosts here"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a Windows drive
+    input: 'path = "C:\Users\x"'
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a Windows drive with doubled backslashes
+    input: 'path = "C:\\Users\\x"'
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a Windows drive with forward slashes after it
+    input: "see C:/Users/alice/x here"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a temporary directory
+    input: "see /var/folders/ab/cd/T/x here"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a temporary directory behind private
+    input: "see /private/var/folders/ab/x here"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: an include flag of a compiler
+    input: "cc -I/home/bob/include -c a.c"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: an escape before the path
+    input: '"log:\n/Users/alice/x"'
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a list of directories
+    input: "PATH=/home/bob/bin:x"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a Markdown link
+    input: "[n](/Users/alice/n.md)"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: Markdown emphasis
+    input: "see _/Users/alice/x_ here"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a drive mounted under another system
+    input: "see /mnt/c/Users/alice/x here"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a data volume
+    input: "see /System/Volumes/Data/Users/alice/x here"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a disk with spaces in its name
+    input: "see /Volumes/My Backup Disk/Users/alice/x here"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a home directory below var
+    input: "see /var/home/bob/x here"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a link of an editor
+    input: "vscode://file/Users/alice/a.go"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: a link of a dev server
+    input: "http://localhost:5173/@fs/Users/alice/a.ts"
+    expected: {violations: [{rule: example.no-local-paths}]}
+  - name: two paths on one line
+    input: "cp /home/bob/a /Users/alice/b"
+    expected:
+      violations:
+        - {rule: example.no-local-paths, line: 1, col: 3}
+        - {rule: example.no-local-paths, line: 1, col: 15}
+  - name: a home directory without the slash after it
+    path: src/widgets/run.weird
+    input: "root=/home/bob"
+    expected: {violations: []}
+  - name: the same with the slash after the name
+    path: src/widgets/run.weird
+    input: "root=/home/bob/"
+    expected: {violations: [{rule: example.no-local-paths}]}
+
+  # A part of a URL or of a relative path is no home directory.
+  - name: a page of a site
+    input: "see https://example.invalid/home/page/x here"
+    expected: {violations: []}
+  - name: a relative path
+    input: "see app/home/widgets/a.tsx here"
+    expected: {violations: []}
+  - name: a path from a parent directory
+    input: "see ../home/settings/ here"
+    expected: {violations: []}
+  - name: behind a variable
+    input: "see ${BASE}/home/page/ here"
+    expected: {violations: []}
+  - name: behind a command substitution
+    input: "see $(root)/Users/list/ here"
+    expected: {violations: []}
+  - name: no path at all
+    input: "See docs/guide.md. The interpreter is /usr/bin/env bash."
+    expected: {violations: []}
+  - name: a regular expression
+    input: 'a regex like `\d:\d`'
+    expected: {violations: []}
+
+  # Files where such a path is data.
+  - name: a test of another language, where the path is data
+    path: svc/paths/a_test.go
+    input: 'want := "/Users/alice/x/"'
+    expected: {violations: []}
+  - name: an example document
+    path: docs/examples/a.md
+    input: "see /Users/alice/x/"
+    expected: {violations: []}
+  - name: the same text elsewhere
+    path: docs/a.md
+    input: "see /Users/alice/x/"
+    expected: {violations: [{rule: example.no-local-paths}]}
