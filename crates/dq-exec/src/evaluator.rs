@@ -3,7 +3,7 @@
 //! [`Evaluator::new`] takes one or more [`crate::ruleset::RuleSet`]s and
 //! compiles every rule's `match.filter`, `check.jq`, `loc.pointer`,
 //! `loc.file`, `loc.line` and `except` `where` jq expressions, plus its
-//! `match.glob` and `except` `path` patterns, up-front.
+//! `match.glob`, `match.not`, `check.pattern` and `except` `path` patterns, up-front.
 //! [`Evaluator::evaluate_file`] runs the compiled rules against a pre-parsed
 //! document IR and emits one [`Diagnostic`] per violation no `except` entry
 //! covers.
@@ -13,8 +13,8 @@
 //! For each rule, in declaration order:
 //!
 //! 1. Format match: `format_name` must appear in `match.format`.
-//! 2. Glob match: when `match.glob` is set, the file path must match;
-//!    a leading `./` of either does not count.
+//! 2. Glob match: when `match.glob` is set, the file path must match one of
+//!    it, and none of `match.not`; a leading `./` of either does not count.
 //! 3. Filter match: when `match.filter` is set, run it and require a
 //!    truthy first output (anything non-null / non-`false`).
 //! 4. Check eval: run `check.jq`; each emitted value is one violation.
@@ -26,6 +26,10 @@
 //!
 //! A rule over several files ([`Check::Collect`]) is left out: one document
 //! is only a part of what it checks. [`Evaluator::run_facts`] runs those.
+//!
+//! A rule on text ([`Check::Pattern`]) is left out too: it is about the bytes
+//! of a file, not about a document. [`Evaluator::evaluate_text_reporting`] runs
+//! those, once per file, by the same pipeline without the steps 3 and 5.
 //!
 //! ## Position metadata
 //!
@@ -61,7 +65,6 @@ use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use dq_core::Pointer;
-use globset::GlobMatcher;
 use indexmap::IndexSet;
 
 use crate::composite::{
@@ -72,7 +75,9 @@ use crate::error::{ExecError, Result};
 use crate::exceptions::{
     CompiledException, ExceptionRun, ExceptionUse, SuppressedFinding, compile_exceptions,
 };
+use crate::file_globs::FileGlobs;
 use crate::over_files::{CompiledCollect, RunFacts, compile_collect};
+use crate::pattern::{CompiledPattern, Text, TextViolation};
 use crate::rule::{Check, Rule};
 use crate::ruleset::{RuleSet, RuleSource};
 use crate::schema_check::{
@@ -261,11 +266,14 @@ pub enum RuleReach {
     OverFiles,
     /// The document's format is not in `match.format`.
     OtherFormat,
-    /// `match.glob` does not match the file.
+    /// `match.glob` does not match the file, or `match.not` does.
     GlobMissed,
     /// `match.format` and `match.glob` let the rule through, and no document
     /// was there to go on with ([`Evaluator::reach_before_documents`]).
     NoDocument,
+    /// `match` lets a rule on text through, and there was no text to go on
+    /// with: none was read yet, or the file is binary.
+    NoText,
     /// `match.filter` did not let the document through.
     FilteredOut,
     /// `match.filter`, `check.jq` or, in a composite rule, one of a nested
@@ -436,18 +444,6 @@ pub(crate) fn compile_or_cached(
     Ok(engine)
 }
 
-/// Compile a glob of a rule that is matched against the file under check. The
-/// paths have no leading `./` ([`without_current_dir`]), so the pattern's does
-/// not count either.
-pub(crate) fn compile_glob(pattern: &str, rule_id: &str) -> Result<GlobMatcher> {
-    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-    let glob = globset::Glob::new(pattern).map_err(|err| ExecError::GlobCompile {
-        rule_id: rule_id.to_owned(),
-        source: err,
-    })?;
-    Ok(glob.compile_matcher())
-}
-
 /// Pre-compiled `check` block, dispatched on at evaluate-time.
 ///
 /// Each variant of [`Check`] turns into the matching variant here:
@@ -478,6 +474,8 @@ pub(crate) enum CompiledCheck {
     Composite(Box<CompiledCompositeCheck>),
     /// A check over several files, run by [`RunFacts`].
     Collect(CompiledCollect),
+    /// A check of the text of a file, run by [`Evaluator::evaluate_text`].
+    Pattern(CompiledPattern),
 }
 
 impl std::fmt::Debug for CompiledCheck {
@@ -496,11 +494,12 @@ impl std::fmt::Debug for CompiledCheck {
                 .field("message_prefix", &c.message_prefix)
                 .finish_non_exhaustive(),
             Self::Collect(c) => f.debug_tuple("Collect").field(c).finish(),
+            Self::Pattern(p) => f.debug_tuple("Pattern").field(p).finish(),
         }
     }
 }
 
-/// One rule with all its jq filters and glob matcher pre-compiled.
+/// One rule with all its jq filters and glob matchers pre-compiled.
 ///
 /// Stored behind [`Arc`] in the [`Evaluator`] so cloning the evaluator
 /// (e.g. one clone per rayon worker in a future parallel evaluation
@@ -509,7 +508,7 @@ pub(crate) struct CompiledRule {
     pub(crate) rule: Rule,
     pub(crate) filter_engine: Option<Arc<JqEngine>>,
     pub(crate) check: CompiledCheck,
-    pub(crate) glob_matcher: Option<GlobMatcher>,
+    pub(crate) globs: FileGlobs,
     pub(crate) loc_file_engine: Option<Arc<JqEngine>>,
     pub(crate) loc_line_engine: Option<Arc<JqEngine>>,
     /// Phase 2 of `add-ir-foundation`: pre-compiled `loc.pointer` jq
@@ -548,35 +547,29 @@ impl CompiledRule {
     }
 
     /// The gate that keeps the rule off the file at `path` whatever is in
-    /// it — `match.format`, then `match.glob` — or `None` when both let it
-    /// through. A rule over several files stops here, whatever the file is.
+    /// it — `match.format`, then `match.glob` and `match.not` — or `None` when
+    /// they let it through. A rule over several files stops here, whatever the file is.
     fn closed_to_file(&self, path: &Utf8Path, format_name: &str) -> Option<RuleReach> {
         if matches!(self.check, CompiledCheck::Collect(_)) {
             Some(RuleReach::OverFiles)
-        } else if !self.rule.match_.format.iter().any(|f| f == format_name) {
+        } else if !self.rule.match_.takes_format(format_name) {
             Some(RuleReach::OtherFormat)
-        } else if !self.glob_admits(path) {
+        } else if !self.globs.admit(path.as_str()) {
             Some(RuleReach::GlobMissed)
         } else {
             None
         }
     }
 
-    /// Whether `match.glob` lets the rule run on the file at `path`; a rule
-    /// without a glob runs on any file. `./k8s/a.yaml` and `k8s/a.yaml` name
-    /// one file, so a leading `./` does not count.
-    pub(crate) fn glob_admits(&self, path: &Utf8Path) -> bool {
-        self.glob_matcher
-            .as_ref()
-            .is_none_or(|matcher| matcher.is_match(without_current_dir(path.as_str())))
+    /// How far the rule gets on the file at `path` before anything of it is
+    /// read: the gate that is closed, or what the rule needs to go on.
+    fn reach_before_reading(&self, path: &Utf8Path, format_name: &str) -> RuleReach {
+        self.closed_to_file(path, format_name)
+            .unwrap_or(match self.check {
+                CompiledCheck::Pattern(_) => RuleReach::NoText,
+                _ => RuleReach::NoDocument,
+            })
     }
-}
-
-/// `path` without a leading `./` (`.\` too, where that is a separator).
-pub(crate) fn without_current_dir(path: &str) -> &str {
-    path.strip_prefix('.')
-        .and_then(|rest| rest.strip_prefix(std::path::is_separator))
-        .unwrap_or(path)
 }
 
 impl std::fmt::Debug for CompiledRule {
@@ -585,7 +578,7 @@ impl std::fmt::Debug for CompiledRule {
             .field("rule_id", &self.rule.id)
             .field("check", &self.check)
             .field("has_filter", &self.filter_engine.is_some())
-            .field("has_glob", &self.glob_matcher.is_some())
+            .field("globs", &self.globs)
             .field("has_loc_pointer", &self.loc_pointer_engine.is_some())
             .field("has_loc_file", &self.loc_file_engine.is_some())
             .field("has_loc_line", &self.loc_line_engine.is_some())
@@ -601,7 +594,8 @@ impl Evaluator {
     ///
     /// On any compile failure (jq compile error in `match.filter`,
     /// `check.jq`, `loc.file`, `loc.line`, or an `except` entry's `where`; or
-    /// glob parse error in `match.glob` or an entry's `path`), returns the
+    /// glob parse error in `match.glob`, `match.not` or an entry's `path`; or
+    /// regex parse error in `check.pattern`), returns the
     /// corresponding [`ExecError`] tagged with
     /// the offending rule id so the CLI can point the user at the rule.
     ///
@@ -610,8 +604,10 @@ impl Evaluator {
     /// Each in an [`ExecError::InRuleFile`] for a rule that has a file:
     ///
     /// - [`ExecError::RuleCompile`] when a jq expression fails to compile.
-    /// - [`ExecError::GlobCompile`] when a `match.glob` or `except` `path`
-    ///   pattern fails to compile.
+    /// - [`ExecError::GlobCompile`] when a `match.glob`, `match.not` or
+    ///   `except` `path` pattern fails to compile.
+    /// - [`ExecError::InvalidPattern`] when a `check.pattern` fails to compile
+    ///   or can match no text.
     pub fn new(rulesets: Vec<RuleSet>) -> Result<Self> {
         let mut compiled = Vec::new();
         // Per-invocation jq compile cache. Lives only for the duration
@@ -721,9 +717,10 @@ impl Evaluator {
         RunFacts::new(&self.rules)
     }
 
-    /// How far each rule gets on the file at `path` before a document of it
-    /// is read, in the order of [`Evaluator::rules`]:
-    /// [`RuleReach::NoDocument`] where format and glob let the rule through.
+    /// How far each rule gets on the file at `path` before anything of it is
+    /// read, in the order of [`Evaluator::rules`]:
+    /// [`RuleReach::NoDocument`] where format and globs let the rule through,
+    /// and [`RuleReach::NoText`] for a rule on text.
     /// It is all there is to say of a file that does not parse, or no
     /// document of which is evaluated; of any other, every evaluation says it
     /// too ([`Evaluation::reached`]).
@@ -731,10 +728,7 @@ impl Evaluator {
     pub fn reach_before_documents(&self, path: &Utf8Path, format_name: &str) -> Vec<RuleReach> {
         self.rules
             .iter()
-            .map(|rule| {
-                rule.closed_to_file(path, format_name)
-                    .unwrap_or(RuleReach::NoDocument)
-            })
+            .map(|rule| rule.reach_before_reading(path, format_name))
             .collect()
     }
 
@@ -791,7 +785,7 @@ impl Evaluator {
     /// `except` entry is matched against.
     fn evaluate_into(
         &self,
-        mut evaluation: Evaluation,
+        evaluation: Evaluation,
         path: &Utf8Path,
         except_path: Option<&Utf8Path>,
         ir: &dq_core::Ir<'_>,
@@ -802,19 +796,75 @@ impl Evaluator {
         // [`crate::schema_value`]); the `Ir` also gives the per-rule
         // helpers [`dq_core::Ir::line_col_for`] for `loc.pointer`
         // resolution.
-        for rule in &self.rules {
-            let mut exceptions = ExceptionRun::new(rule, except_path);
-            let found_before = evaluation.diagnostics.len();
-            let reach = evaluate_one_rule_at_depth(
+        self.each_rule_into(evaluation, except_path, |rule, exceptions, out| {
+            evaluate_one_rule_at_depth(
                 rule,
                 path,
                 ir,
                 format_name,
                 0,
                 self.max_extract_depth,
-                &mut exceptions,
-                &mut evaluation,
-            );
+                exceptions,
+                out,
+            )
+        })
+    }
+
+    /// Run every rule on text ([`Check::Pattern`]) against `text`, the whole
+    /// file at `path`, and report as [`Evaluator::evaluate_reporting`] does for
+    /// a document. `format_name` is the name of its format, or empty for a file
+    /// of none dq knows. Every other rule gets as far as
+    /// [`Evaluator::reach_before_documents`] says, so this and the evaluations
+    /// of the documents of a file count as those of two documents do.
+    #[must_use]
+    pub fn evaluate_text_reporting(
+        &self,
+        path: &Utf8Path,
+        text: &[u8],
+        format_name: &str,
+    ) -> Evaluation {
+        let evaluation = Evaluation::logging(LoggedRuleErrors::Recovered);
+        self.evaluate_text(evaluation, path, Some(path), text, format_name)
+    }
+
+    /// Run every rule on text into `evaluation`. `except_path` is what the
+    /// `path` of an `except` entry is matched against.
+    pub(crate) fn evaluate_text(
+        &self,
+        evaluation: Evaluation,
+        path: &Utf8Path,
+        except_path: Option<&Utf8Path>,
+        text: &[u8],
+        format_name: &str,
+    ) -> Evaluation {
+        let text = Text::of(text);
+        self.each_rule_into(evaluation, except_path, |rule, exceptions, out| {
+            let reach = rule.reach_before_reading(path, format_name);
+            match (&rule.check, reach, &text) {
+                (CompiledCheck::Pattern(pattern), RuleReach::NoText, Some(text)) => {
+                    for violation in pattern.violations(text) {
+                        let diagnostic = text_diagnostic(rule, path, pattern, &violation);
+                        out.record_finding(diagnostic, Some(&violation.value), exceptions);
+                    }
+                    RuleReach::Checked
+                }
+                _ => reach,
+            }
+        })
+    }
+
+    /// Run `evaluate` for every rule and note in `evaluation` what it found and
+    /// how far the rule got, which `evaluate` returns.
+    fn each_rule_into(
+        &self,
+        mut evaluation: Evaluation,
+        except_path: Option<&Utf8Path>,
+        mut evaluate: impl FnMut(&CompiledRule, &mut ExceptionRun<'_>, &mut Evaluation) -> RuleReach,
+    ) -> Evaluation {
+        for rule in &self.rules {
+            let mut exceptions = ExceptionRun::new(rule, except_path);
+            let found_before = evaluation.diagnostics.len();
+            let reach = evaluate(rule, &mut exceptions, &mut evaluation);
             evaluation.partial.push(
                 exceptions.partial()
                     || matches!(reach, RuleReach::Raised | RuleReach::ExtractFailed),
@@ -882,10 +932,7 @@ pub(crate) fn compile_rule_to_depth(
         None => None,
     };
     let check = compile_check(&rule, source, current_depth, max_depth, cache)?;
-    let glob_matcher = match rule.match_.glob.as_deref() {
-        Some(pattern) => Some(compile_glob(pattern, &rule.id)?),
-        None => None,
-    };
+    let globs = FileGlobs::compile(&rule.match_, &rule.id)?;
     let (loc_pointer_engine, loc_file_engine, loc_line_engine) = match rule.loc.as_ref() {
         Some(loc) => {
             let pointer = match loc.pointer.as_deref() {
@@ -922,7 +969,7 @@ pub(crate) fn compile_rule_to_depth(
         rule,
         filter_engine,
         check,
-        glob_matcher,
+        globs,
         loc_pointer_engine,
         loc_file_engine,
         loc_line_engine,
@@ -1024,6 +1071,15 @@ fn compile_check(
             let compiled = compile_collect(&rule.id, sources, jq, message, cache)?;
             Ok(CompiledCheck::Collect(compiled))
         }
+        Check::Pattern {
+            pattern,
+            absent,
+            secret,
+            message,
+        } => {
+            let compiled = CompiledPattern::compile(&rule.id, pattern, *absent, *secret, message)?;
+            Ok(CompiledCheck::Pattern(compiled))
+        }
     }
 }
 
@@ -1103,6 +1159,8 @@ pub(crate) fn evaluate_one_rule_at_depth(
         ),
         // `closed_to_file` has returned already.
         CompiledCheck::Collect(_) => RuleReach::OverFiles,
+        // A document is not the text of the file.
+        CompiledCheck::Pattern(_) => RuleReach::NoText,
     }
 }
 
@@ -1152,6 +1210,26 @@ fn build_jq_diagnostic(
         span: None,
         references: rule.rule.references.clone(),
         fix: rule.rule.fix.clone(),
+    }
+}
+
+/// The finding of `rule` on text at `violation` in the file at `path`.
+fn text_diagnostic(
+    rule: &CompiledRule,
+    path: &Utf8Path,
+    pattern: &CompiledPattern,
+    violation: &TextViolation,
+) -> Diagnostic {
+    Diagnostic {
+        rule_id: rule.rule.id.clone(),
+        severity: rule.rule.severity,
+        message: pattern.message_of(violation),
+        file: Some(path.to_path_buf()),
+        line: violation.line,
+        col: violation.col,
+        span: None,
+        references: rule.rule.references.clone(),
+        fix: None,
     }
 }
 
@@ -1870,11 +1948,7 @@ check:
                  check: {{ jq: '.', message: m }}\n"
             ));
             let rule = &evaluator.rules[0];
-            assert_eq!(
-                rule.glob_admits(Utf8Path::new(path)),
-                admits,
-                "{glob} {path}"
-            );
+            assert_eq!(rule.globs.admit(path), admits, "{glob} {path}");
         }
     }
 
@@ -2641,5 +2715,36 @@ loc:
             eval.reach_before_documents(&path, "yaml")[..3],
             [OtherFormat, GlobMissed, RuleReach::NoDocument]
         );
+    }
+
+    #[test]
+    fn a_text_and_its_document_are_two_parts_of_one_file() {
+        use RuleReach::{Checked, GlobMissed, NoDocument, NoText};
+        let eval = evaluator_from_yaml(
+            "{id: t.data, description: d, severity: error, match: {format: yaml}, \
+              check: {jq: ., message: data}}\n---\n\
+             {id: t.text, description: d, severity: error, check: {pattern: 'x+', message: text}, \
+              except: [{where: '.match == \"xx\"', reason: r}]}\n---\n\
+             {id: t.other, description: d, severity: error, match: {glob: b}, \
+              check: {pattern: x, message: m}}",
+        );
+        let path = Utf8Path::new("a.yaml");
+        let before = [NoDocument, NoText, GlobMissed];
+        assert_eq!(eval.reach_before_documents(path, "yaml"), before);
+
+        let text = eval.evaluate_text_reporting(path, b"x xx\n", "yaml");
+        assert_eq!(text.reached, [NoDocument, Checked, GlobMissed]);
+        assert_eq!(text.found, [0, 1, 0]);
+        assert_eq!(text.diagnostics[0].message, "text");
+        assert_eq!(text.suppressed[0].diagnostic.col, 3);
+        assert!(text.exceptions[1][0].covered);
+
+        let document = eval.evaluate(path, &ir_for_test(&json!(1), "yaml").to_borrowed(), "yaml");
+        assert_eq!(document.reached, [Checked, NoText, GlobMissed]);
+        assert_eq!(document.found, [1, 0, 0]);
+
+        let binary = eval.evaluate_text_reporting(path, b"x\0", "yaml");
+        assert_eq!(binary.reached, before);
+        assert!(binary.diagnostics.is_empty());
     }
 }

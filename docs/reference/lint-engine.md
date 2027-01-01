@@ -62,8 +62,9 @@ linted as they are, ignored by git or not.
   `match.glob`, `except` and the report. `.dq/rules` is the one at the root.
 - **A file is opened only when a rule asks for it**, by format and glob. One that is
   asked for and does not parse is a finding and exit 3; a file no rule wants may be
-  broken. Files of a format dq does not know are passed over, and so are symbolic
-  links, submodules and repositories inside this one. Files a sparse checkout leaves out are not checked, and a
+  broken. Files of a format dq does not know and symbolic links are checked by [rules
+  on text](rule-checks.md#text-pattern) only. Submodules and repositories inside this
+  one are passed over. Files a sparse checkout leaves out are not checked, and a
   warning says how many; a rule over several files still gathers from them.
 - **`--staged` reads the index, never the disk**: a file staged in part is checked as it
   will be committed. That includes the temporary index of `git commit -- PATH` in a
@@ -150,9 +151,11 @@ description: |                   # required; shown by `dq explain`
   Debug and nightly images must not reach the cluster.
 severity: error                  # required; error | warn | info
 match:                           # required, but for a rule over several files
-  format: yaml                   # required; a format name or a list: [yaml, json]
+  format: yaml                   # required, but for a rule on text; a format name or a list: [yaml, json]
   filter: '.kind == "Pod"'       # optional jq; the rule applies when the first output is truthy
-  glob: 'k8s/**/*.yaml'          # optional; matched against the path as the run names it
+  glob: 'k8s/**/*.yaml'          # optional; a glob or a list; matched against the path as the run names it
+  not: 'k8s/dev/**'              # optional; a glob or a list: files left out
+  segments: true                 # optional; `*` and `?` in both do not cross a `/`
 check:                           # required; exactly one kind, see rule-checks.md
   jq: '.spec.containers[]? | select(.image | test("debug|nightly"))'
   message: "container '{{ .name }}' uses {{ .image }}"
@@ -174,14 +177,21 @@ All jq strings
 (`filter`, `check.jq`, `extract`, `loc.*`, `fix.*`, `except.where`) and the globs
 are compiled once when the evaluator is built; a compile error names the rule (exit 3).
 
+In `glob` and `not`, `*` and `?` cross a `/`: `a/*.yaml` takes `a/b/c.yaml` too. With
+`segments: true` they stay within a directory, as in the globs of the command line, and
+`**` is the one that crosses. The setting belongs to the rule, so that it means the same in
+`lint`, `check` and `test`. All three work in every `match`, those of `collect` and of a nested
+rule included.
+
 ## Evaluation
 
 `Evaluator::evaluate_file(path, &Ir, format_name) -> Vec<Diagnostic>` runs
 every rule in declaration order:
 
-1. **Format**: skip unless the file's format is in `match.format`.
+1. **Format**: skip unless the file's format is in `match.format` (if set; only a rule
+   on text may leave it out).
 2. **Glob**: skip unless `match.glob` (if set) matches the path the run was
-   given. A leading `./` of either does not count: `./k8s/a.yaml` and
+   given, and when `match.not` does. A leading `./` of either does not count: `./k8s/a.yaml` and
    `k8s/a.yaml` are one file.
 3. **Filter**: run `match.filter` (if set); skip when there is no output or
    the first output is `false` or `null`.
@@ -463,6 +473,7 @@ tests:
           message_contains: "uses :latest"   # optional
           # message_equals: "…"              # optional
           # line: 3                          # optional
+          # col: 14                          # optional
   - name: pinned tag is fine
     input: "kind: Pod\nspec: { containers: [ { image: app:1.2 } ] }\n"
     expected:
@@ -475,10 +486,8 @@ when every expected violation matches an actual diagnostic (same rule id,
 and `message_contains` / `message_equals` / `line` when given) and no actual
 diagnostic is left unmatched and no rule raised a jq runtime error on the
 input. `input` is read by the format's reader as a file would be, so a
-`line` resolved through `loc.pointer` is the one `dq lint` reports where
-that reader records positions (Dockerfile, HCL); the YAML and JSON readers it
-uses do not, and such a line stays 1 in a fixture even though `dq lint`
-reports the real one. Failures print the missing and the extra diagnostics
+`line` or `col` resolved through `loc.pointer` is the one `dq lint` reports where
+that reader records positions. For a rule on text `input` is the text itself. Failures print the missing and the extra diagnostics
 and each rule error as `raised: rule=<id> <field>: <jq error>` (a `raised`
 list in `-F json` and `-F tap`), so a fixture case catches a rule that
 raises even when it expects no violation.
@@ -517,8 +526,8 @@ The input is read as `format`, any format dq reads; without it, as the format th
 `path` implies; else as the first of the rule's `match.format`. A case that would pass
 without testing anything is an error (`ERROR`):
 
-- it has no `path`, and a rule that takes its format has a `match.glob`, its own
-  or a nested rule's;
+- it has no `path`, and a rule that takes its format has a `match.glob` or `match.not`,
+  its own or a nested rule's;
 - it has a `path`, and no rule of the file takes its format;
 - it has neither `path` nor `files`, and a rule of the file is one over several files;
 - a source of such a rule got none of the case's `files`.

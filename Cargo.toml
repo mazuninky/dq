@@ -73,8 +73,12 @@ jsonpath-rust = "1.0"
 toon-format = { version = "0.7", default-features = false }
 
 # Regex — used by dq-core's template_guard to detect Helm/Go-template
-# expressions before they reach the YAML/JSON parser.
+# expressions before they reach the YAML/JSON parser, and by dq-exec for the
+# rules on text.
 regex = "1"
+# The parser inside `regex`, in the version it uses: says what the pattern of a
+# rule on text can match, which `regex` does not tell.
+regex-syntax = "0.8"
 # Look-around and back-references for `dq jq`.
 fancy-regex = { version = "0.20.2", features = ["leftmost_longest"] }
 

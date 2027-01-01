@@ -1,0 +1,57 @@
+tests:
+  - name: visible text, Cyrillic and an emoji with one selector
+    path: notes/a.md
+    input: "# Notes\n\nPlain text, \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430, and a sign: \u26A0\uFE0F.\n"
+    expected: {violations: []}
+  - name: a zero width space
+    path: a.md
+    input: "text \u200B text"
+    expected: {violations: [{rule: example.no-invisible-chars, line: 1, col: 6}]}
+  - name: a right to left override
+    path: a.md
+    input: "text \u202E text"
+    expected: {violations: [{rule: example.no-invisible-chars}]}
+  - name: a direction isolate
+    path: a.md
+    input: "text \u2066 text"
+    expected: {violations: [{rule: example.no-invisible-chars}]}
+  - name: an Arabic letter mark
+    path: a.md
+    input: "text \u061C text"
+    expected: {violations: [{rule: example.no-invisible-chars}]}
+  - name: a filler
+    path: a.md
+    input: "text \u3164 text"
+    expected: {violations: [{rule: example.no-invisible-chars}]}
+  - name: a byte order mark
+    path: a.md
+    input: "text \uFEFF text"
+    expected: {violations: [{rule: example.no-invisible-chars}]}
+  - name: a byte order mark at the start of the file
+    path: a.md
+    input: "\uFEFF# Title"
+    expected: {violations: [{rule: example.no-invisible-chars, line: 1, col: 1}]}
+  - name: a tag
+    path: a.md
+    input: "text \U000E0041 text"
+    expected: {violations: [{rule: example.no-invisible-chars}]}
+  - name: a variation selector
+    path: a.md
+    input: "text \uFE00 text"
+    expected: {violations: [{rule: example.no-invisible-chars}]}
+  - name: two selectors in a row
+    path: a.md
+    input: "text \u26A0\uFE0F\uFE0F text"
+    expected: {violations: [{rule: example.no-invisible-chars}]}
+  - name: in a nested file with a name in Cyrillic, on the second line
+    path: "docs/deep/\u043F\u0440\u0430\u0432\u0438\u043B\u043E.md"
+    input: "a\nb\u00ADc\n"
+    expected: {violations: [{rule: example.no-invisible-chars, line: 2, col: 2}]}
+  - name: a file the rule does not take
+    path: notes/a.txt
+    input: "a\u200Bb"
+    expected: {violations: []}
+  - name: a vendored file
+    path: vendor/a.md
+    input: "a\u200Bb"
+    expected: {violations: []}

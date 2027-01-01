@@ -33,3 +33,5 @@ mod reports;
 mod rule_files;
 #[path = "lint_repository/staged.rs"]
 mod staged;
+#[path = "lint_repository/text_rules.rs"]
+mod text_rules;

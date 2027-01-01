@@ -49,6 +49,7 @@
 use std::io::Write;
 
 use crate::error::InvalidInput;
+use crate::output::console::escaped_char;
 use crate::output::{Reporter, diagnostic_path};
 
 /// The name of the one `<testsuite>`.
@@ -183,7 +184,7 @@ fn escape_attribute(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
+            _ => push_plain(&mut out, ch),
         }
     }
     out
@@ -198,10 +199,26 @@ fn escape_text(s: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
+            _ => push_plain(&mut out, ch),
         }
     }
     out
+}
+
+/// Append `ch`, which is no markup. XML has no way to write most control
+/// characters, nor U+FFFE and U+FFFF, and a terminal obeys what reorders or
+/// breaks a line: they are shown as on the console. A reader takes a bare
+/// carriage return for a line break, so it is a reference.
+fn push_plain(out: &mut String, ch: char) {
+    match ch {
+        '\r' => out.push_str("&#13;"),
+        '\n' | '\t' => out.push(ch),
+        '\u{fffe}' | '\u{ffff}' => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
+        _ => match escaped_char(ch) {
+            Some(escape) => out.push_str(&escape),
+            None => out.push(ch),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +234,16 @@ mod tests {
             .report(&input, &mut buf)
             .expect("JunitReporter::report must succeed");
         String::from_utf8(buf).expect("JUnit output must be valid UTF-8")
+    }
+
+    #[test]
+    fn control_characters_are_shown_and_line_breaks_kept() {
+        let text = "a\u{1b}[31m\u{9b}\r\n\té";
+        assert_eq!(escape_text(text), "a\\x1b[31m\\x9b&#13;\n\té");
+        assert_eq!(escape_attribute(text), escape_text(text));
+        let text = "a\u{202e}\u{2028}\u{fffe}\u{ffff}\u{fffd}";
+        assert_eq!(escape_text(text), "a\\u202e\\u2028\\ufffe\\uffff\u{fffd}");
+        assert_eq!(escape_attribute(text), escape_text(text));
     }
 
     #[test]

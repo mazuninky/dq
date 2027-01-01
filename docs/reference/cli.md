@@ -264,9 +264,10 @@ lines, the `--- a/<path>` / `+++ b/<path>` header of `--diff`, the fields of
 a log line on stderr, the `test` runner's fixture paths, case names and
 diagnostics (console and TAP), and `explain`'s rule id, description and
 references. Each prints control characters as `\xNN` and the direction
-controls as `\uNNNN`, as `console` does. The lines of a `--diff` are the
-file's text, as they are. The escaping is the terminal's: machine-readable output (`-F json`,
-`yaml`, `sarif`, `junit`, TAP's YAML blocks) carries a message as it is, a
+controls as `\uNNNN`, as `console` does, and so do the messages of `-F junit` and the
+test lines of `-F tap`. The lines of a `--diff` are the
+file's text, as they are. The escaping is the terminal's: other machine-readable output
+(`-F json`, `yaml`, `sarif`, TAP's YAML blocks) carries a message as it is, a
 line break as a line break in its string (`dq test -F json` on a rule whose
 id holds one). A path error names the
 pointer, the deepest prefix that exists and up to three close sibling keys:

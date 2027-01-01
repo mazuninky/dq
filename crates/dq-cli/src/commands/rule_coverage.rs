@@ -77,31 +77,24 @@ impl RequireUsed {
     }
 }
 
-/// How far each rule got on one file: the furthest over its documents.
-#[derive(Debug, Default)]
+/// How far each rule got on one file: the furthest over its text and its
+/// documents.
+#[derive(Debug)]
 pub(crate) struct FileReach(Vec<RuleReach>);
 
 impl FileReach {
-    /// A file no document of which was evaluated, with what
-    /// [`dq_exec::Evaluator::reach_before_documents`] says of it.
+    /// A file no document of which was evaluated yet, with what
+    /// [`dq_exec::Evaluator::reach_before_documents`] says of it, or the
+    /// evaluation of its text.
     pub(crate) fn before_documents(reached: Vec<RuleReach>) -> Self {
         Self(reached)
     }
 
     /// Add what the rules `reached` on one document of the file.
     pub(crate) fn add_document(&mut self, reached: Vec<RuleReach>) {
-        if self.0.is_empty() {
-            self.0 = reached;
-            return;
-        }
         for (furthest, reach) in self.0.iter_mut().zip(reached) {
             *furthest = (*furthest).max(reach);
         }
-    }
-
-    /// Whether no document was added (or there is no rule).
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 }
 
@@ -255,17 +248,33 @@ impl Tally<'_> {
 /// What to say of `match_`, a gate of which closed on `count` files; `None`
 /// when `reach` is past them.
 fn gate_reason(match_: &RuleMatch, reach: RuleReach, count: usize) -> Option<String> {
+    // A rule on text may be for files of any format.
+    let files = if match_.format.is_empty() {
+        format!("{count} file(s)")
+    } else {
+        format!("{count} file(s) of its format")
+    };
     Some(match reach {
         RuleReach::OtherFormat => format!(
             "none of the {count} file(s) is of its format ({})",
             match_.format.join(", ")
         ),
-        RuleReach::GlobMissed => format!(
-            "match.glob '{}' matched none of the {count} file(s) of its format",
-            match_.glob.as_deref().unwrap_or_default()
-        ),
+        RuleReach::GlobMissed => {
+            let glob = match_.glob.join("', '");
+            let not = match_.not.join("', '");
+            match (match_.glob.is_empty(), match_.not.is_empty()) {
+                (_, true) => format!("match.glob '{glob}' matched none of the {files}"),
+                (true, false) => format!("match.not '{not}' left out all of the {files}"),
+                (false, false) => format!(
+                    "match.glob '{glob}' and match.not '{not}' let none of the {files} through"
+                ),
+            }
+        }
         RuleReach::NoDocument => {
             format!("the {count} file(s) of its format and glob hold no document to check")
+        }
+        RuleReach::NoText => {
+            format!("the {count} file(s) it is for are binary, which a pattern passes over")
         }
         RuleReach::FilteredOut => {
             format!("match.filter let none of {count} file(s) through")
@@ -329,6 +338,16 @@ impl<'a> RuleCoverage<'a> {
                         *counted = reach;
                     }
                 }
+            }
+        }
+    }
+
+    /// Count a symbolic link of a repository, each of which is listed
+    /// once: to a rule on text it is a file, and to any other nothing.
+    pub(crate) fn record_link(&mut self, reach: &FileReach) {
+        for (tally, reach) in self.rules.iter_mut().zip(&reach.0) {
+            if matches!(tally.rule.check, Check::Pattern { .. }) {
+                tally.count(*reach);
             }
         }
     }
@@ -513,8 +532,8 @@ mod tests {
     fn covered<'a>(set: &'a RuleSet, files: &[&[RuleReach]]) -> RuleCoverage<'a> {
         let mut coverage = RuleCoverage::new(set.rules.iter(), [set.source.clone()]);
         for (index, documents) in files.iter().enumerate() {
-            let mut reach = FileReach::default();
-            for document in *documents {
+            let mut reach = FileReach::before_documents(vec![documents[0]]);
+            for document in &documents[1..] {
                 reach.add_document(vec![*document]);
             }
             coverage.record(Utf8Path::new(&format!("{index}.yaml")), reach);
@@ -594,6 +613,66 @@ mod tests {
                 Some(format!("rule 't.r' checked no file: {reason}"))
             );
         }
+    }
+
+    #[test]
+    fn the_message_of_a_rule_on_text_names_the_globs_it_has() {
+        use RuleReach::{GlobMissed, NoText};
+        let message_of = |match_: &str, reach: RuleReach| {
+            let yaml = format!(
+                "{{id: t.r, description: d, severity: error, match: {{{match_}}}, \
+                 check: {{pattern: x, message: m}}}}"
+            );
+            let set = RuleSet::from_str(&yaml, RuleSource::Inline).expect("rule");
+            message(&covered(&set, &[&[reach]]), false)
+        };
+        let yaml = "format: yaml, glob: a";
+        for (match_, reach, reason) in [
+            (
+                "glob: [a, b]",
+                GlobMissed,
+                "match.glob 'a', 'b' matched none of the 1 file(s)",
+            ),
+            (
+                yaml,
+                GlobMissed,
+                "match.glob 'a' matched none of the 1 file(s) of its format",
+            ),
+            (
+                "not: a",
+                GlobMissed,
+                "match.not 'a' left out all of the 1 file(s)",
+            ),
+            (
+                "glob: a, not: [b, c]",
+                GlobMissed,
+                "match.glob 'a' and match.not 'b', 'c' let none of the 1 file(s) through",
+            ),
+            (
+                yaml,
+                NoText,
+                "the 1 file(s) it is for are binary, which a pattern passes over",
+            ),
+        ] {
+            let expected = format!("rule 't.r' checked no file: {reason}");
+            assert_eq!(message_of(match_, reach), Some(expected), "{match_}");
+        }
+    }
+
+    #[test]
+    fn a_link_counts_for_a_rule_on_text_alone() {
+        let yaml = "id: t.data\ndescription: d\nseverity: error\nmatch: {format: yaml}\n\
+                    check: {jq: empty, message: m}\n---\n\
+                    id: t.text\ndescription: d\nseverity: error\n\
+                    check: {pattern: x, message: m}\n";
+        let set = RuleSet::from_str(yaml, RuleSource::Inline).expect("rules");
+        let sources = [RuleSource::Inline, RuleSource::Inline];
+        let mut coverage = RuleCoverage::new(set.rules.iter(), sources);
+        let reach = vec![RuleReach::OtherFormat, RuleReach::Checked];
+        coverage.record_link(&FileReach::before_documents(reach));
+
+        assert!(coverage.rules[0].files.is_empty());
+        assert_eq!(coverage.rules[1].checked(), 1);
     }
 
     #[test]

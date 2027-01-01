@@ -20,6 +20,8 @@ pub mod error;
 pub mod evaluator;
 /// Which findings the `except` entries of a rule accept.
 pub(crate) mod exceptions;
+/// Which files `match.glob` and `match.not` take.
+pub(crate) mod file_globs;
 /// M10 autofix runtime — `Fixer::apply` runs every applicable rule's
 /// `fix.jq` against a document.
 pub mod fixer;
@@ -28,6 +30,8 @@ pub mod loader;
 /// Rules over several files — `RunFacts` gathers their facts file by file and
 /// runs their checks once.
 pub mod over_files;
+/// Rules on text — `check.pattern`, matched line by line.
+pub(crate) mod pattern;
 /// Parsed rule schema — `Rule`, `RuleMatch`, [`Check`], `RuleLoc`.
 pub mod rule;
 /// The files of a rule directory — the walk, and rule or fixture by name.

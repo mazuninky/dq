@@ -15,9 +15,9 @@ use globset::GlobMatcher;
 use crate::diagnostic::Diagnostic;
 use crate::error::{ExecError, Result};
 use crate::evaluator::{
-    CompiledRule, JqCache, RuleError, RuleErrorStage, compile_glob, compile_or_cached, is_truthy,
-    without_current_dir,
+    CompiledRule, JqCache, RuleError, RuleErrorStage, compile_or_cached, is_truthy,
 };
+use crate::file_globs::{compile_glob, without_current_dir};
 use crate::rule::{Rule, RuleException};
 
 /// A finding an `except` entry of its rule covers.
@@ -73,7 +73,7 @@ fn compile_exception(
     cache: &mut JqCache,
 ) -> Result<CompiledException> {
     let path = match entry.path.as_deref() {
-        Some(pattern) => Some(compile_glob(pattern, rule_id)?),
+        Some(pattern) => Some(compile_glob(pattern, false, rule_id)?),
         None => None,
     };
     let where_engine = match entry.where_.as_deref() {

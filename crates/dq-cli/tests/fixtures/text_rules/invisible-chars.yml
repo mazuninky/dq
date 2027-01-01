@@ -1,0 +1,13 @@
+id: example.no-invisible-chars
+description: A character that a review does not show.
+severity: error
+match:
+  glob: ['**/*.md']
+  not: ['vendor/**']
+check:
+  # Zero width and direction marks, separators, embeddings and isolates, the
+  # byte order mark, soft hyphen, invisible joiners and fillers, tags and
+  # variation selectors. One selector U+FE0E or U+FE0F is how an emoji is
+  # written; two in a row are not.
+  pattern: '[\x{200B}-\x{200F}\x{2028}-\x{202E}\x{2060}-\x{2069}\x{061C}\x{034F}\x{115F}\x{1160}\x{3164}\x{FFA0}\x{FEFF}\x{00AD}\x{180E}\x{FE00}-\x{FE0D}\x{E0000}-\x{E007F}\x{E0100}-\x{E01EF}]|[\x{FE0E}\x{FE0F}]{2,}'
+  message: "an invisible character"

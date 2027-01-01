@@ -569,3 +569,18 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **Paths are from the root**, wherever dq is started, so that a glob and an exception mean the same for everybody.
 
 **Deferred or left out.** `dq fix` and `dq validate` over a repository; rule files from the index; suppressing in the file; reporting new findings only.
+
+## 2027-01-01 — Rules on the text of any file (`pattern`)
+
+**What it did.** A rule may look for a regular expression in the lines of any file. `match` takes lists of globs, `not` and `segments`. Behaviour: [reference/rule-checks.md](reference/rule-checks.md#text-pattern), [reference/lint-engine.md](reference/lint-engine.md#rule-files).
+
+**Decisions and reasons**
+
+- **Line by line, as grep works.** A finding has one line to stand on, and a class such as `[^"]` cannot run through the rest of the file. What needs several lines needs a reader of the format or a program.
+- **The `regex` crate, not the engine of `dq jq`.** It does not backtrack, so a search takes time linear in the line whatever the pattern; all matches of a line may take its square, which shows on lines of a megabyte only. Look-around is the price.
+- **No format needed**, and no parsing for such a rule: what these rules are for is source code, scripts and broken or templated files.
+- **A pattern that can only match nothing is an error**, and so is one with a line break in it or an anchor in the wrong place: each would report "clean" for ever. For the same reason a pattern that names `\r` sees the one before the line break: `\r$` is how people look for CRLF. `regex-syntax`, which `regex` is built on, tells it from the parsed pattern.
+- **`secret` is a property of the rule**, not of the report: a value that must not be printed must not be printed in any format or log.
+- **`segments` belongs to the rule, not to `.dq/config.yaml`.** `dq check` and `dq test` do not read the config, and one rule must not mean two things. `*` goes on crossing `/` by default, as existing rules count on it.
+
+**Deferred or left out.** Looking at code without comments and strings; matches over several lines; such a rule inside a composite one.

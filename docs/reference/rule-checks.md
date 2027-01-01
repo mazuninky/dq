@@ -1,6 +1,6 @@
-# Check kinds: jq, JSON Schema, composite, several files
+# Check kinds: jq, JSON Schema, composite, several files, text
 
-A rule's `check:` holds exactly one of five kinds. The shape is decided when
+A rule's `check:` holds exactly one of six kinds. The shape is decided when
 the rule loads:
 
 | Kind | Fields | Message |
@@ -10,6 +10,7 @@ the rule loads:
 | schema file | `schema_file`, optional `message` prefix | generated from the validator |
 | composite | `extract`, `nested`, `message` (required) | `<outer message>: <inner message>` |
 | several files | `collect`, `jq`, `message` (required) | the template, per violation |
+| text | `pattern`, `message` (required), optional `absent`, `secret` | the template, per match |
 
 Load-time errors (exit 3): more than one kind → `check_mutually_exclusive`
 (naming the fields present); none → `check_missing`; `extract` without
@@ -285,3 +286,50 @@ the formats of all its sources. `collect` cannot be nested in a composite rule. 
 fixture gives it several files, see
 [lint-engine.md](lint-engine.md#fixture-tests-dq-test). In the library,
 `Evaluator::evaluate_file` sees one document and does not run it.
+
+## Text (`pattern`)
+
+A regular expression on the lines of any file, whatever its format or none:
+
+```yaml
+id: org.no-local-paths
+description: A path that exists on one machine only.
+severity: error
+match:
+  glob: '**'
+  not: ['docs/examples/**']
+check:
+  pattern: '/home/(?<user>[A-Za-z0-9_.-]+)/'
+  message: "'{{ .match }}' exists on the machine of {{ .user }} only"
+```
+
+- **`match.format` is optional** here and narrows the rule to files of these formats.
+  Without `match` the rule takes every file. `match.filter`, `loc` and `fix` are errors,
+  since there is no document.
+- **Line by line**, as grep works, in the syntax of the
+  [`regex`](https://docs.rs/regex/latest/regex/#syntax) crate with Unicode classes: no
+  look-around and no back-references. `^` and `$` are the ends of the line, and a match
+  never goes over a line break. `(?i)` at the start ignores case. Every match is a finding
+  at its line and column, several on a line from left to right. A byte order mark is part
+  of the text.
+- **Line ends**: a `\r` before the line break belongs to the break, so `foo$` works in a
+  CRLF file too. A pattern that names `\r` itself sees it as the last character of the
+  line: `\r$` finds CRLF.
+- **The message** has `{{ .match }}` and the named groups; `except.where` gets the same as
+  an object.
+- **`absent: true`** turns the rule round: one finding at 1:1 for a file in which no line
+  matches, such as one without its licence header.
+- **`secret: true`**: the match and the groups are `***` in the message and for
+  `except.where`, so the finding names the place and not the value. It covers what the
+  rule says; a parse error that another rule brings up may still quote the line.
+- **Binary files**, with a NUL in the first 8,000 bytes, are passed over and do not count
+  as checked; UTF-16 is among them. Other text that is not UTF-8 is matched as it is.
+- A pattern that does not compile or could never give a finding is an error of the rule:
+  one that matches only the empty text or always prefers it (`|x`), holds a line break, or
+  has an anchor in the wrong place (`a$b`).
+
+A file only such a rule asks for is not parsed, so it may be broken or a template, and
+`dq lint main.swift` works when a rule on text takes it. In a run [over the
+repository](lint-engine.md#a-whole-repository) a symbolic link is a text of one line, its
+target, as git stores it. Such a rule cannot be nested in a composite one, and `dq fix`
+passes it over.

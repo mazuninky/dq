@@ -194,9 +194,10 @@ pub fn exit_code_for_error(err: &anyhow::Error) -> i32 {
             // failures all share the PARSE_ERROR family — the user's input
             // (rule YAML / jq / glob) was syntactically wrong.
             // A `match.format` that is empty, or names a format dq does not
-            // have, and an invalid `except` or `collect` are of that kind too.
+            // have, and an invalid `except`, `collect` or `pattern` are of that
+            // kind too.
             "parse" | "rule_compile" | "glob_compile" | "no_format" | "unknown_format"
-            | "invalid_except" | "invalid_collect" => PARSE_ERROR,
+            | "invalid_except" | "invalid_collect" | "invalid_pattern" => PARSE_ERROR,
             // Unknown `@std/<ns>` / unresolvable rule path / a rule directory
             // without a rule / a file where that directory should be —
             // caller-side input error, same family as `unsupported_format`.
@@ -534,6 +535,11 @@ mod tests {
             message: "check.collect names no source",
         };
         assert_eq!(code(collect.into()), PARSE_ERROR);
+        let pattern = ExecError::InvalidPattern {
+            rule_id: "t.r".to_owned(),
+            message: "check.pattern requires `message`".to_owned(),
+        };
+        assert_eq!(code(pattern.into()), PARSE_ERROR);
         let no_rules = ExecError::NoRules { path: "d".into() };
         assert_eq!(code(no_rules.into()), INVALID_INPUT);
         let file = ExecError::NotADirectory { path: "d".into() };

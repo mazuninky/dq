@@ -33,6 +33,10 @@ tracing = { workspace = true }
 
 # Glob matching for `match.glob` patterns and rule-file discovery.
 globset = { workspace = true }
+# `check.pattern`: the matcher, over bytes, and the parser it uses, which says
+# whether a pattern can match any text at all.
+regex = { workspace = true }
+regex-syntax = { workspace = true }
 # UTF-8 path types — see the `/rust-cli` skill conventions.
 camino = { workspace = true }
 # Ordered map for stable iteration over discovered formats / rulesets.

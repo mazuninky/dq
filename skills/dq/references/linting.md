@@ -88,7 +88,7 @@ references:
   - https://kubernetes.io/docs/concepts/containers/images/#image-names
 ```
 
-The `check:` field is a `oneOf` over five kinds:
+The `check:` field is a `oneOf` over six kinds:
 
 1. **`jq`** — embedded jq (jaq dialect). **Every value it emits is one violation** — `true`, `false` and `null` included — so emit only the failures (`select(...)`) and nothing when the file passes. An array is one violation; emit its items (`.[]`) for one each. `loc.pointer` turns an emitted value into the location.
 2. **`schema`** — inline JSON Schema 2020-12. Every `$ref` is internal (HTTP / file `$ref` rejected at compile time).
@@ -118,6 +118,22 @@ The `check:` field is a `oneOf` over five kinds:
    - It runs only when every source got a file and none of those failed to parse or raised; `--require-used` makes a source without a file an error.
    - Run it with `dq lint` or, in a hook, `dq lint --staged`: both gather from the whole repository. Files named one by one, as pre-commit passes them, are a part (`pass_filenames: false`).
    - A fixture case gives `files: [{path, input}]` in place of `input`.
+6. **`pattern`** — a regular expression (`regex` crate: no look-around) on the lines of any file, `.swift`, `.kt`, `.sh` and files without extension included; `match.format` is optional, and there is no `filter`, `loc` or `fix`:
+
+   ```yaml
+   match:
+     glob: ['**/*.swift', '**/*.kt']   # a list works for every kind of rule
+     not: '**/Generated/**'            # files left out
+     segments: true                    # `*` and `?` do not cross a `/`; without it they do
+   check:
+     pattern: '\bprint\((?<what>[^)]*)'
+     message: "print({{ .what }} in code that ships"
+   ```
+
+   - Every match is a finding at its line and column; the message has `{{ .match }}` and the named groups.
+   - `absent: true`: one finding for each file without a match, such as a missing licence header.
+   - `secret: true`: what matched is `***` in every report.
+   - Prefer a jq rule where dq reads the format: a pattern sees text, comments and strings included.
 
 Reference composite rule: `@std/markdown/code-blocks-yaml-valid`. The `@std/jsonschema/*` rules are schema rules (`schema` / `schema_file`).
 
