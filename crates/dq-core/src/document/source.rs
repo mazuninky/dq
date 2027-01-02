@@ -1,14 +1,18 @@
 //! The bytes of a file, and where its lines start in them.
 
 use std::ops::{Deref, DerefMut, Range};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// The bytes a document was read from, with the index of their lines.
 ///
-/// Reads and edits go through to the `Vec<u8>`. A mutable borrow drops the
-/// index, so it is always that of the bytes as they are.
+/// Reads and edits go through to the `Vec<u8>`. A clone shares the bytes,
+/// until either is borrowed mutably: that one then has a copy of its own.
+/// The borrow drops the index, so it is always that of the bytes as they are.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SourceBytes {
+pub(crate) struct SourceBytes(Arc<Text>);
+
+#[derive(Debug, Default)]
+struct Text {
     bytes: Vec<u8>,
     lines: LineIndex,
 }
@@ -16,16 +20,16 @@ pub(crate) struct SourceBytes {
 impl SourceBytes {
     /// The index of the lines of these bytes.
     pub(crate) fn lines(&self) -> &LineIndex {
-        &self.lines
+        &self.0.lines
     }
 }
 
 impl From<Vec<u8>> for SourceBytes {
     fn from(bytes: Vec<u8>) -> Self {
-        Self {
+        Self(Arc::new(Text {
             bytes,
             lines: LineIndex::default(),
-        }
+        }))
     }
 }
 
@@ -33,21 +37,25 @@ impl Deref for SourceBytes {
     type Target = Vec<u8>;
 
     fn deref(&self) -> &Vec<u8> {
-        &self.bytes
+        &self.0.bytes
     }
 }
 
 impl DerefMut for SourceBytes {
     fn deref_mut(&mut self) -> &mut Vec<u8> {
-        self.lines = LineIndex::default();
-        &mut self.bytes
+        if Arc::get_mut(&mut self.0).is_none() {
+            *self = self.0.bytes.clone().into();
+        }
+        let text = Arc::get_mut(&mut self.0).expect("no other has these bytes");
+        text.lines = LineIndex::default();
+        &mut text.bytes
     }
 }
 
 /// Whether the index is built says nothing about the bytes.
 impl PartialEq for SourceBytes {
     fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
+        self.0.bytes == other.0.bytes
     }
 }
 
@@ -79,6 +87,24 @@ impl LineIndex {
         let col = at - start.copied().unwrap_or(0) + 1;
         let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         (number(line), number(col))
+    }
+
+    /// How many bytes of its line are in front of the byte `at` of `bytes`,
+    /// the text this index is of: by the index when there is one, else by
+    /// going back to the start of the line. Who asks for many bytes that can
+    /// all be on one line makes the index first ([`Self::make`]).
+    pub(crate) fn column(&self, bytes: &[u8], at: usize) -> u32 {
+        if self.0.get().is_some() {
+            return self.line_col(bytes, at).1 - 1;
+        }
+        let before = &bytes[..at.min(bytes.len())];
+        let column = before.iter().rev().take_while(|&&b| b != b'\n').count();
+        u32::try_from(column).unwrap_or(u32::MAX)
+    }
+
+    /// Makes the index of `bytes`, the text it is of.
+    pub(crate) fn make(&self, bytes: &[u8]) {
+        self.starts(bytes);
     }
 
     /// The lines of `bytes`, the text this index is of, that `range` is on,
@@ -130,6 +156,11 @@ mod tests {
                     counted(text.as_bytes(), at),
                     "{text:?} at {at}"
                 );
+                // With the index and without one.
+                let column = counted(text.as_bytes(), at).1 - 1;
+                assert_eq!(source.lines().column(&source, at), column);
+                let none_yet = SourceBytes::from(text.as_bytes().to_vec());
+                assert_eq!(none_yet.lines().column(text.as_bytes(), at), column);
             }
         }
     }
@@ -156,5 +187,16 @@ mod tests {
         assert_eq!(source.lines().line_col(&source, 2), (2, 1));
         source.splice(0..0, *b"x\ny\n");
         assert_eq!(source.lines().line_col(&source, 6), (4, 1));
+    }
+
+    #[test]
+    fn an_edit_of_the_bytes_leaves_those_of_a_clone() {
+        let read = SourceBytes::from(b"a\nb\n".to_vec());
+        let mut edited = read.clone();
+        assert_eq!(edited.as_ptr(), read.as_ptr(), "a clone copies nothing");
+        edited.splice(0..2, *b"x ");
+        assert_eq!((&read[..], &edited[..]), (&b"a\nb\n"[..], &b"x b\n"[..]));
+        assert_eq!(read.lines().line_col(&read, 2), (2, 1));
+        assert_eq!(edited.lines().line_col(&edited, 2), (1, 3));
     }
 }

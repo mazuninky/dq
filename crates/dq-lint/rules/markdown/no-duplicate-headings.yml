@@ -2,14 +2,16 @@ id: markdown.no-duplicate-headings
 description: |
   Two headings with the same text within one document confuse anchor
   links (the auto-generated id collides) and the table of contents.
-  Disambiguate the wording.
+  Disambiguate the wording. Code in a heading is part of its text, and
+  so is the alternative text of an image.
 severity: warn
 match:
   format: markdown
 check:
   jq: |
     def kids: .children? | arrays | .[] | objects;
-    def text: [recurse(kids) | select(.type == "text") | .value | strings] | join("");
+    # What a heading shows: words, code, and the alternative text of images.
+    def text: [recurse(kids) | if .type == "image" then .alt elif .type == "text" or .type == "code" then .value else empty end | strings] | join("");
     [kids | select(.type == "heading") | { text: (text | gsub("^\\s+|\\s+$"; "")), level: .level, position: .position }]
     | group_by(.text)
     | .[]

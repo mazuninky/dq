@@ -27,15 +27,31 @@ everything in it, each key in front of its value. A node is 16 bytes:
 
 No node has a path. A pointer is looked up by going down the table, past
 each sibling in one step; a container that is asked often gets an index.
-Formats whose text does not tell its own lines and keys (all but JSON) keep
-those in lists of their own beside the nodes.
+Lines, and keys the text does not hold as they read, are in lists of their own
+beside the nodes, where a format needs them.
 
-**A JSON document is its table and its bytes** (`parsers/json_read.rs`). The
-reader checks the whole text in one pass and makes no value. `get`, `keys`,
-`len` and the like make the one they print; `query` and rules go from the
-table to the values of jq (`FromJson`); a `Value` tree is made when something
-asks for it (`Document::value()`). Readers of other formats make the tree and
+**A JSON, YAML or TOML document is its table and its bytes**
+(`parsers/json_read.rs`, `yaml_read.rs`, `toml_read.rs`). A reader of dq's own
+goes over the text once and makes no value. `get`, `keys`, `len` and the like
+make the one they print; `query` and rules go from the table to the values of
+jq; a `Value` tree is made when something asks for it (`Document::value()`;
+all three in `document/make.rs`). Readers of other formats make the tree and
 fill the table beside it.
+
+**The YAML and TOML readers give up** at what is rare or broken, and a library
+reads the file from the start: `serde_norway` with `saphyr-parser` for the
+places, `toml_edit`. So every error is the library's, and there is nothing a
+file can hold that only a library knows. YAML gives up at anchors, aliases,
+tags, merge keys, keys that are collections, tabs in the indentation,
+directives, scalars over several lines and keys given twice. With
+`RUST_LOG=dq_core=debug` dq says where and why.
+
+Two things keep the readers honest:
+
+- **A debug build reads every text both ways** and panics where value, places
+  or documents differ, so each test of dq is a test of them.
+- **An edit is read back by the library.** What dq writes was understood the
+  same by two readers that share no code.
 
 ## Types (`crates/dq-core/src/ir/mod.rs`)
 
@@ -80,8 +96,8 @@ more, so HCL still has no textual edits. Every other format (JSONL,
 INI, dotenv, CSV/TSV, ignore-list, XML, frontmatter body) has none:
 diagnostics on them fall back to line 1.
 
-YAML is read by two parsers, one for the values and one for the positions. Where they
-count another number of documents in a file (U+2028 in a comment is a line break to one of
+Where a YAML file is left to the libraries, one reads the values and one the positions. Where they
+count another number of documents in it (U+2028 in a comment is a line break to one of
 them), the file has no positions: none is better than one of another node.
 
 ### Inline offsets

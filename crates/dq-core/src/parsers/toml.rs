@@ -1,4 +1,8 @@
-//! TOML 1.0 parser and writer (textual-edit round-trip via `toml_edit`).
+//! TOML parser and writer (textual-edit round-trip via `toml_edit`).
+//!
+//! What a file says and where is read by [`super::toml_read`], and by
+//! `toml_edit` where that gives up, as it does at every mistake. Edits go by
+//! `toml_edit`, and so does the check of an edited text.
 //!
 //! Read-pat M1 used the serde-style `toml` crate. M2 §4 replaces it with
 //! `toml_edit::DocumentMut`, which is itself a textual-edit DOM: it stores
@@ -55,6 +59,7 @@ use crate::document::spans::{SpanContext, ValueSpan};
 use crate::document::{Document, FormatTag, Value, bom_end, line_start};
 use crate::error::{Error, char_span};
 use crate::format::Format;
+use crate::parsers::toml_read;
 use crate::textual_edit::{InsertionRenderer, ScalarRenderer};
 use crate::write_options::canonicalize_keys;
 
@@ -72,49 +77,17 @@ impl Format for Toml {
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
-        NodeTable::check_len(bytes.len())?;
-        let text = std::str::from_utf8(bytes).map_err(|e| Error::invalid_utf8(bytes, e, "TOML"))?;
-        // We parse via the immutable `toml_edit::Document` (named
-        // `ImDocument` before 0.23) rather than `DocumentMut` because only
-        // `Document::parse` preserves the byte spans on every node
-        // (`DocumentMut::from_str` explicitly drops span information). The
-        // §4 baseline never mutates the parsed DOM — splices land in
-        // `original_bytes` — so the lack of mutation API is no constraint.
-        let doc = TomlDocument::parse(text).map_err(|e| {
-            // An empty span is where `toml_edit` met something else than it
-            // expected: the character there, unless the line ends.
-            let mut span = e.span().unwrap_or(0..0);
-            if span.is_empty() && !matches!(bytes.get(span.start), Some(b'\r' | b'\n')) {
-                span = char_span(bytes, span.start);
-            }
-            // `message()` is the canonical human-friendly summary, without
-            // the position and the snippet `Display` renders.
-            Error::parse_at(bytes, span, e.message())
-        })?;
-
-        let mut nodes = NodeTable::default();
-        let value = walk_table(doc.as_table(), bytes, &mut nodes);
-        if matches!(&value, Value::Map(map) if map.is_empty()) {
-            // An empty root is an empty container like any other; its place
-            // also tells an empty file apart from a read-only document.
-            nodes.place(
-                0,
-                ValueSpan {
-                    value_range: 0..0,
-                    line_range: 0..0,
-                    indent: 1,
-                    context: SpanContext::BlockMapValue,
-                }
-                .into(),
-            );
+        match toml_read::read(bytes) {
+            Some(nodes) => Ok(Document::lazy(bytes.to_vec(), nodes, FormatTag::Toml)),
+            None => parse_by_toml_edit(bytes),
         }
+    }
 
-        Ok(Document::with_nodes(
-            value,
-            bytes.to_vec(),
-            nodes.checked()?,
-            FormatTag::Toml,
-        ))
+    fn parse_owned(&self, bytes: Vec<u8>) -> Result<Document> {
+        match toml_read::read(&bytes) {
+            Some(nodes) => Ok(Document::lazy(bytes, nodes, FormatTag::Toml)),
+            None => parse_by_toml_edit(&bytes),
+        }
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -202,6 +175,44 @@ impl Format for Toml {
 // ---------------------------------------------------------------------------
 // Values, and where they stand
 // ---------------------------------------------------------------------------
+
+/// [`Toml::parse`] by `toml_edit`, which knows the reason of a refusal.
+pub(crate) fn parse_by_toml_edit(bytes: &[u8]) -> Result<Document> {
+    NodeTable::check_len(bytes.len())?;
+    let text = std::str::from_utf8(bytes).map_err(|e| Error::invalid_utf8(bytes, e, "TOML"))?;
+    // We parse via the immutable `toml_edit::Document` (named
+    // `ImDocument` before 0.23) rather than `DocumentMut` because only
+    // `Document::parse` preserves the byte spans on every node
+    // (`DocumentMut::from_str` explicitly drops span information). The
+    // §4 baseline never mutates the parsed DOM — splices land in
+    // `original_bytes` — so the lack of mutation API is no constraint.
+    let doc = TomlDocument::parse(text).map_err(|e| {
+        // An empty span is where `toml_edit` met something else than it
+        // expected: the character there, unless the line ends.
+        let mut span = e.span().unwrap_or(0..0);
+        if span.is_empty() && !matches!(bytes.get(span.start), Some(b'\r' | b'\n')) {
+            span = char_span(bytes, span.start);
+        }
+        // `message()` is the canonical human-friendly summary, without
+        // the position and the snippet `Display` renders.
+        Error::parse_at(bytes, span, e.message())
+    })?;
+
+    let mut nodes = NodeTable::default();
+    let value = walk_table(doc.as_table(), bytes, &mut nodes);
+    if matches!(&value, Value::Map(map) if map.is_empty()) {
+        // An empty root is an empty container like any other; its place
+        // also tells an empty file apart from a read-only document.
+        nodes.place(0, toml_read::empty_root().into());
+    }
+
+    Ok(Document::with_nodes(
+        value,
+        bytes.to_vec(),
+        nodes.checked()?,
+        FormatTag::Toml,
+    ))
+}
 
 /// Byte offset where a new key of the root table goes when the root has
 /// no key of its own to follow: the start of the first table header

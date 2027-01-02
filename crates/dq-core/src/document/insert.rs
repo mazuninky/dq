@@ -216,6 +216,7 @@ impl Document {
         let Some(Ok(fresh)) = parse_again(self.format, &bytes) else {
             return Err(());
         };
+        drop(bytes);
         // The edit alone first; in YAML with aliases, also under every
         // alias of an anchored node at or above the array, which shares
         // the new item — as `set_at` expects it.
@@ -237,9 +238,7 @@ impl Document {
         if !fits {
             return Err(());
         }
-        self.original_bytes = bytes.into();
-        self.value = fresh.value;
-        self.nodes = fresh.nodes;
+        self.adopt(fresh);
         Ok(())
     }
 
@@ -657,5 +656,34 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// A block scalar is cut into lines at each `\n`, so its text is not to
+    /// be read from the bytes in which the breaks are `\r` again.
+    #[test]
+    fn a_file_of_lone_cr_line_breaks_with_a_block_scalar_takes_an_item() {
+        for header in ["|", ">", "|-", ">-", "|+", ">+", "|2"] {
+            for (lf, pointers) in [
+                (
+                    format!("- {header}\n  x\n  y\n- b\n"),
+                    ["/0", "/1", "/2", "/-"],
+                ),
+                (
+                    format!("k:\n  - a\n  - - {header}\n      x\n    - b\nz: 1\n"),
+                    ["/k/0", "/k/1", "/k/1/1", "/k/1/-"],
+                ),
+            ] {
+                for pointer in pointers {
+                    for value in [Value::Int(1), Value::Null, "s".into()] {
+                        let insert = |text: &str| {
+                            inserted("yaml", text, pointer, value.clone())
+                                .unwrap_or_else(|err| panic!("{text:?} {pointer}: {err}"))
+                        };
+                        let cr = insert(&lf.replace('\n', "\r"));
+                        assert_eq!(cr, insert(&lf).replace('\n', "\r"), "{lf:?} {pointer}");
+                    }
+                }
+            }
+        }
     }
 }

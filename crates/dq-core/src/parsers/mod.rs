@@ -8,14 +8,21 @@ pub mod hcl;
 pub mod ignore_list;
 pub mod ini;
 pub mod json;
-pub(crate) mod json_read;
+mod json_read;
 pub mod jsonl;
 pub mod markdown;
 pub mod toml;
+#[cfg(debug_assertions)]
+mod toml_check;
+pub(crate) mod toml_read;
 pub mod xml;
 pub mod yaml;
+pub(crate) mod yaml_agree;
+#[cfg(debug_assertions)]
+mod yaml_check;
 mod yaml_emit;
 mod yaml_numbers;
+pub(crate) mod yaml_read;
 pub mod yaml_spans;
 
 pub use csv::{Csv, Tsv};

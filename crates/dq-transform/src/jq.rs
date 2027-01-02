@@ -478,7 +478,7 @@ mod imp {
         }
     }
 
-    impl dq_core::FromJson for JqInput {
+    impl dq_core::FromNodes for JqInput {
         fn scalar(value: dq_core::Value) -> Self {
             Self(value_to_val(&value))
         }

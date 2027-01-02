@@ -24,6 +24,7 @@
 //! The events are walked as they come (only anchored values are kept), and
 //! only when [`may_lose_numbers`] finds a literal that can need it.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
@@ -33,7 +34,7 @@ use saphyr_parser::{Event, Parser as YamlParser, ScalarStyle, Span, StrInput, Ta
 use serde_norway::Value as YamlValue;
 
 use super::yaml::{
-    Entry, KeyKind, Node, is_tagged_number, map_yaml_err, node_to_value, read_nodes,
+    Entry, KeyKind, Node, is_tagged_number, map_yaml_err, node_to_value, number_value, read_nodes,
 };
 use super::yaml_emit::flow_key_text;
 use super::yaml_spans::quoted_scalar_end;
@@ -537,6 +538,60 @@ fn exact_value(
         SerdeRead::Other => false,
     };
     read_as.then_some(value)
+}
+
+/// What the plain scalar `literal`, on its own and with no tag, is when it is
+/// no string: as serde_norway types it, a number no `f64` holds exact.
+pub(crate) fn plain_value(literal: &str) -> Option<Value> {
+    match literal {
+        "" | "~" | "null" | "Null" | "NULL" => return Some(Value::Null),
+        "true" | "True" | "TRUE" => return Some(Value::Bool(true)),
+        "false" | "False" | "FALSE" => return Some(Value::Bool(false)),
+        _ => {}
+    }
+    let (b'0'..=b'9' | b'+' | b'-' | b'.') = *literal.as_bytes().first()? else {
+        return None;
+    };
+    let number = literal.parse::<serde_norway::Number>().ok();
+    if may_exceed_f64(literal) {
+        let read = match number.as_ref().and_then(serde_norway::Number::as_f64) {
+            Some(f) if number.as_ref().is_some_and(serde_norway::Number::is_f64) => {
+                SerdeRead::Float(f)
+            }
+            Some(_) => SerdeRead::Other,
+            None => SerdeRead::Str(literal),
+        };
+        if let Some(value) = exact_value(literal, ScalarStyle::Plain, None, &read) {
+            return Some(value);
+        }
+    }
+    if let Some(number) = number {
+        return Some(number_value(&number));
+    }
+    // An integer past 64 bits, decimal or not, is none for a `Number`.
+    let digits = literal.trim_start_matches(['+', '-']);
+    let may_be_integer = digits.len() > 16
+        && digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !may_be_integer {
+        return None;
+    }
+    match read_nodes(literal, false).ok()?.pop()? {
+        Node::String(_) => None,
+        node => Some(node_to_value(node)),
+    }
+}
+
+/// The key a [`Value::Map`] has for `value`, which [`plain_value`] gave.
+pub(crate) fn key_text(value: Value) -> Cow<'static, str> {
+    match value {
+        Value::Bool(b) => Cow::Borrowed(if b { "true" } else { "false" }),
+        Value::Int(i) => Cow::Owned(i.to_string()),
+        Value::Float(f) => Cow::Owned(serde_norway::Number::from(f).to_string()),
+        Value::BigInt(number) | Value::BigFloat(number) => Cow::Owned(number),
+        // `null`: no scalar without quotes is a collection.
+        _ => Cow::Borrowed(""),
+    }
 }
 
 /// Why the walk stopped.
@@ -1507,5 +1562,98 @@ mod tests {
         assert_eq!(tag_range(b"!<tag:x> 1", 0), Some(0..8));
         assert_eq!(tag_range(b"[!!int 1,", 1), Some(1..6));
         assert_eq!(tag_range(b"1", 0), None);
+    }
+
+    #[test]
+    fn a_plain_scalar_alone_is_typed_as_one_in_a_document() {
+        for literal in [
+            "",
+            "~",
+            "null",
+            "NULL",
+            "nULL",
+            "true",
+            "False",
+            "yes",
+            "on",
+            "1",
+            "-1",
+            "+1",
+            "012",
+            "0x1F",
+            "0o17",
+            "0b11",
+            "1_000",
+            "1.50",
+            ".5",
+            "5.",
+            "1e3",
+            "-0",
+            "-0.0",
+            ".inf",
+            "-.INF",
+            "+.inf",
+            ".nan",
+            "1e999",
+            "18446744073709551615",
+            "-9223372036854775809",
+            "340282366920938463463374607431768211456",
+            "0xFFFFFFFFFFFFFFFFFF",
+            "0.12345678901234567890123",
+            "1.2.3",
+            "2024-01-02",
+            "1:30",
+            "+",
+            "-",
+            ".",
+            "..",
+            "x",
+            "nan",
+            "inf",
+            "0x",
+            "1e",
+            "00000000000000000001",
+        ] {
+            let text = format!("k: [{literal}]");
+            let in_document = super::super::yaml::read_by_library(text.as_bytes())
+                .ok()
+                .and_then(|document| match document.into_value() {
+                    Value::Map(map) => map.values().next().cloned(),
+                    _ => None,
+                })
+                .and_then(|list| match list {
+                    Value::Array(items) => items.into_iter().next(),
+                    _ => None,
+                });
+            let Some(expected) = in_document else {
+                // `[]` has no item, and `[-]` is no YAML.
+                assert!(matches!(literal, "" | "-"), "{literal}");
+                continue;
+            };
+            let alone = plain_value(literal).unwrap_or_else(|| literal.into());
+            assert_eq!(format!("{alone:?}"), format!("{expected:?}"), "{literal}");
+        }
+        assert_eq!(plain_value(""), Some(Value::Null));
+        assert_eq!(plain_value("-"), None);
+    }
+
+    #[test]
+    fn a_key_is_the_text_of_its_value() {
+        for (literal, text) in [
+            ("~", ""),
+            ("True", "true"),
+            ("0x10", "16"),
+            ("1.50", "1.5"),
+            ("1.0", "1.0"),
+            (".INF", ".inf"),
+            ("123456789012345678901", "123456789012345678901"),
+        ] {
+            let value = plain_value(literal).expect("no string");
+            assert_eq!(key_text(value), text, "{literal}");
+            let Value::Map(map) = read(&format!("{literal}: x")) else {
+                panic!("{literal}: a mapping");
+            };
+            assert_eq!(map.keys().next().map(String::as_str), Some(text));
+        }
     }
 }

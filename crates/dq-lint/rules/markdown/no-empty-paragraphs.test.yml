@@ -20,3 +20,24 @@ tests:
       violations:
         - rule: markdown.no-empty-paragraphs
           line: 3
+  - name: a paragraph of code alone passes
+    input: |
+      Intro.
+
+      `dq get`
+    expected:
+      violations: []
+  - name: a paragraph of an image without alt passes
+    input: |
+      Intro.
+
+      ![](logo.svg)
+    expected:
+      violations: []
+  - name: a paragraph of a link around code passes
+    input: |
+      Intro.
+
+      [`dq`](https://example.com)
+    expected:
+      violations: []

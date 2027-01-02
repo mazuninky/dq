@@ -21,18 +21,21 @@
 //! and [`Document::multi`], and the read-side accessors [`Document::value`]
 //! (single only) and [`Document::values`] (multi only).
 
+mod changed;
 mod insert;
+pub(crate) mod make;
 pub(crate) mod nodes;
 mod number;
 mod read_back;
 pub(crate) mod source;
 pub mod spans;
 mod stream;
+mod tree;
 
 use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::Map;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
@@ -40,11 +43,13 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use crate::Result;
 use crate::error::{Error, PathErrorKind};
 use crate::ir::{Ir, Source};
-use crate::parsers::json_read::{self, FromJson};
+use crate::parsers::yaml_spans::document_extents;
 use crate::pointer::{Pointer, Segment};
 use crate::textual_edit::{insertion_renderer_for_format, renderer_for_format};
+use make::FromNodes;
 use nodes::{NodeId, NodeTable};
 use source::SourceBytes;
+use tree::Tree;
 
 pub(crate) use number::{DecimalParts, float_literal_value, may_exceed_f64};
 pub use number::{plain_float, shortest_float};
@@ -221,9 +226,10 @@ pub enum FrontmatterKind {
 #[derive(Debug, Clone)]
 pub struct Document {
     /// The tree; shared with the copy an edit keeps to go back to, as
-    /// `nodes` is. That of JSON is made from `nodes` when it is first asked
-    /// for ([`Document::tree`]): who reads one value makes no other.
-    value: OnceLock<Arc<Value>>,
+    /// `nodes` is. That of JSON and TOML, and of YAML dq's own reader took,
+    /// is made from the nodes of its text when it is first asked for
+    /// ([`Document::tree`]): who reads one value makes no other.
+    value: Tree,
     original_bytes: SourceBytes,
     /// Where the nodes of the tree stand in the bytes; empty for a format
     /// whose reader records no positions (see [`Document::as_ir`]).
@@ -241,6 +247,9 @@ pub struct Document {
     /// edits apply to it. Not the same as having bytes: an empty YAML file
     /// parsed write-aware has no bytes.
     write_aware: bool,
+    /// Whether the bytes and the nodes are there for the value alone: the
+    /// document shows neither, as one that was made of its value.
+    hides_source: bool,
     /// What the reader of a format with no textual edits saw of the file
     /// beyond its value tree, for its writer to write back: see [`Layout`].
     /// Carried over a value-only rebuild by [`Document::with_layout_of`].
@@ -753,13 +762,14 @@ impl Document {
     #[must_use]
     pub fn value_only(value: Value, format: FormatTag) -> Self {
         Self {
-            value: Arc::new(value).into(),
+            value: value.into(),
             original_bytes: SourceBytes::default(),
             nodes: Arc::default(),
             format,
             multi_doc: false,
             frontmatter_payload: None,
             write_aware: false,
+            hides_source: false,
             layout: Layout::None,
             rewrite: RewriteState::default(),
         }
@@ -792,12 +802,35 @@ impl Document {
         }
     }
 
-    /// The JSON document in `original_bytes`, whose nodes are `nodes`.
-    pub(crate) fn json(original_bytes: Vec<u8>, nodes: NodeTable) -> Self {
+    /// The document in `original_bytes` whose `nodes` tell its value too,
+    /// those of dq's own readers of JSON, YAML and TOML.
+    pub(crate) fn lazy(original_bytes: Vec<u8>, nodes: NodeTable, format: FormatTag) -> Self {
+        let mut doc = Self::with_nodes(Value::Null, original_bytes, nodes, format);
+        doc.value = doc.told_by_its_nodes();
+        doc
+    }
+
+    /// The value its nodes tell, read from its bytes as they are now.
+    fn told_by_its_nodes(&self) -> Tree {
+        Tree::told(Arc::clone(&self.nodes), self.original_bytes.clone())
+    }
+
+    /// This YAML document of [`Document::lazy`] as the one of its value
+    /// alone: read-only, a stream as [`Document::multi_value_only`] has it.
+    pub(crate) fn read_only(self) -> Self {
         Self {
-            value: OnceLock::new(),
-            ..Self::with_nodes(Value::Null, original_bytes, nodes, FormatTag::Json)
+            multi_doc: self.is_lazy_stream(),
+            write_aware: false,
+            hides_source: true,
+            ..self
         }
+    }
+
+    /// Whether the nodes of this YAML document are those of several.
+    fn is_lazy_stream(&self) -> bool {
+        self.nodes
+            .yaml_notes()
+            .is_some_and(|notes| notes.documents.len() > 1)
     }
 
     /// A document that can be edited: `value`, read from `original_bytes`,
@@ -895,22 +928,17 @@ impl Document {
     }
 
     fn tree(&self) -> &Arc<Value> {
-        self.value.get_or_init(|| {
-            Arc::new(json_read::value_of(
-                &self.nodes,
-                json_read::ROOT,
-                &self.original_bytes,
-            ))
-        })
+        self.value.get()
     }
 
-    /// The value at `pointer`. Of a JSON document nothing else is made.
+    /// The value at `pointer`. Of a document whose nodes tell the value
+    /// nothing else is made.
     ///
     /// # Errors
     ///
     /// [`Error::Path`] when `pointer` names nothing.
     pub fn value_at(&self, pointer: &Pointer) -> Result<Cow<'_, Value>> {
-        self.resolve(pointer, json_read::value_of)
+        self.resolve(pointer, make::value_of)
     }
 
     /// The value at `pointer`, in which a container may hold `null` for
@@ -921,7 +949,7 @@ impl Document {
     ///
     /// [`Error::Path`] when `pointer` names nothing.
     pub fn outline_at(&self, pointer: &Pointer) -> Result<Cow<'_, Value>> {
-        self.resolve(pointer, json_read::outline_of)
+        self.resolve(pointer, make::outline_of)
     }
 
     fn resolve(
@@ -929,35 +957,43 @@ impl Document {
         pointer: &Pointer,
         make: impl Fn(&NodeTable, NodeId, &[u8]) -> Value,
     ) -> Result<Cow<'_, Value>> {
-        if self.value.get().is_none()
-            && let Some(id) = self
-                .nodes
-                .find(json_read::ROOT, pointer, &self.original_bytes)
+        // A YAML key that reads as another text than it is spelled with is
+        // found in the value alone.
+        if let Some((nodes, text)) = self.value.not_made()
+            && !nodes.has_respelled_keys()
+            && let Some(id) = nodes.find(make::ROOT, pointer, text)
         {
-            return Ok(Cow::Owned(make(&self.nodes, id, &self.original_bytes)));
+            return Ok(Cow::Owned(make(nodes, id, text)));
         }
         pointer.resolve(self.value()).map(Cow::Borrowed)
     }
 
+    /// How many leading segments of `pointer` name a value.
+    fn existing_prefix_len(&self, pointer: &Pointer) -> usize {
+        let segments = pointer.segments();
+        let told = self.value.not_made();
+        let told = told.filter(|(nodes, _)| !nodes.has_respelled_keys());
+        let exists = |len: &usize| {
+            let prefix = Pointer::new(segments[..*len].to_vec());
+            if let Some((nodes, text)) = told {
+                return nodes.find(make::ROOT, &prefix, text).is_some();
+            }
+            prefix.resolve(self.value()).is_ok()
+        };
+        (0..=segments.len()).rev().find(exists).unwrap_or(0)
+    }
+
     /// See [`Ir::read_as`].
-    pub(crate) fn read_as<T: FromJson>(&self) -> Option<T> {
-        if self.value.get().is_some() {
-            return None;
-        }
-        Some(json_read::value_of(
-            &self.nodes,
-            json_read::ROOT,
-            &self.original_bytes,
-        ))
+    pub(crate) fn read_as<T: FromNodes>(&self) -> Option<T> {
+        let (nodes, text) = self.value.not_made()?;
+        Some(make::value_of(nodes, make::ROOT, text))
     }
 
     /// Borrow the underlying value mutably. Used by the write path when
     /// applying `set_at` / `del_at` to keep the in-memory tree consistent
     /// with `original_bytes`.
     pub fn value_mut(&mut self) -> &mut Value {
-        self.tree();
-        let tree = self.value.get_mut().expect("the tree was just made");
-        Arc::make_mut(tree)
+        self.value.get_mut()
     }
 
     /// Returns true when this document represents a multi-document stream.
@@ -988,15 +1024,17 @@ impl Document {
     /// split into its items.
     #[must_use]
     pub fn stream_documents(&self) -> Option<Vec<crate::StreamDocument<'_>>> {
-        let documents = self.values()?;
+        if !self.multi_doc {
+            return None;
+        }
         // Where each document sits in the bytes, so a document's fallback
         // position stays inside it — an empty document has no span of its
         // own inside it.
         let bounds: Option<Vec<std::ops::Range<usize>>> = (self.format == FormatTag::Yaml
-            && !self.original_bytes.is_empty())
-        .then(|| crate::parsers::yaml_spans::document_extents(&self.original_bytes))
+            && !self.original_bytes().is_empty())
+        .then(|| document_extents(&self.original_bytes, &self.nodes))
         .flatten()
-        .filter(|extents| extents.len() == documents.len())
+        .filter(|extents| extents.len() == self.len_of_stream())
         .map(|extents| {
             extents
                 .into_iter()
@@ -1004,12 +1042,29 @@ impl Document {
                 .collect()
         });
         Some(crate::ir::split_stream(
-            documents,
-            self.format,
-            &self.original_bytes,
-            &self.nodes,
+            self,
+            self.len_of_stream(),
+            self.source(),
             bounds.as_deref(),
         ))
+    }
+
+    /// How many documents the stream has, without their values when the
+    /// nodes tell.
+    fn len_of_stream(&self) -> usize {
+        let told = self.value.not_made();
+        match told.and_then(|(nodes, _)| nodes.yaml_notes()) {
+            Some(notes) => notes.documents.len(),
+            None => self.values().map_or(0, <[Value]>::len),
+        }
+    }
+
+    /// The value of the document `index` of this stream as a `T`, its node
+    /// being `root`: see [`Document::read_as`].
+    pub(crate) fn read_document_as<T: FromNodes>(&self, root: NodeId) -> Option<T> {
+        let (nodes, text) = self.value.not_made()?;
+        nodes.yaml_notes()?;
+        Some(make::value_of(nodes, root, text))
     }
 
     /// Mark a write-aware parse of a multi-document stream as the stream
@@ -1019,7 +1074,7 @@ impl Document {
     /// from a single document holding a sequence. The textual edits read
     /// neither, so they behave the same either way.
     pub(crate) fn mark_stream(&mut self) {
-        self.multi_doc = matches!(self.value(), Value::Array(_));
+        self.multi_doc = self.is_lazy_stream() || matches!(self.value(), Value::Array(_));
     }
 
     /// Whether a write-aware parser built this document, so
@@ -1034,6 +1089,9 @@ impl Document {
     /// write-aware parser.
     #[must_use]
     pub fn original_bytes(&self) -> &[u8] {
+        if self.hides_source {
+            return &[];
+        }
         &self.original_bytes
     }
 
@@ -1119,6 +1177,11 @@ impl Document {
         self
     }
 
+    /// The tree and its nodes, for a layout that is made from them later.
+    pub(crate) fn shared_tree(&self) -> (Arc<Value>, Arc<NodeTable>) {
+        (Arc::clone(self.tree()), Arc::clone(&self.nodes))
+    }
+
     /// This document as an [`Ir`], the view the lint pipeline works on: the
     /// value, the format, and for a pointer where its node stands. It
     /// borrows all of that, and reads what an edit left.
@@ -1130,12 +1193,16 @@ impl Document {
     /// text it writes.
     #[must_use]
     pub fn as_ir(&self) -> Ir<'_> {
-        let source = (!self.nodes.is_astray()).then_some(Source {
+        Ir::of_document(self, self.source())
+    }
+
+    /// Where the nodes of the value stand, when that is known.
+    fn source(&self) -> Option<Source<'_>> {
+        (!self.nodes.is_astray() && !self.hides_source).then_some(Source {
             bytes: &self.original_bytes,
             nodes: &self.nodes,
             root: 0,
-        });
-        Ir::of_document(self, source)
+        })
     }
 
     /// Access the frontmatter payload, if this `Document` was produced by the
@@ -1303,8 +1370,7 @@ impl Document {
         swap(&mut self.original_bytes, b'\n', b'\r');
         match parse_again(self.format, &self.original_bytes) {
             Some(Ok(fresh)) if first_difference(self.value(), fresh.value(), "").is_none() => {
-                self.value = fresh.value;
-                self.nodes = fresh.nodes;
+                self.adopt(fresh);
                 Ok(())
             }
             _ => {
@@ -1437,7 +1503,7 @@ impl Document {
         pending.replaces_expression |= replaces_expression;
         pending.action = action;
         pending.pointer = pointer.clone();
-        self.value = Arc::new(tree).into();
+        self.value = tree.into();
         self.layout = layout;
         if self.rewrite.batching {
             return Ok(());
@@ -1521,7 +1587,7 @@ impl Document {
                             read_back::read_back_form(self.format, &self.layout, value)
                         };
                         match first_difference(&form(self.value()), &form(fresh.value()), "") {
-                            None => Ok(Some((fresh, bytes))),
+                            None => Ok(Some(fresh)),
                             Some(at) => Err(rejected(format!(
                                 "the {name} dq would write reads back as another value at '{at}'"
                             ))),
@@ -1530,11 +1596,9 @@ impl Document {
             }
         };
         match written {
-            Ok(Some((fresh, bytes))) if !(keep && fresh.value().same_data(&before)) => {
-                self.value = fresh.value;
-                self.layout = fresh.layout;
-                self.nodes = fresh.nodes;
-                self.original_bytes = bytes.into();
+            Ok(Some(mut fresh)) if !(keep && fresh.value().same_data(&before)) => {
+                self.layout = std::mem::take(&mut fresh.layout);
+                self.adopt(fresh);
                 Ok(())
             }
             outcome => {
@@ -1636,16 +1700,16 @@ impl Document {
         } else {
             (None, pointer.segments())
         };
-        let document = match index {
-            Some(index) => self.values()?.get(index)?,
-            None => self.value(),
-        };
-        if !matches!(rest.first(), Some(Segment::Key(_))) || *document != Value::Null {
+        if !matches!(rest.first(), Some(Segment::Key(_))) {
+            return None;
+        }
+        let document = Pointer::new(index.map(Segment::Index).into_iter().collect());
+        if *self.outline_at(&document).ok()? != Value::Null {
             return None;
         }
         // No content and no node properties (`--- !!str`); the spans
         // cannot tell, since an empty node is spanned at the next token.
-        let extents = crate::parsers::yaml_spans::document_extents(&self.original_bytes)?;
+        let extents = document_extents(&self.original_bytes, &self.nodes)?;
         let empty = match extents.get(index.unwrap_or(0)) {
             Some(extent) => {
                 extent.content_end == extent.body.start && extent.after_properties.is_none()
@@ -1661,7 +1725,9 @@ impl Document {
         if self.format != FormatTag::Yaml || !self.write_aware {
             return None;
         }
-        let documents = self.values()?;
+        if !self.multi_doc {
+            return None;
+        }
         let index = match segment {
             Segment::Index(index) => *index,
             Segment::Key(key) => key
@@ -1669,7 +1735,7 @@ impl Document {
                 .ok()
                 .filter(|index: &usize| index.to_string() == *key)?,
         };
-        (index < documents.len()).then_some(index)
+        (index < self.len_of_stream()).then_some(index)
     }
 
     /// Every YAML alias of the document as `(alias, anchored node)`: where
@@ -1683,7 +1749,7 @@ impl Document {
     /// value tree holds it as a key's text.
     #[must_use]
     pub fn yaml_aliases(&self) -> Vec<(Pointer, Pointer)> {
-        if self.format != FormatTag::Yaml || !self.original_bytes.contains(&b'*') {
+        if self.format != FormatTag::Yaml || !self.original_bytes().contains(&b'*') {
             return Vec::new();
         }
         let layout = match crate::parsers::yaml_spans::edit_layout(&self.original_bytes) {
@@ -1841,7 +1907,7 @@ impl Document {
             return self.replace_root_text(value, renderer);
         }
         if self.format == FormatTag::Yaml
-            && match pointer.resolve(self.value()) {
+            && match self.outline_at(pointer).as_deref() {
                 // `key: !!str` reads as "".
                 Ok(Value::Null) => true,
                 Ok(Value::String(s)) => s.is_empty(),
@@ -1901,7 +1967,7 @@ impl Document {
             // scalar, header included: a block scalar can only hold a
             // string, and its value depends on its header's chomping.
             let block_scalar = (self.format == FormatTag::Yaml
-                && matches!(pointer.resolve(self.value()), Ok(Value::String(_))))
+                && matches!(self.outline_at(pointer).as_deref(), Ok(Value::String(_))))
             .then(|| crate::parsers::yaml_spans::block_scalar_extent(&self.original_bytes, &span))
             .flatten();
             let (mut replaced, mut rendered) = match block_scalar {
@@ -1936,7 +2002,7 @@ impl Document {
             Ok(())
         } else if !pointer.is_root()
             && matches!(
-                pointer.resolve(self.value()),
+                self.outline_at(pointer).as_deref(),
                 Ok(Value::Map(_) | Value::Array(_))
             )
         {
@@ -1973,7 +2039,7 @@ impl Document {
         layout: &LayoutCache,
     ) -> Result<()> {
         let segs = pointer.segments();
-        let existing = existing_prefix_len(self.value(), pointer);
+        let existing = self.existing_prefix_len(pointer);
         if existing + 1 >= segs.len() {
             return self.try_single_level_mkdir_p(pointer, canonical, value, layout, None);
         }
@@ -1991,7 +2057,7 @@ impl Document {
                 _ => None,
             })
             .collect();
-        let (Some(keys), Ok(Value::Map(_))) = (keys, parent.resolve(self.value())) else {
+        let (Some(keys), Ok(Value::Map(_))) = (keys, self.outline_at(&parent).as_deref()) else {
             return Err(missing_key(self));
         };
         let mut nested = Value::Map(Map::new());
@@ -2189,15 +2255,14 @@ impl Document {
         }
         let (last_seg, parent_segs) = segs.split_last().expect("segs non-empty");
         let parent_ptr = Pointer::new(parent_segs.to_vec());
-        let parent_value = match parent_ptr.resolve(self.value()) {
-            Ok(v) => v,
-            Err(_) => return Err(missing_key()),
+        let Ok(parent_value) = self.outline_at(&parent_ptr) else {
+            return Err(missing_key());
         };
 
         // The parent must be a Map — array mkdir-p needs different splice
         // arithmetic (think `arr/3` on an existing 3-element array) which
         // we defer to a follow-up.
-        let Value::Map(parent_map) = parent_value else {
+        let Value::Map(parent_map) = &*parent_value else {
             return Err(missing_key());
         };
 
@@ -2378,8 +2443,7 @@ impl Document {
     fn adopt_reparse(&mut self, action: &'static str, canonical: &str) -> Result<()> {
         match parse_again(self.format, &self.original_bytes) {
             Some(Ok(fresh)) => {
-                self.value = fresh.value;
-                self.nodes = fresh.nodes;
+                self.adopt(fresh);
                 Ok(())
             }
             Some(Err(err)) => {
@@ -2940,26 +3004,65 @@ impl Document {
         self.take_value()
     }
 
-    /// A copy to go back to, sharing the tree with this one: once the bytes
-    /// change, the nodes no longer tell it.
+    /// A copy to go back to, sharing the tree with this one, so that it is
+    /// not made for each. That of a YAML text dq's own reader took is not
+    /// made at all: an edit asks for what it needs alone
+    /// ([`Document::outline_at`]), and [`Document::check_edit`] may do
+    /// without the tree.
     fn before_edit(&self) -> Self {
-        self.tree();
+        if self.nodes.yaml_notes().is_none() {
+            self.tree();
+        }
         self.clone()
+    }
+
+    /// The nodes of this YAML document after an edit of `before` at
+    /// `pointer`, when they show that it is what `apply` makes of `before`
+    /// and serde_norway reads the text as they have it. `None` when the
+    /// trees have to tell.
+    fn nodes_of_edit(
+        &self,
+        before: &Self,
+        pointer: &Pointer,
+        apply: impl Fn(&mut Value, &Pointer) -> Result<()>,
+    ) -> Option<NodeTable> {
+        before.nodes.yaml_notes()?;
+        let nodes = crate::parsers::yaml_read::read(&self.original_bytes)?;
+        let old = changed::Read {
+            nodes: &before.nodes,
+            source: &before.original_bytes,
+        };
+        let new = changed::Read {
+            nodes: &nodes,
+            source: &self.original_bytes,
+        };
+        let holds = changed::is_edit_of(old, new, pointer, apply);
+        (holds && crate::parsers::yaml_agree::library_agrees(&self.original_bytes, &nodes))
+            .then_some(nodes)
     }
 
     /// The tree, which goes: a document that is to be used again reads it
     /// back ([`Document::reread_value`]).
     fn take_value(&mut self) -> Value {
-        let taken = Arc::clone(self.tree());
-        self.value = Arc::new(Value::Null).into();
-        Arc::unwrap_or_clone(taken)
+        self.value.take()
     }
 
     /// Make the tree anew from the bytes of this textually edited document.
     fn reread_value(&mut self) {
         if let Some(Ok(fresh)) = parse_again(self.format, &self.original_bytes) {
-            self.value = fresh.value;
+            self.adopt(fresh);
         }
+    }
+
+    /// Take over the text, the value and the nodes of `fresh`, as they were
+    /// read: a value not made yet holds the text it is read from, so bytes
+    /// of this document's own next to it would be a second copy. `fresh` was
+    /// read from the text this document has or is to have — of a file of
+    /// lone `\r` line breaks the one with these, not the `\n` form.
+    fn adopt(&mut self, fresh: Self) {
+        self.original_bytes = fresh.original_bytes;
+        self.value = fresh.value;
+        self.nodes = fresh.nodes;
     }
 
     /// Finish an edit of `pointer` whose unchecked step returned `result`:
@@ -3003,6 +3106,11 @@ impl Document {
                 err => err,
             });
         }
+        if let Some(nodes) = self.nodes_of_edit(&before, pointer, &apply) {
+            self.nodes = Arc::new(nodes);
+            self.value = self.told_by_its_nodes();
+            return Ok(());
+        }
         let canonical = pointer.as_canonical();
         // No textual-edit renderer: the unchecked step refused already.
         let Some(reparsed) = parse_again(self.format, &self.original_bytes) else {
@@ -3012,8 +3120,7 @@ impl Document {
             Ok(fresh) => {
                 // So `before` alone has its tree, and no copy of it is made
                 // for the edit to apply to.
-                self.value = fresh.value;
-                self.nodes = fresh.nodes;
+                self.adopt(fresh);
                 let difference = |before: &mut Self, aliases: Option<&LayoutCache>| {
                     let tree = before.take_value();
                     before
@@ -3239,10 +3346,11 @@ impl Document {
         let canonical = pointer.as_canonical();
         let parent_ptr = Pointer::new(pointer.segments()[..pointer.segments().len() - 1].to_vec());
         let target_is_collection = matches!(
-            pointer.resolve(self.value()),
+            self.outline_at(pointer).as_deref(),
             Ok(Value::Map(_) | Value::Array(_))
         );
-        let parent_loses_last_child = match parent_ptr.resolve(self.value()) {
+        let parent = self.outline_at(&parent_ptr);
+        let parent_loses_last_child = match parent.as_deref() {
             Ok(Value::Map(map)) => map.len() == 1,
             Ok(Value::Array(items)) => items.len() == 1,
             _ => false,
@@ -3268,7 +3376,7 @@ impl Document {
         } else {
             None
         };
-        let in_map = matches!(parent_ptr.resolve(self.value()), Ok(Value::Map(_)));
+        let in_map = matches!(parent.as_deref(), Ok(Value::Map(_)));
         // The one key of a mapping written in a flow sequence without
         // braces (`[a: 1]`, `[? a]`): the mapping is left as `{}`.
         let parent_canonical = parent_ptr.as_canonical();
@@ -3321,7 +3429,7 @@ impl Document {
         // An entry of a YAML flow collection, by where the parse put it and
         // its siblings.
         let yaml_flow_entry = layout.as_ref().and_then(|layout| {
-            let children = match parent_ptr.resolve(self.value()) {
+            let children = match parent.as_deref() {
                 Ok(Value::Map(map)) => map.len(),
                 Ok(Value::Array(items)) => items.len(),
                 _ => return None,
@@ -4859,9 +4967,13 @@ fn last_by_start(
 /// without textual edits.
 fn parse_again(format: FormatTag, bytes: &[u8]) -> Option<Result<Document>> {
     match format {
-        FormatTag::Yaml => Some(crate::parsers::parse_yaml_with_spans(bytes)),
+        FormatTag::Yaml => Some(crate::parsers::yaml_spans::read_back_with_spans(
+            bytes, false,
+        )),
         FormatTag::Json => Some(crate::parsers::parse_json_with_spans(bytes)),
-        FormatTag::Toml => Some(crate::format::Format::parse(&crate::parsers::Toml, bytes)),
+        // Not by the reader `Toml::parse` tries first: an edit is checked by
+        // another one than that which told where to edit.
+        FormatTag::Toml => Some(crate::parsers::toml::parse_by_toml_edit(bytes)),
         _ => None,
     }
 }
@@ -5148,15 +5260,6 @@ fn toml_empty_parent_splice(
         out.push(b' ');
     }
     (close_pos, out)
-}
-
-/// How many leading segments of `pointer` resolve in `root`.
-fn existing_prefix_len(root: &Value, pointer: &Pointer) -> usize {
-    let segments = pointer.segments();
-    (0..=segments.len())
-        .rev()
-        .find(|&len| Pointer::new(segments[..len].to_vec()).resolve(root).is_ok())
-        .unwrap_or(0)
 }
 
 /// Whether the pointer segment `segment` is an array index.
@@ -5527,11 +5630,14 @@ impl fmt::Display for Value {
     }
 }
 
-/// Whether the tree of a JSON document was made yet makes no difference.
+/// Whether the tree of a document was made yet makes no difference, nor does
+/// the source of one that hides it.
 impl PartialEq for Document {
     fn eq(&self, other: &Self) -> bool {
-        self.original_bytes == other.original_bytes
-            && self.nodes == other.nodes
+        let shown_nodes = |doc: &Self| !doc.hides_source && !doc.nodes.is_empty();
+        self.original_bytes() == other.original_bytes()
+            && shown_nodes(self) == shown_nodes(other)
+            && (!shown_nodes(self) || self.nodes == other.nodes)
             && self.format == other.format
             && self.multi_doc == other.multi_doc
             && self.frontmatter_payload == other.frontmatter_payload
@@ -5673,6 +5779,149 @@ mod tests {
         let err = del.del_at(&pointer).expect_err("no /c");
         assert!(matches!(err, Error::Path { .. }), "{err:?}");
         assert_eq!(del.original_bytes(), text.as_bytes());
+    }
+
+    /// The edits of `set_at` and `del_at` on a YAML text that dq's own reader
+    /// takes, before and after, each with the value its bytes have then.
+    #[test]
+    fn an_edit_of_yaml_makes_no_tree_and_reads_as_its_bytes() {
+        let text = "a:\n  b: 1\n  c: [1, {d: x}]\ne: |\n  y\n1.50: z\n";
+        for (pointer, value, expected) in [
+            ("/a/b", Some(Value::Int(2)), text.replace("b: 1", "b: 2")),
+            ("/a/c/1/d", Some("w".into()), text.replace("d: x", "d: w")),
+            (
+                "/a/f",
+                Some(true.into()),
+                text.replace("e: |", "  f: true\ne: |"),
+            ),
+            ("/a/c/0", None, text.replace("[1, {", "[{")),
+            ("/a/b", None, text.replace("  b: 1\n", "")),
+            ("/a/c", None, text.replace("  c: [1, {d: x}]\n", "")),
+        ] {
+            let mut doc = reparsed(text.as_bytes(), FormatTag::Yaml);
+            let at = Pointer::parse(pointer).expect("pointer parses");
+            match value {
+                Some(value) => doc.set_at(&at, value),
+                None => doc.del_at(&at),
+            }
+            .expect("the edit holds");
+            let edited = std::str::from_utf8(doc.original_bytes()).expect("UTF-8");
+            assert_eq!(edited, expected, "{pointer}");
+            assert!(doc.value.not_made().is_some(), "{pointer}: a tree was made");
+            let anew = reparsed(expected.as_bytes(), FormatTag::Yaml);
+            assert_eq!(doc.value(), anew.value(), "{pointer}");
+            assert_eq!(doc.spans(), anew.spans(), "{pointer}");
+        }
+    }
+
+    /// The value is that of the text the document was read from, asked for
+    /// before the bytes changed or after.
+    #[test]
+    fn a_value_made_after_the_bytes_changed_is_that_of_the_text_read() {
+        use crate::parsers::{Toml, parse_json_with_spans, parse_yaml_stream_with_spans};
+        type Parse = fn(&[u8]) -> Result<Document>;
+        let formats: [(&str, Parse); 4] = [
+            (
+                "{\"a\": [1, \"x y\"], \"b\": {\"c\": 2.5}}",
+                parse_json_with_spans,
+            ),
+            (
+                "a: [1, x y]\nb:\n  c: |\n    d\n    e\n",
+                parse_yaml_stream_with_spans,
+            ),
+            ("a: 1\n---\n- b: |\n    d\n", parse_yaml_stream_with_spans),
+            ("a = [1, \"x y\"]\n[b]\nc = 2.5\n", |bytes| {
+                Toml.parse(bytes)
+            }),
+        ];
+        for (text, parse) in formats {
+            let edited = || {
+                let mut doc = parse(text.as_bytes()).expect("parses");
+                assert!(doc.value.not_made().is_some(), "{text:?}: a tree was made");
+                doc.original_bytes.reverse();
+                doc.original_bytes.truncate(text.len() - 3);
+                doc
+            };
+            let anew = parse(text.as_bytes()).expect("parses");
+            let value = anew.value();
+            assert_eq!(edited().value(), value, "{text:?}");
+            assert_eq!(edited().value_mut(), value, "{text:?}");
+            assert_eq!(&edited().into_value(), value, "{text:?}");
+            assert_eq!(edited().read_as::<Value>().as_ref(), Some(value));
+            assert_eq!(edited().values(), anew.values(), "{text:?}");
+            for pointer in ["/a/1", "/b/c", "/1/0/b"] {
+                let at = Pointer::parse(pointer).expect("pointer parses");
+                let doc = edited();
+                let found = (doc.value_at(&at).ok(), doc.outline_at(&at).ok());
+                let there = at.resolve(value).ok().map(Cow::Borrowed);
+                assert_eq!(found, (there.clone(), there), "{text:?} {pointer}");
+            }
+        }
+    }
+
+    /// An edited document holds its text once: what its value is read from
+    /// are its bytes, and no second copy of them.
+    #[test]
+    fn an_edited_document_holds_its_text_once() {
+        use crate::parsers::{Toml, parse_json_with_spans, parse_yaml_stream_with_spans};
+        type Parse = fn(&[u8]) -> Result<Document>;
+        let json = "{\n\"a\": [1, 2],\n\"b\": \"x\"\n}\n";
+        let yaml = "a: [1, 2]\nb: |\n  x\n";
+        let formats: [(String, Parse); 5] = [
+            (json.to_owned(), parse_json_with_spans),
+            (json.replace('\n', "\r"), parse_json_with_spans),
+            (yaml.to_owned(), parse_yaml_stream_with_spans),
+            (yaml.replace('\n', "\r"), parse_yaml_stream_with_spans),
+            ("a = [1, 2]\nb = \"x\"\n".to_owned(), |bytes| {
+                Toml.parse(bytes)
+            }),
+        ];
+        let at = |pointer: &str| Pointer::parse(pointer).expect("pointer parses");
+        type Edit<'a> = (&'a str, &'a dyn Fn(&mut Document) -> bool);
+        let edits: [Edit<'_>; 6] = [
+            ("set", &|doc| doc.set_at(&at("/a/0"), Value::Int(5)).is_ok()),
+            ("add", &|doc| doc.set_at(&at("/c"), Value::Int(5)).is_ok()),
+            ("insert", &|doc| {
+                doc.insert_at(&at("/a/0"), Value::Int(5)).is_ok()
+            }),
+            ("delete", &|doc| doc.del_at(&at("/a/0")).is_ok()),
+            ("delete a list", &|doc| doc.del_at(&at("/a")).is_ok()),
+            ("no such key", &|doc| doc.del_at(&at("/z")).is_err()),
+        ];
+        for (text, parse) in &formats {
+            let mut all = parse(text.as_bytes()).expect("parses");
+            for (name, edit) in edits {
+                let mut one = parse(text.as_bytes()).expect("parses");
+                for doc in [&mut one, &mut all] {
+                    assert!(edit(doc), "{text:?}: {name}");
+                    if let Tree::Told { text: read, .. } = &doc.value {
+                        let bytes = &doc.original_bytes;
+                        assert_eq!(read.as_ptr(), bytes.as_ptr(), "{text:?}: {name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A list right under its key is no flow list for its first item, be the
+    /// text one of dq's own reader or, with an anchor, of the libraries.
+    #[test]
+    fn a_block_list_that_begins_with_a_bracket_is_edited_as_any_other() {
+        for anchor in ["", "&x "] {
+            let text = format!("k: {anchor}1\nl:\n- {{a: b}}\n- c\n- d\n");
+            let mut doc = reparsed(text.as_bytes(), FormatTag::Yaml);
+            let at = Pointer::parse("/l/1").expect("pointer parses");
+            doc.del_at(&at).expect("the item goes");
+            let expected = text.replace("- c\n", "");
+            assert_eq!(doc.original_bytes(), expected.as_bytes());
+
+            let text = format!("{text}\n# end\n");
+            let mut doc = reparsed(text.as_bytes(), FormatTag::Yaml);
+            let at = Pointer::parse("/z").expect("pointer parses");
+            doc.set_at(&at, Value::Int(1)).expect("the key is added");
+            let expected = text.replace("- d\n", "- d\nz: 1\n");
+            assert_eq!(doc.original_bytes(), expected.as_bytes());
+        }
     }
 
     #[test]

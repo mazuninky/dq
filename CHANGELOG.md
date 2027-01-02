@@ -10,11 +10,20 @@ breaking changes are listed first under Changed.
 
 ### Changed
 
-- dq needs less time and, for all but tiny files, less memory. Measured on an M4 Pro: `get`
-  from a JSON file of 77 MB in 0.1 s and 222 MB, was 2.3 s and 3.2 GB; `dq lint` over 10,000
-  YAML files in 0.4 s, was 5.7 s; `@std/markdown` on 0.5 MB in 0.7 s, was 3.2 s; `set` in a
-  YAML file of 1.9 MB in 0.15 s, was 0.28 s. Several big YAML files checked at once may take
-  more memory than one after the other did: `--parallel 1` takes the least.
+- dq needs less time and, for all but tiny files, less memory. Measured on an M4 Pro
+  against 2026.53.4:
+
+  | | was | is |
+  |---|---|---|
+  | `dq lint`, 10,000 small YAML files | 5.5 s, 276 MB | 0.4 s, 63 MB |
+  | `dq lint`, 24 YAML files of 1.9 MB | 4.5 s, 471 MB | 0.04 s, 200 MB |
+  | `dq get`, JSON of 77 MB | 2.3 s, 3.2 GB | 0.1 s, 222 MB |
+  | `dq get`, YAML of 45 MB | 0.9 s, 831 MB | 0.07 s, 105 MB |
+  | `dq set`, YAML of 45 MB | 6.6 s, 5.2 GB | 0.8 s, 676 MB |
+  | `dq get`, TOML of 25 MB | 1.0 s, 2.6 GB | 0.09 s, 227 MB |
+  | `dq get`, HCL of 20 MB | 1.0 s, 1.5 GB | 0.4 s, 670 MB |
+  | `@std/markdown`, 0.5 MB | 3.2 s, 149 MB | 0.7 s, 107 MB |
+
 - `dq lint` and `dq check` work on all cores. What they print does not depend on it.
   `--parallel N` sets the number of threads; it was refused here with exit 6.
 - Of one rule, at most 1,000 findings in a file are shown, and one more says that there
@@ -28,6 +37,10 @@ breaking changes are listed first under Changed.
   document also when that value is under an empty key. It stood at the next one.
 - The library crates have other types for positions and for the members of an object:
   `Ir` in place of `Provenance` and `ProvenanceMap`, `dq_core::Map` in place of `IndexMap`.
+- `@std/markdown`: the text of a link or heading is its words, its code and the alternative
+  text of its images. `no-empty-links`, `no-empty-headings`, `no-duplicate-headings`,
+  `no-trailing-spaces-in-headings` and `link-text-not-here` saw only the words, so a link
+  around code or a badge was "empty". Of 33,000 findings in 3,079 real files 20,000 go.
 
 ### Fixed
 
@@ -36,6 +49,9 @@ breaking changes are listed first under Changed.
   Reads, edits and findings are all about the last value.
 - JSON nested 100,000 deep ended dq with a stack overflow. It is a parse error.
 - JSON with a key `$serde_json::private::Number` was refused.
+- YAML: a list right under its key whose first item starts with `{` or `[` was taken for a
+  flow list. `del`, `set` and `patch` in it, and a new key behind it, were refused with
+  exit 7, and a new key could go behind a comment that follows the list.
 
 ## [2026.53.4] - 2027-01-01
 

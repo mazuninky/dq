@@ -4,7 +4,7 @@ use super::{Document, FormatTag, Value, first_difference, with_line_ending_at};
 use crate::Result;
 use crate::error::Error;
 use crate::format::Format as _;
-use crate::parsers::yaml_spans::{DocumentExtent, document_extents, parse_yaml_stream_with_spans};
+use crate::parsers::yaml_spans::{DocumentExtent, document_extents, read_back_with_spans};
 
 impl Document {
     /// Replace document `index` of a write-aware multi-document YAML
@@ -85,7 +85,7 @@ impl Document {
         let at = index.unwrap_or(0);
         let pointer = index.map_or_else(String::new, |index| format!("/{index}"));
         let previous = std::mem::replace(&mut expected[at], value);
-        let mut extents = document_extents(&self.original_bytes).unwrap_or_default();
+        let mut extents = document_extents(&self.original_bytes, &self.nodes).unwrap_or_default();
         if index.is_none() && extents.is_empty() {
             // Comments alone: no document to locate; the value goes after them.
             extents.push(end_of_file_extent(&self.original_bytes));
@@ -190,7 +190,7 @@ impl Document {
             return Err(unavailable(&format!("the stream has no document {index}")));
         }
         expected.remove(index);
-        let extents = document_extents(&self.original_bytes)
+        let extents = document_extents(&self.original_bytes, &self.nodes)
             .filter(|extents| extents.len() == expected.len() + 1)
             .ok_or_else(|| unavailable("the stream's documents could not be located"))?;
         let extent = &extents[index];
@@ -298,7 +298,7 @@ impl Document {
                 did_you_mean: Vec::new(),
             });
         }
-        let extents = document_extents(&self.original_bytes)
+        let extents = document_extents(&self.original_bytes, &self.nodes)
             .filter(|extents| extents.len() == expected.len())
             .ok_or_else(|| unavailable("the stream's documents could not be located"))?;
         let mut emitted = Vec::new();
@@ -491,7 +491,7 @@ fn read_back(
         pointer: pointer.to_owned(),
         reason,
     };
-    let reparsed = parse_yaml_stream_with_spans(bytes).map_err(|err| {
+    let reparsed = read_back_with_spans(bytes, true).map_err(|err| {
         rejected(format!(
             "the rewritten file does not parse: {}",
             err.with_place()
@@ -546,6 +546,7 @@ fn directives_follow(bytes: &[u8], at: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsers::yaml_spans::parse_yaml_stream_with_spans;
 
     fn stream(bytes: &str) -> Document {
         let doc = parse_yaml_stream_with_spans(bytes.as_bytes()).expect("parse");

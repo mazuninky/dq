@@ -2,7 +2,8 @@ id: markdown.link-text-not-here
 description: |
   Generic link text like "click here" or "this page" is unhelpful for
   screen readers and degrades the document outline. Make the link
-  text describe its target.
+  text describe its target. A link with code in it names something and
+  is not generic.
 severity: info
 match:
   format: markdown
@@ -10,11 +11,13 @@ check:
   jq: |
     def nodes: objects | (.frontmatter | .. | objects), recurse(.children[]? | objects);
     def kids: .children? | arrays | .[] | objects;
-    def text: [recurse(kids) | select(.type == "text") | .value | strings] | join("");
+    # What a link shows: words, code, and the alternative text of images.
+    def text: [recurse(kids) | if .type == "image" then .alt elif .type == "text" or .type == "code" then .value else empty end | strings] | join("");
     nodes
     | select(.type == "link")
     | (text | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $text
     | select($text == "click here" or $text == "this page" or $text == "this link" or $text == "here" or $text == "this")
+    | select(any(recurse(kids); .type == "code") | not)
     | { text: $text, url }
   message: "Link text '{{ .text }}' is generic; describe the target instead"
 references:

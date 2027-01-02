@@ -27,21 +27,24 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::{Arc, OnceLock};
 
 use camino::Utf8PathBuf;
 use hcl::edit::Span as _;
-use hcl::edit::expr::Expression as EditExpression;
+use hcl::edit::expr::{Expression as EditExpression, Object as EditObject, ObjectKey};
 use hcl::edit::structure::{
     Block as EditBlock, BlockLabel as EditLabel, Body as EditBody, Structure as EditStructure,
 };
+use hcl::edit::template::HeredocTemplate as EditHeredoc;
 use hcl::{Expression, Number, Value as HclValue};
-use indexmap::IndexMap;
 
 use crate::Map;
 
 use crate::Result;
-use crate::document::nodes::{NodeTable, Place};
-use crate::document::{Document, FormatTag, Layout, SpanContext, Value, ValueSpan};
+use crate::document::make;
+use crate::document::nodes::assembly::{Assembly, Content, GroupId, Placed};
+use crate::document::nodes::{Kind, NodeId, NodeTable, Syntax};
+use crate::document::{Document, FormatTag, Layout, Value};
 use crate::error::Error;
 use crate::format::Format;
 use crate::ir::{InlineBaseline, cut_from_line};
@@ -61,32 +64,25 @@ impl Format for Hcl {
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
+        self.parse_owned(bytes.to_vec())
+    }
+
+    fn parse_owned(&self, bytes: Vec<u8>) -> Result<Document> {
         NodeTable::check_len(bytes.len())?;
-        let text = std::str::from_utf8(bytes).map_err(|e| Error::invalid_utf8(bytes, e, "HCL"))?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|e| Error::invalid_utf8(&bytes, e, "HCL"))?;
         // One parse, with `hcl-edit`, which keeps every number literal;
         // `hcl::parse` is the same parse turned into `hcl-rs` types.
         let body: EditBody = text.parse().map_err(|e| parse_error(text, &e))?;
-        let mut reader = Reader {
-            text,
-            path: Vec::new(),
-            layout: HclLayout::default(),
-        };
-        let (value, notes) = reader.body_to_value(&body)?;
-        let mut places = Vec::new();
-        for (at, note) in notes {
-            match note {
-                Note::At(start) => places.push((at, start.place())),
-                Note::Expr(expr) => {
-                    reader.layout.exprs.insert(at, expr);
-                }
-                Note::Key(source) => {
-                    reader.layout.keys.insert(at, source);
-                }
-            }
-        }
-        Ok(Document::value_only(value, FormatTag::Hcl)
-            .with_layout(Layout::Hcl(reader.layout))
-            .with_source(bytes.to_vec(), NodeTable::of_places(places)?))
+        let (value, nodes, marks) = Reader::read(text, body)?;
+        let doc = Document::value_only(value, FormatTag::Hcl).with_source(bytes, nodes);
+        let (value, nodes) = doc.shared_tree();
+        let layout = HclLayout::of(Read {
+            value,
+            nodes,
+            marks,
+        });
+        Ok(doc.with_layout(Layout::Hcl(layout)))
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -117,10 +113,30 @@ impl Format for Hcl {
 }
 
 /// What the HCL reader saw of a file beyond its value tree, for the
-/// writer to write back ([`Layout::Hcl`]): which keys are blocks, and the
-/// source of every expression.
-#[derive(Debug, Clone, PartialEq, Default)]
+/// writer to write back ([`Layout::Hcl`]): see [`Notes`]. They are made
+/// when they are first asked for: who only reads a file has no use for them.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct HclLayout {
+    /// What they are made from.
+    read: Option<Arc<Read>>,
+    notes: OnceLock<Arc<Notes>>,
+    /// Whether the tree written may have moved values since they were
+    /// read (`set --jq`, `fix.jq`): an expression's value is then also
+    /// looked for away from its place. A point edit moves nothing it does
+    /// not account for ([`HclLayout::after_edit`]).
+    moved: bool,
+}
+
+/// Whether the notes were made yet makes no difference.
+impl PartialEq for HclLayout {
+    fn eq(&self, other: &Self) -> bool {
+        self.moved == other.moved && self.notes() == other.notes()
+    }
+}
+
+/// Which keys of a tree are blocks, and the source of every expression.
+#[derive(Debug, PartialEq, Default)]
+struct Notes {
     /// Which keys were read as blocks, with how many labels.
     ///
     /// A key is addressed by its path from the root: the keys down to the
@@ -143,11 +159,6 @@ pub(crate) struct HclLayout {
     /// string it read as, the last segment. Written as a string, such a key
     /// would be a literal key, no longer the expression.
     keys: HashMap<Vec<String>, String>,
-    /// Whether the tree written may have moved values since they were
-    /// read (`set --jq`, `fix.jq`): an expression's value is then also
-    /// looked for away from its place. A point edit moves nothing it does
-    /// not account for ([`HclLayout::after_edit`]).
-    moved: bool,
 }
 
 /// One expression the reader saw: what it read as, and its source.
@@ -157,24 +168,152 @@ struct Expr {
     source: String,
 }
 
-impl HclLayout {
+impl Notes {
     /// Note that the key `path` ends in is a block type with `labels`
     /// labels.
     fn record(&mut self, path: &[String], labels: usize) {
-        self.blocks
-            .entry(path.to_vec())
-            .and_modify(|seen| {
-                if *seen != Some(labels) {
-                    *seen = None;
+        if let Some(seen) = self.blocks.get_mut(path) {
+            if *seen != Some(labels) {
+                *seen = None;
+            }
+        } else {
+            self.blocks.insert(path.to_vec(), Some(labels));
+        }
+    }
+}
+
+/// A tree as it was read, and what [`Notes`] are made of.
+#[derive(Debug)]
+struct Read {
+    value: Arc<Value>,
+    nodes: Arc<NodeTable>,
+    marks: Marks,
+}
+
+/// What the reader marks nodes with, each list in the order of the nodes.
+#[derive(Debug, Default)]
+struct Marks {
+    /// The values under a block type, with the labels of its blocks.
+    blocks: Vec<(NodeId, usize)>,
+    /// [`Notes::exprs`].
+    exprs: Vec<Mark>,
+    /// [`Notes::keys`].
+    keys: Vec<Mark>,
+    /// The sources of both, one after another.
+    sources: String,
+}
+
+/// A node, and where its source is in [`Marks::sources`].
+#[derive(Debug, Clone)]
+struct Mark {
+    node: NodeId,
+    source: std::ops::Range<usize>,
+}
+
+impl Read {
+    fn notes(&self) -> Notes {
+        let mut noting = Noting {
+            nodes: &self.nodes,
+            sources: &self.marks.sources,
+            blocks: &self.marks.blocks,
+            exprs: &self.marks.exprs,
+            keys: &self.marks.keys,
+            notes: Notes::default(),
+        };
+        noting.node(make::ROOT, &self.value, &mut Vec::new(), &mut Vec::new());
+        noting.notes
+    }
+}
+
+/// One walk over the nodes, down to the marked ones.
+struct Noting<'a> {
+    nodes: &'a NodeTable,
+    sources: &'a str,
+    /// The marks of the nodes the walk did not come to yet.
+    blocks: &'a [(NodeId, usize)],
+    exprs: &'a [Mark],
+    keys: &'a [Mark],
+    notes: Notes,
+}
+
+impl Noting<'_> {
+    /// Notes what the node `id`, which reads as `value`, and those below it
+    /// are marked with: `exact` is its path as [`Notes::exprs`] addresses
+    /// it, `keys` as [`Notes::blocks`] does.
+    fn node(&mut self, id: NodeId, value: &Value, exact: &mut Vec<String>, keys: &mut Vec<String>) {
+        if let Some((&(_, labels), rest)) = self.blocks.split_first().filter(|(b, _)| b.0 == id) {
+            self.notes.record(keys, labels);
+            self.blocks = rest;
+        }
+        if let Some((mark, rest)) = self.exprs.split_first().filter(|(e, _)| e.node == id) {
+            let expr = Expr {
+                value: value.clone(),
+                source: self.sources[mark.source.clone()].to_owned(),
+            };
+            self.notes.exprs.insert(exact.clone(), expr);
+            self.exprs = rest;
+        }
+        if let Some((mark, rest)) = self.keys.split_first().filter(|(k, _)| k.node == id) {
+            let source = self.sources[mark.source.clone()].to_owned();
+            self.notes.keys.insert(exact.clone(), source);
+            self.keys = rest;
+        }
+        let nodes = self.nodes;
+        for (at, child) in nodes.children(id).enumerate() {
+            let next = self.next();
+            if next >= nodes.past(id) {
+                return;
+            }
+            if next >= nodes.past(child) {
+                continue;
+            }
+            match value {
+                Value::Array(items) => {
+                    exact.push(at.to_string());
+                    self.node(child, &items[at], exact, keys);
                 }
-            })
-            .or_insert(Some(labels));
+                Value::Map(members) => {
+                    // The nodes of a map are in its order.
+                    let (key, member) = members.get_index(at).expect("a node has a value");
+                    exact.push(key.clone());
+                    keys.push(key.clone());
+                    self.node(child, member, exact, keys);
+                    keys.pop();
+                }
+                _ => return,
+            }
+            exact.pop();
+        }
+    }
+
+    /// The next node with a mark.
+    fn next(&self) -> NodeId {
+        let marks = [self.exprs.first(), self.keys.first()];
+        let marks = marks.into_iter().flatten().map(|mark| mark.node);
+        let blocks = self.blocks.first().map(|(node, _)| *node);
+        marks.chain(blocks).min().unwrap_or(NodeId::MAX)
+    }
+}
+
+impl HclLayout {
+    fn of(read: Read) -> Self {
+        Self {
+            read: Some(Arc::new(read)),
+            ..Self::default()
+        }
+    }
+
+    fn notes(&self) -> &Notes {
+        self.notes.get_or_init(|| {
+            let notes = self.read.as_ref().map(|read| read.notes());
+            Arc::new(notes.unwrap_or_default())
+        })
     }
 
     /// How many labels the blocks of the key `path` ends in carry, if that
     /// key was read as a block type with one label count.
     fn labels_at(&self, path: &[String]) -> Option<usize> {
-        self.blocks.get(path).copied().flatten()
+        self.notes().blocks.get(path).copied().flatten()
     }
 
     /// This layout, for a tree a transform may have moved values in.
@@ -197,7 +336,8 @@ impl HclLayout {
     /// expression: what it holds is the expression's to compute, and no
     /// value dq could write there would stay that expression.
     pub(crate) fn after_edit(&self, action: &str, path: &[String], in_array: bool) -> Result<Self> {
-        if let Some((at, expr)) = self
+        let notes = self.notes();
+        if let Some((at, expr)) = notes
             .exprs
             .iter()
             .filter(|(at, _)| at.len() < path.len() && path.starts_with(at))
@@ -238,18 +378,22 @@ impl HclLayout {
             }
             Some(at)
         };
-        Ok(Self {
-            blocks: self.blocks.clone(),
-            exprs: self
+        let notes = Notes {
+            blocks: notes.blocks.clone(),
+            exprs: notes
                 .exprs
                 .iter()
                 .filter_map(|(at, expr)| Some((after(at)?, expr.clone())))
                 .collect(),
-            keys: self
+            keys: notes
                 .keys
                 .iter()
                 .filter_map(|(at, source)| Some((after(at)?, source.clone())))
                 .collect(),
+        };
+        Ok(Self {
+            read: None,
+            notes: Arc::new(notes).into(),
             moved: false,
         })
     }
@@ -258,7 +402,8 @@ impl HclLayout {
     /// expression keys elsewhere or not at all: the edit replaced, removed or
     /// moved one.
     pub(crate) fn notes_differ(&self, other: &Self) -> bool {
-        self.exprs != other.exprs || self.keys != other.keys
+        let (before, after) = (self.notes(), other.notes());
+        before.exprs != after.exprs || before.keys != after.keys
     }
 }
 
@@ -275,127 +420,90 @@ fn has_template_marker(s: &str) -> bool {
 }
 
 /// How a key of one body was read.
-#[derive(Clone, Copy)]
 enum Slot {
     Attribute,
     /// Blocks carrying this many labels.
-    Block(usize),
+    Blocks {
+        labels: usize,
+        level: Level,
+    },
 }
 
-/// One read of an HCL body tree into a [`Value`].
+/// What is under a block type, or under a label of it: the next labels, or
+/// the bodies.
+struct Level {
+    group: GroupId,
+    /// The levels below, in the order of the labels.
+    below: Vec<Level>,
+}
+
+impl Level {
+    fn new(group: GroupId) -> Self {
+        Self {
+            group,
+            below: Vec::new(),
+        }
+    }
+}
+
+/// One read of an HCL body tree into a [`Value`], and its nodes.
 struct Reader<'a> {
     /// The source, for the line and column of an error.
     text: &'a str,
-    /// The keys from the root down to the body being read, as
-    /// [`HclLayout::blocks`] addresses them.
-    path: Vec<String>,
-    layout: HclLayout,
-}
-
-/// What the reader notes of a value: what an expression read as and its
-/// source ([`HclLayout::exprs`]), the source of an object key
-/// ([`HclLayout::keys`]), or where in the file the value is.
-#[derive(Debug, Clone)]
-enum Note {
-    Expr(Expr),
-    Key(String),
-    At(Start),
-}
-
-/// Where in the file a value is.
-#[derive(Debug, Clone)]
-struct Start {
-    /// Its first byte.
-    start: usize,
-    /// The lines it is the text of, when it is a heredoc's content.
-    heredoc: Option<HeredocLines>,
-}
-
-/// The lines of a heredoc's content.
-#[derive(Debug, Clone)]
-struct HeredocLines {
-    /// From the start of the first line to the end of the last.
-    range: std::ops::Range<usize>,
-    /// How many characters `<<-` takes off each line; 0 for `<<`.
-    indent: u32,
-}
-
-impl Start {
-    /// A value that starts at the byte `start`.
-    fn at(start: usize) -> Self {
-        Self {
-            start,
-            heredoc: None,
-        }
-    }
-
-    /// Where the value `expr`, read as `value`, is: its first byte, but a
-    /// heredoc with content is at that content, less the indent `<<-` takes
-    /// off its first line.
-    fn of(text: &str, expr: &EditExpression, value: &Value) -> Option<Self> {
-        if let (EditExpression::HeredocTemplate(heredoc), Value::String(content)) = (expr, value)
-            && !heredoc.template.is_empty()
-            && let Some(range) = heredoc.template.span()
-            && let Some(lines) = text.get(range.clone())
-        {
-            let first = |text: &str| text.split('\n').next().unwrap_or_default().len();
-            let cut = cut_from_line(
-                &lines.as_bytes()[..first(lines)],
-                &content.as_bytes()[..first(content)],
-            );
-            return Some(Self {
-                start: range.start + cut.unwrap_or(0),
-                heredoc: Some(HeredocLines {
-                    range,
-                    indent: heredoc
-                        .indent()
-                        .map_or(0, |indent| u32::try_from(indent).unwrap_or(u32::MAX - 1)),
-                }),
-            });
-        }
-        expr.span().map(|span| Self::at(span.start))
-    }
-}
-
-/// The notes of a body, each by its path from that body.
-type BodyNotes = Vec<(Vec<String>, Note)>;
-
-impl Start {
-    /// The place of the value: a position and nothing more — empty, with no
-    /// lines: only a textual edit reads the rest, and HCL has none. That of
-    /// a heredoc covers its content, with the baseline that places what a
-    /// rule finds inside it.
-    fn place(self) -> Place {
-        let start = self.start;
-        let (lines, indent) = match &self.heredoc {
-            Some(heredoc) => (heredoc.range.clone(), heredoc.indent),
-            None => (start..start, 0),
-        };
-        Place {
-            span: Some(ValueSpan {
-                value_range: start..lines.end,
-                line_range: lines,
-                indent,
-                context: SpanContext::BlockMapValue,
-            }),
-            baseline: self.heredoc.map(|_| InlineBaseline {
-                byte_start: 0,
-                line: 1,
-                col: indent + 1,
-            }),
-        }
-    }
+    parts: Assembly,
+    /// The marks, with the numbers of the nodes and groups of `parts`.
+    marks: Marks,
 }
 
 impl Reader<'_> {
+    /// The value of `body`, all of the file `text`; its nodes, and what
+    /// they are marked with.
+    fn read(text: &str, body: EditBody) -> Result<(Value, NodeTable, Marks)> {
+        let mut reader = Reader {
+            text,
+            parts: Assembly::new(Syntax::Hcl, text.len() / 16 + 1),
+            marks: Marks::default(),
+        };
+        let root = reader.parts.group(Kind::Object, None);
+        let value = reader.body_to_value(body, root)?;
+        let read = reader.marks;
+        let mut marks = Marks {
+            sources: read.sources,
+            ..Marks::default()
+        };
+        // The marks of the nodes `from`, which are in the order of the text,
+        // once these are at `to`.
+        let moved = |marks: &[Mark], from: &std::ops::Range<NodeId>, to: NodeId| {
+            let first = marks.partition_point(|mark| mark.node < from.start);
+            let marks = &marks[first..];
+            let end = marks.partition_point(|mark| mark.node < from.end);
+            let moved = marks[..end].iter().map(|mark| Mark {
+                node: mark.node - from.start + to,
+                source: mark.source.clone(),
+            });
+            moved.collect::<Vec<_>>()
+        };
+        let nodes = reader.parts.into_table(root, |placed| match placed {
+            Placed::Nodes { from, to } => {
+                marks.exprs.extend(moved(&read.exprs, &from, to));
+                marks.keys.extend(moved(&read.keys, &from, to));
+            }
+            Placed::Group { id, to } => {
+                // Groups are marked as they are made, so in order.
+                if let Ok(at) = read.blocks.binary_search_by_key(&id, |(group, _)| *group) {
+                    marks.blocks.push((to, read.blocks[at].1));
+                }
+            }
+        })?;
+        Ok((value, nodes, marks))
+    }
+
     /// Convert a body (top-level or nested block body), as `hcl-edit` reads
-    /// it, into our `Value`.
+    /// it, into our `Value`, its nodes going into `group`. What is read goes
+    /// at once, so that it and the value are not both there as a whole.
     ///
     /// Each attribute in the body becomes a `key → value` entry in the
-    /// result map: its expression is turned into `hcl-rs` types as
-    /// `hcl::parse` would (`From<hcl_edit::expr::Expression>`), then into a
-    /// `Value`, and every number literal that `hcl-rs` misreads is put back
-    /// ([`restore_in_expression`]). Each block is grouped under its
+    /// result map ([`Reader::expression`]). Each block is grouped under its
     /// identifier, one level of nesting per label (per the `HCL backend
     /// block parses to nested map` spec scenario); blocks repeated with the
     /// same type and labels become a list of their bodies
@@ -406,23 +514,16 @@ impl Reader<'_> {
     /// [`Error::Parse`] from [`Reader::check_expression_keys`], and for a body
     /// whose keys one map cannot hold apart: an attribute and a block of
     /// one name, or blocks of one type with different label counts.
-    ///
-    /// Returns the body's value, and the notes of what is in it by their
-    /// paths from the body.
-    fn body_to_value(&mut self, body: &EditBody) -> Result<(Value, BodyNotes)> {
+    fn body_to_value(&mut self, body: EditBody, group: GroupId) -> Result<Value> {
         let mut out: Map = Map::new();
-        let mut slots: HashMap<String, Slot> = HashMap::new();
-        let mut notes = BodyNotes::new();
-        // Where each block starts and the notes of its body, by the block's
-        // type and labels, one entry per repeat: a repeated block's bodies
-        // become a list, and the path of each note takes its index.
-        let mut blocks: IndexMap<Vec<String>, Vec<(Option<usize>, BodyNotes)>> = IndexMap::new();
-        for structure in body.iter() {
+        // How each key of `out` was read, in its order.
+        let mut slots: Vec<Slot> = Vec::new();
+        for structure in body {
             match structure {
                 EditStructure::Attribute(attr) => {
-                    let key = attr.key.as_str().to_owned();
+                    let key = attr.key.as_str();
                     // `hcl-edit` refuses an attribute defined twice.
-                    if let Some(Slot::Block(_)) = slots.get(&key) {
+                    if out.contains_key(key) {
                         return Err(self.clash(
                             attr.span(),
                             &format!(
@@ -431,51 +532,23 @@ impl Reader<'_> {
                             ),
                         ));
                     }
-                    let expr = Expression::from(attr.value.clone());
-                    self.check_expression_keys(&expr, &attr.value)?;
-                    let mut val = hcl_value_to_value(HclValue::from(expr));
-                    restore_in_expression(&attr.value, &mut val);
-                    let mut path = vec![key.clone()];
-                    collect_exprs(self.text, &attr.value, &val, &mut path, &mut notes);
-                    collect_positions(self.text, &attr.value, &val, &mut path, &mut notes);
-                    slots.insert(key.clone(), Slot::Attribute);
-                    out.insert(key, val);
+                    let value = self.expression(&attr.value)?;
+                    let start = self.key(key, attr.key.span());
+                    self.place(&attr.value, &value, true);
+                    self.parts.add_entries(group, start);
+                    slots.push(Slot::Attribute);
+                    out.insert(key.to_owned(), value);
                 }
                 EditStructure::Block(block) => {
-                    let (at, body_notes) = self.insert_block(&mut out, &mut slots, block)?;
-                    let start = block.ident.span().map(|span| span.start);
-                    blocks.entry(at).or_default().push((start, body_notes));
+                    self.insert_block(&mut out, &mut slots, group, block)?;
                 }
             }
         }
-        for (at, bodies) in blocks {
-            // The type, each label under it and, with repeats, their list.
-            if let Some(&(Some(start), _)) = bodies.first() {
-                notes.extend(
-                    (1..=at.len()).map(|len| (at[..len].to_vec(), Note::At(Start::at(start)))),
-                );
-            }
-            let repeated = bodies.len() > 1;
-            for (index, (start, body)) in bodies.into_iter().enumerate() {
-                let mut to_body = at.clone();
-                if repeated {
-                    to_body.push(index.to_string());
-                    if let Some(start) = start {
-                        notes.push((to_body.clone(), Note::At(Start::at(start))));
-                    }
-                }
-                for (rest, note) in body {
-                    let mut path = to_body.clone();
-                    path.extend(rest);
-                    notes.push((path, note));
-                }
-            }
-        }
-        Ok((Value::Map(out), notes))
+        Ok(Value::Map(out))
     }
 
-    /// Insert a block into `parent` honouring the labels-as-keys nesting
-    /// rule.
+    /// Insert a block into `parent`, the body `group` with the keys `slots`,
+    /// honouring the labels-as-keys nesting rule.
     ///
     /// `block_type "a" "b" {}` becomes `parent[block_type] → Map[a] →
     /// Map[b] → body_value`. A block whose type and labels an earlier block
@@ -488,26 +561,27 @@ impl Reader<'_> {
     /// [`Error::Parse`] when the block's type is an attribute of this body,
     /// or a type earlier blocks of this body carried a different number of
     /// labels for: a map level cannot hold both labels and a body.
-    ///
-    /// Returns the block's type and labels, and the notes of its body by
-    /// their paths from the body.
     fn insert_block(
         &mut self,
         parent: &mut Map,
-        slots: &mut HashMap<String, Slot>,
-        block: &EditBlock,
-    ) -> Result<(Vec<String>, BodyNotes)> {
-        let identifier = block.ident.as_str().to_owned();
-        let labels: Vec<String> = block
-            .labels
-            .iter()
-            .map(|l| match l {
-                EditLabel::Ident(id) => id.as_str().to_owned(),
-                EditLabel::String(s) => s.as_str().to_owned(),
-            })
-            .collect();
-        match slots.get(&identifier) {
-            Some(Slot::Attribute) => {
+        slots: &mut Vec<Slot>,
+        group: GroupId,
+        block: EditBlock,
+    ) -> Result<()> {
+        let identifier = block.ident.as_str();
+        let count = block.labels.len();
+        let start = block.ident.span().map(|span| span.start);
+        let (at, mut made, mut value) =
+            self.member(parent, group, identifier, block.ident.span(), start);
+        if let Some(id) = made {
+            self.marks.blocks.push((id, count));
+            slots.push(Slot::Blocks {
+                labels: count,
+                level: Level::new(id),
+            });
+        }
+        let mut level = match &mut slots[at] {
+            Slot::Attribute => {
                 return Err(self.clash(
                     block.span(),
                     &format!(
@@ -516,46 +590,277 @@ impl Reader<'_> {
                     ),
                 ));
             }
-            Some(Slot::Block(count)) if *count != labels.len() => {
+            Slot::Blocks { labels, .. } if *labels != count => {
                 return Err(self.clash(
                     block.span(),
                     &format!(
                         "block {identifier:?} has {} here and {} on an earlier {identifier:?} \
                          block of the same body; dq nests one map level per label and would \
                          lose one",
-                        label_count(labels.len()),
-                        label_count(*count),
+                        label_count(count),
+                        label_count(*labels),
                     ),
                 ));
             }
+            Slot::Blocks { level, .. } => level,
+        };
+        for label in &block.labels {
+            let (label, span) = match label {
+                EditLabel::Ident(label) => (label.as_str(), label.span()),
+                EditLabel::String(label) => (label.as_str(), label.span()),
+            };
+            // Label maps hold nothing but labels, as the check above keeps
+            // every block of this type at one label count.
+            let Value::Map(labels) = value else {
+                unreachable!("a label level holds only labels");
+            };
+            let at;
+            (at, made, value) = self.member(labels, level.group, label, span, start);
+            level.below.extend(made.map(Level::new));
+            level = &mut level.below[at];
+        }
+        if made.is_some() {
+            *value = self.body_to_value(block.body, level.group)?;
+            return Ok(());
+        }
+        if let Value::Map(_) = value {
+            let first = std::mem::replace(value, Value::Null);
+            *value = Value::Array(vec![first]);
+            self.parts.wrap(level.group);
+        }
+        let id = self.parts.group(Kind::Object, start);
+        self.parts.add(level.group, Content::Item { id });
+        let body = self.body_to_value(block.body, id)?;
+        if let Value::Array(bodies) = value {
+            bodies.push(body);
+        }
+        Ok(())
+    }
+
+    /// The place of `key` in `map`, which is `group`, and its value. When it
+    /// is not there it is put there, with an empty map and a group that
+    /// starts at `start`: that group is given too.
+    fn member<'m>(
+        &mut self,
+        map: &'m mut Map,
+        group: GroupId,
+        key: &str,
+        span: Option<std::ops::Range<usize>>,
+        start: Option<usize>,
+    ) -> (usize, Option<GroupId>, &'m mut Value) {
+        let (at, made) = match map.get_index_of(key) {
+            Some(at) => (at, None),
+            None => {
+                let key_node = self.key(key, span);
+                let id = self.parts.group(Kind::Object, start);
+                self.parts.add(group, Content::Member { key: key_node, id });
+                map.insert(key.to_owned(), Value::Map(Map::new()));
+                (map.len() - 1, Some(id))
+            }
+        };
+        let (_, value) = map
+            .get_index_mut(at)
+            .expect("a member was there or put there");
+        (at, made, value)
+    }
+
+    /// Puts a node there for `key`, which is at `span`.
+    fn key(&mut self, key: &str, span: Option<std::ops::Range<usize>>) -> NodeId {
+        let nodes = &mut self.parts.nodes;
+        // Of a string what is between its quotes, when it has no escape.
+        let bare = span.and_then(|span| match self.text.get(span.clone())? {
+            source if source == key => Some(span),
+            source => {
+                let inner = source.strip_prefix('"')?.strip_suffix('"')?;
+                (inner == key).then_some(span.start + 1..span.end - 1)
+            }
+        });
+        match bare {
+            Some(span) => nodes.source_node(Kind::Key, span.start, span.end, false),
+            None => nodes.stored_key(key),
+        }
+        nodes.len() - 1
+    }
+
+    /// What `expr` reads as: what `hcl::parse` and [`HclValue`] make of it,
+    /// but with every number that is misread there put back
+    /// ([`restore_in_expression`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Reader::check_expression_keys`].
+    fn expression(&self, expr: &EditExpression) -> Result<Value> {
+        // What most expressions are is made at once.
+        match expr {
+            EditExpression::Null(_) => return Ok(Value::Null),
+            EditExpression::Bool(value) => return Ok(Value::Bool(*value.value())),
+            EditExpression::String(text) => return Ok(Value::String(text.value().clone())),
+            EditExpression::Number(number) => {
+                let mut value = hcl_number_to_value(number.value());
+                restore_in_expression(expr, &mut value);
+                return Ok(value);
+            }
+            EditExpression::Array(items) => {
+                let items = items.iter().map(|item| self.expression(item));
+                return Ok(Value::Array(items.collect::<Result<_>>()?));
+            }
+            EditExpression::Object(object) => {
+                if let Some(members) = self.plain_members(object)? {
+                    return Ok(Value::Map(members));
+                }
+            }
             _ => {}
         }
-        slots.insert(identifier.clone(), Slot::Block(labels.len()));
+        let read = Expression::from(expr.clone());
+        self.check_expression_keys(&read, expr)?;
+        let mut value = hcl_value_to_value(HclValue::from(read));
+        restore_in_expression(expr, &mut value);
+        Ok(value)
+    }
 
-        let depth = self.path.len();
-        self.path.push(identifier.clone());
-        self.layout.record(&self.path, labels.len());
-        self.path.extend(labels.iter().cloned());
-        let body = self.body_to_value(&block.body);
-        self.path.truncate(depth);
-        let (body, notes) = body?;
-        let mut at = Vec::with_capacity(labels.len() + 1);
-        at.push(identifier.clone());
-        at.extend(labels.iter().cloned());
-
-        // Walk into `parent[identifier]`, then one map per label but the
-        // last: label maps hold nothing but labels, as the slot check above
-        // keeps every block of this type at one label count.
-        let Some((last, inner)) = labels.split_last() else {
-            add_repeat(parent, identifier, body);
-            return Ok((at, notes));
-        };
-        let mut map = label_map(parent, identifier);
-        for label in inner {
-            map = label_map(map, label.clone());
+    /// The members of an object whose keys are all names or plain strings,
+    /// none twice; `None` for any other object.
+    fn plain_members(&self, object: &EditObject) -> Result<Option<Map>> {
+        if object.iter().any(|(key, _)| plain_key(key).is_none()) {
+            return Ok(None);
         }
-        add_repeat(map, last.clone(), body);
-        Ok((at, notes))
+        let mut out = Map::with_capacity(object.len());
+        for (key, member) in object.iter() {
+            let Some(key) = plain_key(key).filter(|key| !out.contains_key(key)) else {
+                return Ok(None);
+            };
+            out.insert(key.to_owned(), self.expression(member.expr())?);
+        }
+        Ok(Some(out))
+    }
+
+    /// Puts the nodes of `expr`, read as `value`, there: where it starts,
+    /// and every item and member inside it. A value in parentheses is at
+    /// the parenthesis, unless it is a heredoc; what is inside it, at its
+    /// own place. `noting` says whether to mark the expressions.
+    fn place(&mut self, expr: &EditExpression, value: &Value, noting: bool) {
+        let noting = noting && self.mark(expr, value);
+        let mut inner = expr;
+        while let EditExpression::Parenthesis(outer) = inner {
+            inner = outer.inner();
+        }
+        let start = expr.span().map(|span| span.start);
+        match (inner, value) {
+            (EditExpression::Array(items), Value::Array(values)) => {
+                let id = self.parts.nodes.open_at(Kind::Array, start);
+                for (item, value) in items.iter().zip(values) {
+                    self.place(item, value, noting);
+                }
+                self.parts.nodes.close(id);
+            }
+            // The members of the map are those of the object, in its order:
+            // an object whose keys repeat was refused.
+            (EditExpression::Object(object), Value::Map(map)) => {
+                let id = self.parts.nodes.open_at(Kind::Object, start);
+                for ((object_key, member), (key, value)) in object.iter().zip(map) {
+                    let key = self.key(key, object_key.span());
+                    // A number key reads as the same key written as a string.
+                    if noting
+                        && let ObjectKey::Expression(read) = object_key
+                        && !matches!(read, EditExpression::String(_) | EditExpression::Number(_))
+                    {
+                        let mark = self.source(key + 1, object_key.span());
+                        self.marks.keys.extend(mark);
+                    }
+                    self.place(member.expr(), value, noting);
+                }
+                self.parts.nodes.close(id);
+            }
+            (EditExpression::HeredocTemplate(heredoc), Value::String(content))
+                if !heredoc.template.is_empty() =>
+            {
+                self.place_heredoc(heredoc, content);
+            }
+            (EditExpression::HeredocTemplate(_), _) => {
+                let start = inner.span().map(|span| span.start);
+                self.parts.nodes.open_at(Kind::Scalar, start);
+            }
+            _ => {
+                self.parts.nodes.open_at(Kind::Scalar, start);
+            }
+        }
+    }
+
+    /// Puts a node there for `heredoc`, which reads as `content`: it starts
+    /// at its content, less the indent `<<-` takes off its first line.
+    fn place_heredoc(&mut self, heredoc: &EditHeredoc, content: &str) {
+        let range = heredoc.template.span();
+        let Some((range, lines)) = range.and_then(|range| {
+            let lines = self.text.get(range.clone())?;
+            Some((range, lines))
+        }) else {
+            self.parts
+                .nodes
+                .open_at(Kind::Scalar, heredoc.span().map(|span| span.start));
+            return;
+        };
+        let first = |text: &str| text.split('\n').next().unwrap_or_default().len();
+        let cut = cut_from_line(
+            &lines.as_bytes()[..first(lines)],
+            &content.as_bytes()[..first(content)],
+        );
+        let indent = heredoc
+            .indent()
+            .map_or(0, |indent| u32::try_from(indent).unwrap_or(u32::MAX - 1));
+        let nodes = &mut self.parts.nodes;
+        nodes.source_node(
+            Kind::Scalar,
+            range.start + cut.unwrap_or(0),
+            range.end,
+            false,
+        );
+        nodes.add_baseline(InlineBaseline {
+            byte_start: 0,
+            line: 1,
+            col: indent + 1,
+        });
+    }
+
+    /// Marks the node that comes next, of `expr` read as `value`, when a
+    /// value cannot spell it: an expression other than a literal, an array
+    /// or an object of literal keys — and a string holding `${` or `%{`,
+    /// which the writer would escape. Returns whether what is inside is to
+    /// be marked too: the items of an array and the members of an object. An
+    /// object with a key that is an expression is marked whole, so a point
+    /// edit inside it is refused; its keys and members are marked as well,
+    /// for a transform that edits the object to write each that stays as it
+    /// was.
+    fn mark(&mut self, expr: &EditExpression, value: &Value) -> bool {
+        let (whole, inside) = match (expr, value) {
+            (EditExpression::Null(_) | EditExpression::Bool(_) | EditExpression::Number(_), _) => {
+                (false, false)
+            }
+            (EditExpression::String(_), Value::String(s)) => (has_template_marker(s), false),
+            (EditExpression::Array(items), Value::Array(values)) if items.len() == values.len() => {
+                (false, true)
+            }
+            (EditExpression::Object(object), Value::Map(map)) if object.len() == map.len() => (
+                !object.iter().all(|(key, _)| plain_key(key).is_some()),
+                true,
+            ),
+            _ => (true, false),
+        };
+        if whole {
+            let mark = self.source(self.parts.nodes.len(), expr.span());
+            self.marks.exprs.extend(mark);
+        }
+        inside
+    }
+
+    /// A mark of `node` with the source at `span`.
+    fn source(&mut self, node: NodeId, span: Option<std::ops::Range<usize>>) -> Option<Mark> {
+        let sources = &mut self.marks.sources;
+        let start = sources.len();
+        sources.push_str(self.text.get(span?)?);
+        Some(Mark {
+            node,
+            source: start..sources.len(),
+        })
     }
 
     /// Fail on an object whose keys repeat once they are the strings a
@@ -625,161 +930,21 @@ impl Reader<'_> {
     }
 }
 
+/// The text of `key`, when it is a name or a plain string.
+fn plain_key(key: &ObjectKey) -> Option<&str> {
+    match key {
+        ObjectKey::Ident(key) => Some(key.as_str()),
+        ObjectKey::Expression(EditExpression::String(key)) => Some(key.as_str()),
+        ObjectKey::Expression(_) => None,
+    }
+}
+
 /// `1 label`, `0 labels`.
 fn label_count(count: usize) -> String {
     if count == 1 {
         "1 label".to_owned()
     } else {
         format!("{count} labels")
-    }
-}
-
-/// The map of labels at `parent[key]`, made if it is not there yet.
-fn label_map(parent: &mut Map, key: String) -> &mut Map {
-    match parent.get_or_insert_with(key, || Value::Map(Map::new())) {
-        Value::Map(map) => map,
-        other => unreachable!("a label level holds only labels, not {other:?}"),
-    }
-}
-
-/// Put the block body `body` at `parent[key]`: alone if no block got there
-/// first, else after the bodies there, as a list.
-fn add_repeat(parent: &mut Map, key: String, body: Value) {
-    match parent.get_mut(&key) {
-        None => {
-            parent.insert(key, body);
-        }
-        Some(Value::Array(bodies)) => bodies.push(body),
-        Some(first) => {
-            let first = std::mem::replace(first, Value::Null);
-            parent.insert(key, Value::Array(vec![first, body]));
-        }
-    }
-}
-
-/// Note in `out` every value of `expr` (read as `value`, at `path` from
-/// its body) that a value cannot spell, with its source: an expression
-/// other than a literal, an array or an object of literal keys — and a
-/// string holding `${` or `%{`, which the writer would escape. The items
-/// of an array and the members of an object are looked into. An object
-/// with a key that is an expression is noted whole, so a point edit inside
-/// it is refused, and each such key's source is noted by its member's
-/// path; its members are looked into as well, for a transform that edits
-/// the object to write each key and member that stays as it was.
-fn collect_exprs(
-    text: &str,
-    expr: &EditExpression,
-    value: &Value,
-    path: &mut Vec<String>,
-    out: &mut BodyNotes,
-) {
-    use hcl::edit::expr::ObjectKey;
-    match (expr, value) {
-        (EditExpression::Null(_) | EditExpression::Bool(_) | EditExpression::Number(_), _) => {}
-        (EditExpression::String(_), Value::String(s)) if !has_template_marker(s) => {}
-        (EditExpression::Array(items), Value::Array(values)) if items.len() == values.len() => {
-            for (index, (item, value)) in items.iter().zip(values).enumerate() {
-                path.push(index.to_string());
-                collect_exprs(text, item, value, path, out);
-                path.pop();
-            }
-        }
-        (EditExpression::Object(object), Value::Map(map))
-            if object.len() == map.len()
-                && object.iter().all(|(key, _)| {
-                    matches!(
-                        key,
-                        ObjectKey::Ident(_) | ObjectKey::Expression(EditExpression::String(_))
-                    )
-                }) =>
-        {
-            for ((_, member), (key, value)) in object.iter().zip(map) {
-                path.push(key.clone());
-                collect_exprs(text, member.expr(), value, path, out);
-                path.pop();
-            }
-        }
-        (EditExpression::Object(object), Value::Map(map)) if object.len() == map.len() => {
-            note_whole(text, expr, value, path, out);
-            for ((object_key, member), (key, value)) in object.iter().zip(map) {
-                path.push(key.clone());
-                // A number key reads as the same key written as a string.
-                if let ObjectKey::Expression(key_expr) = object_key
-                    && !matches!(
-                        key_expr,
-                        EditExpression::String(_) | EditExpression::Number(_)
-                    )
-                    && let Some(source) = object_key.span().and_then(|span| text.get(span))
-                {
-                    out.push((path.clone(), Note::Key(source.to_owned())));
-                }
-                collect_exprs(text, member.expr(), value, path, out);
-                path.pop();
-            }
-        }
-        _ => note_whole(text, expr, value, path, out),
-    }
-}
-
-/// Note in `out` where `expr`, read as `value` at `path` from its body,
-/// starts, and every item and member inside it. A value in parentheses is
-/// at the parenthesis, unless it is a heredoc; what is inside it, at its
-/// own place.
-fn collect_positions(
-    text: &str,
-    expr: &EditExpression,
-    value: &Value,
-    path: &mut Vec<String>,
-    out: &mut BodyNotes,
-) {
-    let mut inner = expr;
-    while let EditExpression::Parenthesis(outer) = inner {
-        inner = outer.inner();
-    }
-    let placed = match inner {
-        EditExpression::HeredocTemplate(_) => inner,
-        _ => expr,
-    };
-    if let Some(start) = Start::of(text, placed, value) {
-        out.push((path.clone(), Note::At(start)));
-    }
-    match (inner, value) {
-        (EditExpression::Array(items), Value::Array(values)) => {
-            for (index, (item, value)) in items.iter().zip(values).enumerate() {
-                path.push(index.to_string());
-                collect_positions(text, item, value, path, out);
-                path.pop();
-            }
-        }
-        // The members of the map are those of the object, in its order: an
-        // object whose keys repeat was refused.
-        (EditExpression::Object(object), Value::Map(map)) => {
-            for ((_, member), (key, value)) in object.iter().zip(map) {
-                path.push(key.clone());
-                collect_positions(text, member.expr(), value, path, out);
-                path.pop();
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Note in `out` the expression `expr`, read as `value` at `path`, whole.
-fn note_whole(
-    text: &str,
-    expr: &EditExpression,
-    value: &Value,
-    path: &[String],
-    out: &mut BodyNotes,
-) {
-    if let Some(source) = expr.span().and_then(|span| text.get(span)) {
-        out.push((
-            path.to_vec(),
-            Note::Expr(Expr {
-                value: value.clone(),
-                source: source.to_owned(),
-            }),
-        ));
     }
 }
 
@@ -930,7 +1095,7 @@ fn write_body(map: &Map, layout: Option<&HclLayout>) -> Result<String> {
                 *seen = None;
             }
         };
-        for expr in layout.exprs.values() {
+        for expr in layout.notes().exprs.values() {
             if let Value::String(s) = &expr.value
                 && has_template_marker(s)
             {
@@ -940,7 +1105,7 @@ fn write_body(map: &Map, layout: Option<&HclLayout>) -> Result<String> {
                     .or_insert(Some(expr.source.as_str()));
             }
         }
-        for (at, source) in &layout.keys {
+        for (at, source) in &layout.notes().keys {
             if let Some(key) = at.last() {
                 by_key
                     .entry(key.as_str())
@@ -978,7 +1143,7 @@ fn unsettled_strings<'a>(
     by_string: &HashMap<&'a str, Option<&'a str>>,
 ) -> std::collections::HashSet<&'a str> {
     let mut read_at: HashMap<&str, Vec<&[String]>> = HashMap::new();
-    for (at, expr) in &layout.exprs {
+    for (at, expr) in &layout.notes().exprs {
         if let Value::String(s) = &expr.value
             && let Some((&key, None)) = by_string.get_key_value(s.as_str())
         {
@@ -1184,7 +1349,7 @@ impl<'a> BodyWriter<'a> {
         let Some(layout) = self.layout else {
             return Ok(None);
         };
-        let here = layout.exprs.get(&self.exact);
+        let here = layout.notes().exprs.get(&self.exact);
         if let Some(expr) = here
             && expr.value.same_data(value)
             && !matches!(value, Value::String(s) if self.unsettled.contains(s.as_str()))
@@ -1234,7 +1399,7 @@ impl<'a> BodyWriter<'a> {
     fn object_key(&mut self, key: &str) -> Result<()> {
         if let Some(layout) = self.layout {
             self.exact.push(key.to_owned());
-            let here = layout.keys.get(&self.exact);
+            let here = layout.notes().keys.get(&self.exact);
             self.exact.pop();
             let source = match (here, layout.moved, self.by_key.get(key)) {
                 (Some(source), _, _) => Some(source.as_str()),
@@ -1920,6 +2085,7 @@ mod tests {
 
     fn sources(layout: &HclLayout) -> Vec<(Vec<String>, String)> {
         let mut found: Vec<(Vec<String>, String)> = layout
+            .notes()
             .exprs
             .iter()
             .map(|(at, expr)| (at.clone(), expr.source.clone()))
@@ -1960,14 +2126,14 @@ mod tests {
             ]
         );
         // A number or string key reads as what it writes as.
-        let keys: Vec<_> = layout.keys.iter().collect();
+        let keys: Vec<_> = layout.notes().keys.iter().collect();
         assert_eq!(
             keys,
             vec![(&path(&["t", "(var.k)"]), &"(var.k)".to_owned())]
         );
         // Gone with the object replaced.
         let set = layout.after_edit("set", &path(&["t"]), false).unwrap();
-        assert!(set.keys.is_empty() && layout.notes_differ(&set));
+        assert!(set.notes().keys.is_empty() && layout.notes_differ(&set));
         assert!(!layout.notes_differ(&layout.moved()));
     }
 
@@ -2006,6 +2172,125 @@ mod tests {
             assert_eq!(place(&doc, pointer), want, "{pointer}");
         }
         assert!(doc.spans().is_empty() && !doc.is_write_aware() && doc.edits_by_rewrite());
+    }
+
+    #[test]
+    fn blocks_in_pieces_are_one_tree_with_its_places_and_notes() {
+        let src = "r \"a\" \"x\" {\n  n = f(1)\n}\n\
+                   v = [var.w]\n\
+                   r \"b\" \"x\" {\n  n = f(2)\n}\n\
+                   r \"a\" \"y\" {\n  n = f(3)\n}\n\
+                   q {}\n\
+                   r \"a\" \"x\" {\n  n = f(4)\n  s { n = f(5) }\n}\n";
+        let doc = Hcl.parse(src.as_bytes()).expect("parse");
+        for (pointer, want) in [
+            ("/r/a/x", (1, 1)),
+            ("/r/a/x/0", (1, 1)),
+            ("/r/a/x/0/n", (2, 7)),
+            ("/r/a/x/1", (12, 1)),
+            ("/r/a/x/1/n", (13, 7)),
+            ("/r/a/x/1/s", (14, 3)),
+            ("/r/a/x/1/s/n", (14, 11)),
+            ("/r/a/y/n", (9, 7)),
+            ("/r/b/x/n", (6, 7)),
+            ("/v/0", (4, 6)),
+            ("/q", (11, 1)),
+        ] {
+            assert_eq!(place(&doc, pointer), Some(want), "{pointer}");
+        }
+        let layout = layout_of(src);
+        let notes = [
+            (&["r", "a", "x", "0", "n"][..], "f(1)"),
+            (&["r", "a", "x", "1", "n"], "f(4)"),
+            (&["r", "a", "x", "1", "s", "n"], "f(5)"),
+            (&["r", "a", "y", "n"], "f(3)"),
+            (&["r", "b", "x", "n"], "f(2)"),
+            (&["v", "0"], "var.w"),
+        ];
+        assert_eq!(
+            sources(&layout),
+            notes.map(|(at, source)| (path(at), source.to_owned()))
+        );
+        for (at, labels) in [
+            (&["r"][..], Some(2)),
+            (&["q"], Some(0)),
+            (&["r", "a", "x", "s"], Some(0)),
+            (&["v"], None),
+            (&["r", "a"], None),
+        ] {
+            assert_eq!(layout.labels_at(&path(at)), labels, "{at:?}");
+        }
+    }
+
+    /// Heredocs and expression keys in blocks that repeat and lie apart, their
+    /// labels in another order in the text than in the tree.
+    #[test]
+    fn what_is_noted_in_blocks_in_pieces_goes_with_them() {
+        let src = "s \"b\" \"x\" {\n  h = <<-E\n    one\n  E\n}\n\
+                   s \"a\" \"y\" {\n  o = { (v.k) = v.a }\n}\n\
+                   w {\n  n = f(0)\n}\n\
+                   s \"a\" \"x\" {\n  h = <<-E\n      two\n    E\n}\n\
+                   w {\n  o = { (v.k) = v.b, c = <<E\nthree\nE\n }\n}\n\
+                   s \"b\" \"x\" {\n  o = { (v.k) = v.c }\n}\n\
+                   w {}\n\
+                   s \"b\" \"x\" {\n  h = <<-E\n  last\n  E\n}\n";
+        let doc = Hcl.parse(src.as_bytes()).expect("parse");
+        let shown = serde_json::to_string(doc.value()).expect("is JSON");
+        assert_eq!(
+            shown,
+            r#"{"s":{"b":{"x":[{"h":"one\n"},{"o":{"(v.k)":"${v.c}"}},{"h":"last\n"}]},"a":{"y":{"o":{"(v.k)":"${v.a}"}},"x":{"h":"two\n"}}},"w":[{"n":"${f(0)}"},{"o":{"(v.k)":"${v.b}","c":"three\n"}},{}]}"#
+        );
+        for (pointer, want, baseline) in [
+            ("/s/b/x/0/h", (3, 5), Some(5)),
+            ("/s/b/x/1", (23, 1), None),
+            ("/s/b/x/1/o/(v.k)", (24, 17), None),
+            ("/s/b/x/2/h", (29, 3), Some(3)),
+            ("/s/a/y/o/(v.k)", (7, 17), None),
+            ("/s/a/x/h", (14, 7), Some(7)),
+            ("/w/0/n", (10, 7), None),
+            ("/w/1/o/c", (19, 1), Some(1)),
+            ("/w/2", (26, 1), None),
+        ] {
+            assert_eq!(place(&doc, pointer), Some(want), "{pointer}");
+            let at = Pointer::parse(pointer).unwrap();
+            let col = doc.as_ir().inline_offset_for(&at).map(|from| from.col);
+            assert_eq!(col, baseline, "{pointer}");
+        }
+        let layout = layout_of(src);
+        let mut keys: Vec<_> = layout.notes().keys.keys().cloned().collect();
+        keys.sort();
+        let want = [
+            &["s", "a", "y", "o", "(v.k)"][..],
+            &["s", "b", "x", "1", "o", "(v.k)"],
+            &["w", "1", "o", "(v.k)"],
+        ];
+        assert_eq!(keys, want.map(path));
+        for (at, labels) in [(&["s"][..], Some(2)), (&["w"], Some(0))] {
+            assert_eq!(layout.labels_at(&path(at)), labels, "{at:?}");
+        }
+    }
+
+    #[test]
+    fn an_expression_reads_as_hcl_rs_reads_it() {
+        for expr in [
+            "null",
+            "-3",
+            "1.50",
+            "\"a\\n$${b}\"",
+            "[]",
+            "{}",
+            "[1, [true, {}], \"s\"]",
+            "{ a = 1, \"b c\" = { d = [x.y] }, e = null }",
+            "{ 1 = 2, (v.k) = { a = 1 }, \"${t}\" = 3 }",
+            "({ a = (1) })",
+            "a ? [1] : { b = 2 }",
+        ] {
+            let text = format!("a = {expr}\n");
+            let body = HclValue::from(hcl::parse(&text).expect("hcl-rs reads it"));
+            let doc = Hcl.parse(text.as_bytes()).expect("parse");
+            let shown = |value: &Value| format!("{value:?}");
+            assert_eq!(shown(doc.value()), shown(&hcl_value_to_value(body)));
+        }
     }
 
     #[test]

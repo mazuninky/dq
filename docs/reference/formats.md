@@ -112,10 +112,10 @@ Notes on the table:
 
 ### YAML
 
-YAML 1.2, single documents and `---`-separated streams. Reading goes through
-`serde_norway` for the value tree plus `saphyr-parser` (the low-level event
-API) for a `Pointer → byte range` span map that powers textual edits and
-diagnostic positions. Mapping keys that collapse to the same key (`1` and
+YAML 1.2, single documents and `---`-separated streams. A reader of dq's own
+takes what most files hold; what it does not take, `serde_norway` and
+`saphyr-parser` read, with the same result
+([ir-and-edit-ops.md](ir-and-edit-ops.md)). Mapping keys that collapse to the same key (`1` and
 `"1"`, `true` and `"true"`, `~` and `""`, a big integer and the same digits
 quoted, equal floats, or two collection keys YAML calls equal) are a parse
 error that names the first key and points at the repeat; dq never silently
@@ -190,7 +190,7 @@ compact line per top-level array element, each ending with one line break.
 
 ### TOML
 
-TOML 1.0 through `toml_edit`, which keeps comments, blank lines, inline vs.
+TOML 1.0, read by dq's own reader and, where that gives up, by `toml_edit`. Edits keep comments, blank lines, inline vs.
 table style, dotted keys and datetime literals (`1979-05-27T07:32:00Z` stays
 as written). A TOML document is a table, so a result whose root is not a
 table is refused with "a TOML document is a table, so its root is one, not an

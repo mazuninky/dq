@@ -1,16 +1,13 @@
-//! Reading JSON: one pass over the text fills a [`NodeTable`], and values
-//! are made from the table, all of them or one.
+//! Reading JSON: one pass over the text fills a [`NodeTable`], from which
+//! values are made, all of them or one ([`crate::document::make`]).
 //!
 //! The grammar is RFC 8259 and nothing more: no comments, no trailing
 //! comma, no lone half of a surrogate pair. A byte order mark may open the
 //! text. Containers nest up to [`MAX_DEPTH`] deep.
 
-use std::borrow::Cow;
-
-use crate::Map;
 use crate::Result;
-use crate::document::nodes::{Kind, Node, NodeId, NodeTable};
-use crate::document::{Value, bom_end};
+use crate::document::bom_end;
+use crate::document::nodes::{Kind, NodeTable};
 use crate::error::{Error, char_span, invalid_utf8_span};
 
 /// How deep arrays and objects may nest: reading them, and every walk over
@@ -345,177 +342,12 @@ fn plain_len(bytes: &[u8]) -> usize {
         .unwrap_or(rest.len())
 }
 
-/// A type a JSON value is made into: [`Value`], or that of an engine.
-pub trait FromJson: Sized {
-    /// From `null`, a boolean or a number.
-    fn scalar(value: Value) -> Self;
-
-    /// From a string.
-    fn string(text: Cow<'_, str>) -> Self;
-
-    /// From the items of an array.
-    fn array(items: Vec<Self>) -> Self;
-
-    /// From the members of an object, `len` of them, in the order of the
-    /// text. Of a key given twice the last value counts, at the place of
-    /// the first.
-    fn object<'a>(len: usize, members: impl Iterator<Item = (Cow<'a, str>, Self)>) -> Self;
-}
-
-impl FromJson for Value {
-    fn scalar(value: Value) -> Self {
-        value
-    }
-
-    fn string(text: Cow<'_, str>) -> Self {
-        Self::String(text.into_owned())
-    }
-
-    fn array(items: Vec<Self>) -> Self {
-        Self::Array(items)
-    }
-
-    fn object<'a>(len: usize, members: impl Iterator<Item = (Cow<'a, str>, Self)>) -> Self {
-        let mut map = Map::with_capacity(len);
-        for (key, value) in members {
-            map.insert(key.into_owned(), value);
-        }
-        Self::Map(map)
-    }
-}
-
-/// The node of the whole document in its table.
-pub(crate) const ROOT: NodeId = 0;
-
-/// The value of the node `id` of `nodes`, the table of `source`.
-pub(crate) fn value_of<T: FromJson>(nodes: &NodeTable, id: NodeId, source: &[u8]) -> T {
-    Maker { nodes, source }.make(id, usize::MAX)
-}
-
-/// [`value_of`], a container holding `null` for each of its members.
-pub(crate) fn outline_of(nodes: &NodeTable, id: NodeId, source: &[u8]) -> Value {
-    Maker { nodes, source }.make(id, 1)
-}
-
-struct Maker<'a> {
-    nodes: &'a NodeTable,
-    source: &'a [u8],
-}
-
-impl<'a> Maker<'a> {
-    /// The value of the node `id`, down to the nodes `levels` below it.
-    fn make<T: FromJson>(&self, id: NodeId, levels: usize) -> T {
-        let node = self.nodes.node(id);
-        if levels == 0 {
-            return T::scalar(Value::Null);
-        }
-        match node.kind {
-            Kind::Null | Kind::Scalar => T::scalar(Value::Null),
-            Kind::True => T::scalar(Value::Bool(true)),
-            Kind::False => T::scalar(Value::Bool(false)),
-            Kind::Number => T::scalar(number(literal_of(node, self.source))),
-            Kind::String | Kind::Key => T::string(string_at(node, self.source)),
-            Kind::Array => {
-                let mut items = Vec::with_capacity(self.nodes.children(id).count());
-                items.extend(
-                    self.nodes
-                        .children(id)
-                        .map(|item| self.make(item, levels - 1)),
-                );
-                T::array(items)
-            }
-            Kind::Object => T::object(
-                self.nodes.children(id).count(),
-                self.nodes.children(id).map(|member| {
-                    let key = string_at(self.nodes.node(member - 1), self.source);
-                    (key, self.make(member, levels - 1))
-                }),
-            ),
-        }
-    }
-}
-
-/// The number `literal` spells. One that stays a literal, as no `f64` has
-/// all its digits, has its exponent as `e+2`, however it is written: two
-/// spellings of a number are one value.
-fn number(literal: &str) -> Value {
-    match Value::from_number_literal(literal) {
-        Some(Value::BigFloat(_)) | None => {
-            let spelled = match literal.split_once(['e', 'E']) {
-                Some((digits, power)) if power.starts_with(['+', '-']) => {
-                    format!("{digits}e{power}")
-                }
-                Some((digits, power)) => format!("{digits}e+{power}"),
-                None => literal.to_owned(),
-            };
-            Value::BigFloat(spelled)
-        }
-        Some(number) => number,
-    }
-}
-
-/// The text of the string or key `node` of the JSON text `source`.
-pub(crate) fn string_at<'a>(node: &Node, source: &'a [u8]) -> Cow<'a, str> {
-    unquote(literal_of(node, source), node.is_escaped())
-}
-
-/// How the scalar or key `node` is spelled in `source`.
-fn literal_of<'a>(node: &Node, source: &'a [u8]) -> &'a str {
-    let literal = source.get(node.range()).unwrap_or_default();
-    // The text a table is of is UTF-8.
-    std::str::from_utf8(literal).unwrap_or_default()
-}
-
-/// What the string literal `literal` stands for.
-fn unquote(literal: &str, escaped: bool) -> Cow<'_, str> {
-    let inner = literal
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or_default();
-    if !escaped {
-        return Cow::Borrowed(inner);
-    }
-    let mut out = String::with_capacity(inner.len());
-    let mut rest = inner;
-    while let Some((plain, escape)) = rest.split_once('\\') {
-        out.push_str(plain);
-        let mut after = escape.chars();
-        match after.next() {
-            Some('b') => out.push('\u{8}'),
-            Some('f') => out.push('\u{c}'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('u') => {
-                let code = |digits: Option<&str>| {
-                    digits.and_then(|digits| u16::from_str_radix(digits, 16).ok())
-                };
-                let units = [code(escape.get(1..5)), code(escape.get(7..11))];
-                let is_pair = matches!(units[0], Some(0xD800..=0xDBFF));
-                let units = units.into_iter().take(1 + usize::from(is_pair)).flatten();
-                out.extend(
-                    char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
-                );
-                rest = escape
-                    .get(if is_pair { 11.. } else { 5.. })
-                    .unwrap_or_default();
-                continue;
-            }
-            // `"`, `\` and `/` stand for themselves.
-            Some(c) => out.push(c),
-            None => {}
-        }
-        rest = after.as_str();
-    }
-    out.push_str(rest);
-    Cow::Owned(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::make::value_of;
     use crate::parsers::Json;
-    use crate::{Format, Pointer};
+    use crate::{Format, Map, Pointer, Value};
     use proptest::prelude::*;
 
     fn parse(text: &str) -> Result<Value> {
