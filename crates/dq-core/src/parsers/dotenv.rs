@@ -19,10 +19,11 @@ use std::collections::HashSet;
 
 use std::io::Write;
 
+use crate::Map;
 use camino::Utf8PathBuf;
-use indexmap::IndexMap;
 
 use crate::Result;
+use crate::document::nodes::NodeTable;
 use crate::document::{Document, FormatTag, Layout, Value};
 use crate::error::Error;
 use crate::format::Format;
@@ -42,7 +43,7 @@ impl Format for DotEnv {
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
         let text = std::str::from_utf8(bytes).map_err(|e| Error::invalid_utf8(bytes, e, ".env"))?;
-        let mut out: IndexMap<String, Value> = IndexMap::new();
+        let mut out: Map = Map::new();
         let mut layout = DotEnvLayout::default();
         let mut next_line = 0;
         for raw in text.split('\n') {
@@ -92,7 +93,7 @@ impl Format for DotEnv {
         }
         Ok(Document::value_only(Value::Map(out), FormatTag::DotEnv)
             .with_layout(Layout::DotEnv(layout))
-            .with_source_bytes(bytes))
+            .with_source(bytes.to_vec(), NodeTable::default()))
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -335,7 +336,7 @@ mod tests {
 
     #[test]
     fn write_quotes_value_with_whitespace() {
-        let mut map = IndexMap::new();
+        let mut map = Map::new();
         map.insert("M".to_string(), Value::String("hello world".into()));
         let doc = Document::value_only(Value::Map(map), FormatTag::DotEnv);
         let mut buf: Vec<u8> = Vec::new();

@@ -39,6 +39,7 @@ use crate::file_globs::{compile_glob, without_current_dir};
 use crate::over_files::{MissingFacts, RunOutcome, file_key};
 use crate::rule::{Check, Rule, RuleMatch, format_names, present};
 use crate::rule_dir::{self, WalkedFile};
+use crate::rule_input::RuleInput;
 use crate::ruleset::{RuleSet, RuleSource};
 
 /// Top-level fixture file shape.
@@ -848,17 +849,16 @@ fn evaluate_files(
             file.path,
             file.input.as_bytes(),
             format_name,
+            None,
         ));
         if let Some(format) = file.format.filter(|_| file.parsed) {
             let doc = parse_input(file.input, format).map_err(|err| match file.path {
                 Some(path) if files.len() > 1 => format!("{path}: {err}"),
                 _ => err,
             })?;
-            let mut raised = gathered.add_document(&doc.as_ir());
-            all.add(match file.path {
-                Some(path) => evaluator.evaluate(path, &doc.as_ir(), format_name),
-                None => evaluator.evaluate_unnamed(fixture, &doc.as_ir(), format_name),
-            });
+            let input = RuleInput::new(doc.as_ir());
+            let mut raised = gathered.add_document(&input);
+            all.add(evaluator.evaluate_case(path, file.path, &input, format_name));
             all.rule_errors.append(&mut raised);
         }
         facts.add(gathered);

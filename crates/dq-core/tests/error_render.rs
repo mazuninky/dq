@@ -15,7 +15,6 @@ use std::io;
 use camino::Utf8PathBuf;
 use dq_core::template_guard::TemplateMarker;
 use dq_core::{Error, PathErrorKind, Pointer, Value};
-use indexmap::IndexMap;
 use serde::Serialize;
 
 /// Serializable mirror of the relevant portions of `dq_core::Error`.
@@ -186,24 +185,24 @@ fn view<'a>(e: &'a Error) -> ErrorView<'a> {
 /// Builds `{"server": {"port": 8080, "host": "localhost"}}` for the simple
 /// path-miss scenarios.
 fn doc_with_server() -> Value {
-    let mut server = IndexMap::new();
+    let mut server = dq_core::Map::new();
     server.insert("port".to_owned(), Value::Int(8080));
     server.insert("host".to_owned(), Value::String("localhost".to_owned()));
-    let mut root = IndexMap::new();
+    let mut root = dq_core::Map::new();
     root.insert("server".to_owned(), Value::Map(server));
     Value::Map(root)
 }
 
 /// Builds `{"metadata": {"labels": {"app.kubernetes.io/name": "web"}}}`.
 fn doc_with_kubernetes_labels() -> Value {
-    let mut labels = IndexMap::new();
+    let mut labels = dq_core::Map::new();
     labels.insert(
         "app.kubernetes.io/name".to_owned(),
         Value::String("web".to_owned()),
     );
-    let mut metadata = IndexMap::new();
+    let mut metadata = dq_core::Map::new();
     metadata.insert("labels".to_owned(), Value::Map(labels));
-    let mut root = IndexMap::new();
+    let mut root = dq_core::Map::new();
     root.insert("metadata".to_owned(), Value::Map(metadata));
     Value::Map(root)
 }
@@ -212,12 +211,12 @@ fn doc_with_kubernetes_labels() -> Value {
 fn doc_with_users(n: usize) -> Value {
     let users: Vec<Value> = (1..=n)
         .map(|i| {
-            let mut m = IndexMap::new();
+            let mut m = dq_core::Map::new();
             m.insert("id".to_owned(), Value::Int(i as i64));
             Value::Map(m)
         })
         .collect();
-    let mut root = IndexMap::new();
+    let mut root = dq_core::Map::new();
     root.insert("users".to_owned(), Value::Array(users));
     Value::Map(root)
 }

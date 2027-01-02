@@ -11,3 +11,15 @@ tests:
       See [the docs](https://example.com) for details.
     expected:
       violations: []
+  - name: a no-break space is text
+    input: |
+      See [&nbsp;](https://example.com) for details.
+    expected:
+      violations: []
+  - name: white space alone fires
+    input: |
+      See [ ](https://example.com) for details.
+    expected:
+      violations:
+        - rule: markdown.no-empty-links
+          message_contains: "https://example.com"

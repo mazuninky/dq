@@ -219,7 +219,7 @@ fn frontmatter_after_a_bom_is_read_and_the_bom_written_back() {
 fn a_bom_without_frontmatter_stays_in_the_body() {
     let input = "\u{feff}# Title\n";
     let doc = parse_md(input);
-    assert_eq!(doc.value(), &Value::Map(indexmap::IndexMap::new()));
+    assert_eq!(doc.value(), &Value::Map(dq_core::Map::new()));
     let mut out = Vec::new();
     frontmatter().write(&doc, &mut out).expect("write");
     assert_eq!(out, input.as_bytes());

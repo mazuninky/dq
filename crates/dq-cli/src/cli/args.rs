@@ -8,7 +8,8 @@
 //! - Write-mode flags (`-i`, `--diff`, `--backup`) parse globally and are only
 //!   meaningful for write subcommands (`set`, `del`). Read subcommands gate
 //!   themselves with [`Cli::ensure_no_write_flags`], rejecting any write flag
-//!   with a structured `InvalidInput` so the exit-code mapper produces 6.
+//!   with a structured `InvalidInput` so the exit-code mapper produces 6. `lint`
+//!   and `check` take `--parallel` all the same.
 
 use clap::{Parser, Subcommand};
 
@@ -191,8 +192,9 @@ pub struct Cli {
     #[arg(long = "continue-on-error", global = true)]
     pub continue_on_error: bool,
 
-    /// Number of parallel workers for bulk write operations. `0` uses
-    /// `rayon::current_num_threads()`. Default is sequential (`1`).
+    /// Number of threads that work on files at the same time; `0` is one per
+    /// core. `lint` and `check` use all cores unless told otherwise, and print
+    /// the same on any number of threads; bulk write operations use one thread.
     #[arg(long = "parallel", global = true, value_name = "N")]
     pub parallel: Option<usize>,
 
@@ -260,33 +262,49 @@ impl Cli {
     /// offending flag in a single line, so users do not have to retry to
     /// discover additional rejections.
     pub fn ensure_no_write_flags(&self) -> anyhow::Result<()> {
-        let mut offenders: Vec<&'static str> = Vec::new();
-        if self.in_place {
-            offenders.push("--in-place");
-        }
-        if self.diff {
-            offenders.push("--diff");
-        }
-        if self.backup {
-            offenders.push("--backup");
-        }
-        if self.check {
-            offenders.push("--check");
-        }
-        if self.continue_on_error {
-            offenders.push("--continue-on-error");
-        }
-        // Read commands have no parallel work to do; reject any value of
-        // `--parallel` (including `0`) so users notice the typo instead of
-        // having it silently ignored.
-        if self.parallel.is_some() {
-            offenders.push("--parallel");
-        }
+        // Most read commands have no parallel work to do; any value of
+        // `--parallel` (including `0`) is refused so users notice the typo
+        // instead of having it silently ignored.
+        self.refuse_write_flags(
+            None,
+            "this read-only subcommand (use `set`/`del` for in-place edits)",
+        )
+    }
+
+    /// [`Cli::ensure_no_write_flags`] for `lint` and `check`, which read files
+    /// on several threads and so take `--parallel`.
+    ///
+    /// # Errors
+    ///
+    /// An [`InvalidInput`] error for any other write flag.
+    pub fn ensure_no_write_flags_except_parallel(&self) -> anyhow::Result<()> {
+        self.refuse_write_flags(
+            Some("--parallel"),
+            "this read-only subcommand (use `set`/`del` for in-place edits)",
+        )
+    }
+
+    /// Refuse the write-mode flags that are set, but `accepted`. `command` is
+    /// what does not take them.
+    fn refuse_write_flags(&self, accepted: Option<&str>, command: &str) -> anyhow::Result<()> {
+        let flags = [
+            (self.in_place, "--in-place"),
+            (self.diff, "--diff"),
+            (self.backup, "--backup"),
+            (self.check, "--check"),
+            (self.continue_on_error, "--continue-on-error"),
+            (self.parallel.is_some(), "--parallel"),
+        ];
+        let offenders: Vec<&str> = flags
+            .into_iter()
+            .filter(|(is_set, flag)| *is_set && accepted != Some(*flag))
+            .map(|(_, flag)| flag)
+            .collect();
         if offenders.is_empty() {
             return Ok(());
         }
         Err(anyhow::Error::new(InvalidInput::new(format!(
-            "write-mode flag {} is not accepted by this read-only subcommand (use `set`/`del` for in-place edits)",
+            "write-mode flag {} is not accepted by {command}",
             offenders.join(", "),
         ))))
     }
@@ -357,29 +375,7 @@ impl Cli {
     /// Returns an [`InvalidInput`] error for any rejected flag — same
     /// shape as [`Cli::ensure_no_write_flags`], minus the `--check` entry.
     pub fn ensure_no_write_flags_except_check(&self) -> anyhow::Result<()> {
-        let mut offenders: Vec<&'static str> = Vec::new();
-        if self.in_place {
-            offenders.push("--in-place");
-        }
-        if self.diff {
-            offenders.push("--diff");
-        }
-        if self.backup {
-            offenders.push("--backup");
-        }
-        if self.continue_on_error {
-            offenders.push("--continue-on-error");
-        }
-        if self.parallel.is_some() {
-            offenders.push("--parallel");
-        }
-        if offenders.is_empty() {
-            return Ok(());
-        }
-        Err(anyhow::Error::new(InvalidInput::new(format!(
-            "write-mode flag {} is not accepted by `validate` (only --check is honoured)",
-            offenders.join(", "),
-        ))))
+        self.refuse_write_flags(Some("--check"), "`validate` (only --check is honoured)")
     }
 
     /// The usage error (exit 2) for a `--doc` value `command` cannot
@@ -1043,6 +1039,20 @@ mod tests {
         let err = cli.ensure_no_write_flags().unwrap_err();
         assert!(err.to_string().contains("--parallel"));
         assert!(err.downcast_ref::<InvalidInput>().is_some());
+    }
+
+    #[test]
+    fn lint_takes_parallel_and_no_other_write_flag() {
+        let of = |flags: &[&str]| {
+            let words = [&["dq"], flags, &["lint", "x.yaml"]].concat();
+            let cli = Cli::try_parse_from(words).expect("the flags parse");
+            cli.ensure_no_write_flags_except_parallel()
+        };
+        of(&["--parallel", "4"]).expect("taken");
+        let err = of(&["--parallel", "4", "--check", "-i"]).unwrap_err();
+        assert!(err.downcast_ref::<InvalidInput>().is_some());
+        let text = err.to_string();
+        assert!(text.contains("flag --in-place, --check is"), "{text}");
     }
 
     #[test]

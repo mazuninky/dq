@@ -41,7 +41,7 @@ mod tests {
 
     /// `{x: NaN, y: [-inf]}` as jq hands it back.
     fn non_finite() -> dq_core::Value {
-        let mut map = indexmap::IndexMap::new();
+        let mut map = dq_core::Map::new();
         map.insert("x".to_owned(), dq_core::Value::Float(f64::NAN));
         map.insert(
             "y".to_owned(),

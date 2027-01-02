@@ -574,9 +574,7 @@ mod plugins_enabled {
             file: file.map(Utf8Path::to_path_buf),
             line,
             col,
-            span: None,
             references: Vec::new(),
-            fix: None,
         }
     }
 
@@ -739,7 +737,6 @@ mod plugins_enabled {
             use bindings::dq::plugin::ir::Host as _;
             use bindings::dq::plugin::jq::Host as _;
             use dq_core::FormatTag;
-            use dq_core::ProvenanceMap;
             let value = Value::Map(
                 [
                     ("t".to_owned(), Value::Float(f64::NAN)),
@@ -753,8 +750,7 @@ mod plugins_enabled {
                 .into_iter()
                 .collect(),
             );
-            let prov = ProvenanceMap::new();
-            let ir = Ir::new(&value, &prov, FormatTag::Toml);
+            let ir = Ir::new(&value, FormatTag::Toml);
             let mut state = HostState::new(&ir);
             let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("utf-8");
             assert_eq!(
@@ -802,7 +798,6 @@ mod plugins_enabled {
             use bindings::dq::plugin::ir::Host as _;
             use bindings::dq::plugin::jq::Host as _;
             use dq_core::FormatTag;
-            use dq_core::ProvenanceMap;
             let inner = Value::Map(
                 [
                     ("i".to_owned(), Value::Float(f64::INFINITY)),
@@ -826,8 +821,7 @@ mod plugins_enabled {
                 .into_iter()
                 .collect(),
             );
-            let prov = ProvenanceMap::new();
-            let ir = Ir::new(&value, &prov, FormatTag::Yaml);
+            let ir = Ir::new(&value, FormatTag::Yaml);
             let mut state = HostState::new(&ir);
             let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("utf-8");
             let a = r#"[".nan","-.inf",1e-7,-0.0,[1.5e20],{"i":".inf","s":5e-324}]"#;
@@ -845,7 +839,6 @@ mod plugins_enabled {
         #[test]
         fn host_state_iterate_yields_object_keys() {
             use dq_core::FormatTag;
-            use dq_core::ProvenanceMap;
             let value = Value::Map(
                 [
                     ("a".to_owned(), Value::Int(1)),
@@ -854,8 +847,7 @@ mod plugins_enabled {
                 .into_iter()
                 .collect(),
             );
-            let prov = ProvenanceMap::new();
-            let ir = Ir::new(&value, &prov, FormatTag::Json);
+            let ir = Ir::new(&value, FormatTag::Json);
             let mut state = HostState::new(&ir);
             let mut got = state.iterate(String::new());
             got.sort();
@@ -865,10 +857,8 @@ mod plugins_enabled {
         #[test]
         fn host_state_iterate_yields_array_indices() {
             use dq_core::FormatTag;
-            use dq_core::ProvenanceMap;
             let value = Value::Array(vec![Value::Int(10), Value::Int(20), Value::Int(30)]);
-            let prov = ProvenanceMap::new();
-            let ir = Ir::new(&value, &prov, FormatTag::Json);
+            let ir = Ir::new(&value, FormatTag::Json);
             let mut state = HostState::new(&ir);
             let got = state.iterate(String::new());
             assert_eq!(got, vec!["/0".to_owned(), "/1".to_owned(), "/2".to_owned()]);
@@ -877,10 +867,8 @@ mod plugins_enabled {
         #[test]
         fn host_state_iterate_returns_empty_for_scalar() {
             use dq_core::FormatTag;
-            use dq_core::ProvenanceMap;
             let value = Value::Int(42);
-            let prov = ProvenanceMap::new();
-            let ir = Ir::new(&value, &prov, FormatTag::Json);
+            let ir = Ir::new(&value, FormatTag::Json);
             let mut state = HostState::new(&ir);
             assert!(state.iterate(String::new()).is_empty());
         }
@@ -888,16 +876,14 @@ mod plugins_enabled {
         #[test]
         fn host_state_get_at_returns_subtree_bytes() {
             use dq_core::FormatTag;
-            use dq_core::ProvenanceMap;
-            let mut inner = indexmap::IndexMap::new();
+            let mut inner = dq_core::Map::new();
             inner.insert("name".to_owned(), Value::String("dq".to_owned()));
             let value = Value::Map(
                 [("config".to_owned(), Value::Map(inner))]
                     .into_iter()
                     .collect(),
             );
-            let prov = ProvenanceMap::new();
-            let ir = Ir::new(&value, &prov, FormatTag::Yaml);
+            let ir = Ir::new(&value, FormatTag::Yaml);
             let mut state = HostState::new(&ir);
             let bytes = state
                 .get_at("/config/name".to_owned())
@@ -909,10 +895,8 @@ mod plugins_enabled {
         #[test]
         fn host_state_get_at_returns_none_for_unknown() {
             use dq_core::FormatTag;
-            use dq_core::ProvenanceMap;
-            let value = Value::Map(indexmap::IndexMap::new());
-            let prov = ProvenanceMap::new();
-            let ir = Ir::new(&value, &prov, FormatTag::Yaml);
+            let value = Value::Map(dq_core::Map::new());
+            let ir = Ir::new(&value, FormatTag::Yaml);
             let mut state = HostState::new(&ir);
             assert!(state.get_at("/missing".to_owned()).is_none());
             // Malformed pointer (no leading slash) — also None, never panic.
@@ -922,10 +906,8 @@ mod plugins_enabled {
         #[test]
         fn host_state_format_tag_round_trips() {
             use dq_core::FormatTag;
-            use dq_core::ProvenanceMap;
             let value = Value::Null;
-            let prov = ProvenanceMap::new();
-            let ir = Ir::new(&value, &prov, FormatTag::Toml);
+            let ir = Ir::new(&value, FormatTag::Toml);
             let mut state = HostState::new(&ir);
             assert_eq!(state.get_format_tag(), "toml");
         }
@@ -1011,10 +993,9 @@ mod plugins_enabled {
 
         /// A production store (see [`new_store`]) on the runtime's engine.
         fn production_store(runtime: &PluginRuntime) -> Store<HostState> {
-            use dq_core::{FormatTag, ProvenanceMap};
+            use dq_core::FormatTag;
             let value = Value::Null;
-            let prov = ProvenanceMap::new();
-            let ir = Ir::new(&value, &prov, FormatTag::Json);
+            let ir = Ir::new(&value, FormatTag::Json);
             new_store(&runtime.engine, &ir).expect("store")
         }
 

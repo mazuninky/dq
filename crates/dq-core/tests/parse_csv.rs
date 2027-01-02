@@ -7,7 +7,6 @@
 use std::io::{self, Write};
 
 use dq_core::{Document, Format, FormatTag, Value};
-use indexmap::IndexMap;
 use pretty_assertions::assert_eq;
 
 fn csv() -> &'static dyn Format {
@@ -68,10 +67,10 @@ fn write_array_of_maps_with_consistent_keys_emits_csv_with_header() {
     // Construct a minimal `Array<Map>` with shared keys; the writer must
     // emit a header row taken from the first map's key order, then one row
     // per item with cells in that header's order.
-    let mut row0 = IndexMap::new();
+    let mut row0 = dq_core::Map::new();
     row0.insert("name".to_string(), Value::String("alice".into()));
     row0.insert("age".to_string(), Value::String("30".into()));
-    let mut row1 = IndexMap::new();
+    let mut row1 = dq_core::Map::new();
     row1.insert("name".to_string(), Value::String("bob".into()));
     row1.insert("age".to_string(), Value::String("25".into()));
     let arr = Value::Array(vec![Value::Map(row0), Value::Map(row1)]);
@@ -93,7 +92,7 @@ fn write_rejects_non_array_top_level_with_format_error() {
     // the root must surface as `Error::Format` with the format name set.
     let doc = Document::value_only(
         {
-            let mut m = IndexMap::new();
+            let mut m = dq_core::Map::new();
             m.insert("a".into(), Value::Int(1));
             Value::Map(m)
         },
@@ -115,9 +114,9 @@ fn write_rejects_non_array_top_level_with_format_error() {
 fn write_takes_the_union_of_the_keys_and_names_the_row_of_a_nested_value() {
     // The header is every key of every row in the order first seen; a row
     // with a key the first lacks used to be refused.
-    let mut row0 = IndexMap::new();
+    let mut row0 = dq_core::Map::new();
     row0.insert("a".into(), Value::String("1".into()));
-    let mut row1_extra = IndexMap::new();
+    let mut row1_extra = dq_core::Map::new();
     row1_extra.insert("a".into(), Value::String("2".into()));
     row1_extra.insert("b".into(), Value::String("more".into()));
     let arr = Value::Array(vec![Value::Map(row0.clone()), Value::Map(row1_extra)]);
@@ -129,7 +128,7 @@ fn write_takes_the_union_of_the_keys_and_names_the_row_of_a_nested_value() {
     assert_eq!(String::from_utf8(buf).unwrap(), "a,b\n1,\n2,more\n");
 
     // A nested value is refused with a message naming its row.
-    let mut row1_nested = IndexMap::new();
+    let mut row1_nested = dq_core::Map::new();
     row1_nested.insert("a".into(), Value::Array(vec![]));
     let arr = Value::Array(vec![Value::Map(row0), Value::Map(row1_nested)]);
     let doc = Document::value_only(arr, FormatTag::Csv);
@@ -167,9 +166,9 @@ fn tsv_write_format_error_carries_tsv_label_not_csv() {
     // hardcoded `"csv"`, mislabeling write failures raised from the TSV
     // path. A nested value in row 1 reliably reaches `Error::Format`; pin
     // its `format` field to `"tsv"`.
-    let mut row0 = IndexMap::new();
+    let mut row0 = dq_core::Map::new();
     row0.insert("a".to_string(), Value::String("1".into()));
-    let mut row1 = IndexMap::new();
+    let mut row1 = dq_core::Map::new();
     row1.insert("a".to_string(), Value::Array(vec![]));
     let arr = Value::Array(vec![Value::Map(row0), Value::Map(row1)]);
     let doc = Document::value_only(arr, FormatTag::Tsv);
@@ -195,7 +194,7 @@ fn tsv_write_io_error_uses_tsv_writer_sentinel_not_csv_writer() {
     // writer a sink that errors on flush — the `csv` crate buffers internally
     // so write failures surface at flush time. Assert the sentinel reflects
     // the active format.
-    let mut row = IndexMap::new();
+    let mut row = dq_core::Map::new();
     row.insert("a".to_string(), Value::String("1".into()));
     let arr = Value::Array(vec![Value::Map(row)]);
     let doc = Document::value_only(arr, FormatTag::Tsv);
@@ -218,7 +217,7 @@ fn tsv_write_io_error_uses_tsv_writer_sentinel_not_csv_writer() {
 #[test]
 fn csv_write_io_error_keeps_csv_writer_sentinel() {
     // Companion test for the comma path so the sentinel can't regress.
-    let mut row = IndexMap::new();
+    let mut row = dq_core::Map::new();
     row.insert("a".to_string(), Value::String("1".into()));
     let arr = Value::Array(vec![Value::Map(row)]);
     let doc = Document::value_only(arr, FormatTag::Csv);

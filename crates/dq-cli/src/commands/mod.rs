@@ -24,6 +24,7 @@ pub mod len;
 pub mod lint;
 pub(crate) mod lint_config;
 pub mod lint_core;
+mod lint_file;
 mod lint_files;
 pub mod man;
 pub mod merge;

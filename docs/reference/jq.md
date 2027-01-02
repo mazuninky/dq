@@ -164,8 +164,8 @@ let out: Vec<dq_core::Value>   = engine.run_value(&value)?; // per input, exact 
   hold NaN or infinity, which is why dq's own callers use `run_value`; see
   below.
 - `ir_to_val` / `val_to_owned_ir` are the IR-aware variants. jaq values carry
-  no provenance, so `ir_to_val` drops it and `val_to_owned_ir` marks every
-  output node `Synthetic { Computed }`. Callers that need positions emit
+  no positions, so nothing in the `OwnedIr` of `val_to_owned_ir` has one.
+  Callers that need them emit
   pointers from their jq (for example `loc.pointer`) and look them up in the
   **input** IR. See [ir-and-edit-ops.md](ir-and-edit-ops.md).
 

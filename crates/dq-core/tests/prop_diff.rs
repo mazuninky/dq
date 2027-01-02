@@ -21,7 +21,6 @@
 
 use dq_core::pointer::Segment;
 use dq_core::{PatchOp, Pointer, Value, diff};
-use indexmap::IndexMap;
 use proptest::prelude::*;
 
 /// The diff algorithm as it was before the walk stopped deep-comparing
@@ -65,12 +64,7 @@ mod oracle {
         }
     }
 
-    fn diff_maps(
-        path: &mut Pointer,
-        am: &indexmap::IndexMap<String, Value>,
-        bm: &indexmap::IndexMap<String, Value>,
-        ops: &mut Vec<PatchOp>,
-    ) {
+    fn diff_maps(path: &mut Pointer, am: &dq_core::Map, bm: &dq_core::Map, ops: &mut Vec<PatchOp>) {
         // 1) Removes — keys in `a` but not in `b`. Iteration order: `a`'s
         //    insertion order. Documented at module level.
         for k in am.keys() {
@@ -381,10 +375,17 @@ fn node_at<'a>(v: &'a mut Value, path: &[usize]) -> &'a mut Value {
         return v;
     }
     match v {
-        Value::Map(m) => node_at(m.get_index_mut(c % len).expect("in range").1, rest),
+        Value::Map(m) => node_at(m.values_mut().nth(c % len).expect("in range"), rest),
         Value::Array(a) => node_at(&mut a[c % len], rest),
         _ => unreachable!("len > 0 only for containers"),
     }
+}
+
+/// Change the members of `map` as a list.
+fn members(map: &mut dq_core::Map, change: impl FnOnce(&mut Vec<(String, Value)>)) {
+    let mut list = std::mem::take(map).into_iter().collect();
+    change(&mut list);
+    *map = list.into_iter().collect();
 }
 
 fn apply(root: &mut Value, mutation: &Mutation) {
@@ -392,12 +393,14 @@ fn apply(root: &mut Value, mutation: &Mutation) {
     match (&mutation.edit, &mut *node) {
         (Edit::Replace(v), _) => *node = v.clone(),
         (Edit::Twin, _) => twin_all(node),
-        (Edit::Reverse, Value::Map(m)) => m.reverse(),
+        (Edit::Reverse, Value::Map(m)) => members(m, |m| m.reverse()),
         (Edit::Reverse, Value::Array(a)) => a.reverse(),
-        (Edit::Rotate, Value::Map(m)) if !m.is_empty() => m.move_index(0, m.len() - 1),
+        (Edit::Rotate, Value::Map(m)) if !m.is_empty() => members(m, |m| m.rotate_left(1)),
         (Edit::Rotate, Value::Array(a)) if !a.is_empty() => a.rotate_left(1),
         (Edit::Remove(n), Value::Map(m)) if !m.is_empty() => {
-            m.shift_remove_index(n % m.len());
+            members(m, |m| {
+                m.remove(n % m.len());
+            });
         }
         (Edit::Remove(n), Value::Array(a)) if !a.is_empty() => {
             a.remove(n % a.len());
@@ -407,18 +410,19 @@ fn apply(root: &mut Value, mutation: &Mutation) {
         }
         (Edit::Insert(n, _, v), Value::Array(a)) => a.insert(n % (a.len() + 1), v.clone()),
         (Edit::Insert(_, _, v), _) => *node = v.clone(),
-        (Edit::Truncate(n), Value::Map(m)) => m.truncate(n % (m.len() + 1)),
+        (Edit::Truncate(n), Value::Map(m)) => members(m, |m| m.truncate(n % (m.len() + 1))),
         (Edit::Truncate(n), Value::Array(a)) => a.truncate(n % (a.len() + 1)),
         (Edit::Wrap(as_array), _) => {
             let inner = std::mem::replace(node, Value::Null);
             *node = if *as_array {
                 Value::Array(vec![inner])
             } else {
-                Value::Map(IndexMap::from([("w".to_owned(), inner)]))
+                Value::Map(dq_core::Map::from([("w".to_owned(), inner)]))
             };
         }
         (Edit::Unwrap, Value::Map(m)) => {
-            *node = m.shift_remove_index(0).map_or(Value::Null, |(_, v)| v);
+            let first = m.values().next().cloned();
+            *node = first.unwrap_or(Value::Null);
         }
         (Edit::Unwrap, Value::Array(a)) => {
             *node = if a.is_empty() {

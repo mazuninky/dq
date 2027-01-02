@@ -292,7 +292,7 @@ Write commands (`set`, `del`, `patch`, `merge`, `convert`, `fmt`, `fix`) share t
 | `--backup` | with `-i`: keep the old file as `<file>.bak` next to it |
 | `--check` | idempotency gate; exit 1 if changes pending |
 | `--continue-on-error` | bulk partial-failure tolerant |
-| `--parallel <N>` | rayon thread pool |
+| `--parallel <N>` | files at the same time; one by default, `0` for all cores |
 | `--sort-keys` | re-emit with sorted map keys (no-op for textual-edit `set`/`del`) |
 | `--indent <N>` | JSON / JSONL only |
 | `--allow-templates` / `--raw-template-strings` | Helm / Go-template guard |

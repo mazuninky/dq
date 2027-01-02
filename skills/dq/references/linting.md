@@ -97,7 +97,7 @@ The `check:` field is a `oneOf` over six kinds:
    - Outer jq returns `[{value, format, anchor}]`.
    - Each item is reparsed as the inner `format` and run through a `nested:` rule (referenced by id).
    - Recursion bounded at depth 4. Inner-format parse failures emit `<outer-id>.parse-failed`.
-   - Inline-position spans for nested diagnostics live in `Provenance::Original.inline_offset`.
+   - A nested finding is placed in the outer file, inside the block scalar or code block it is in.
 5. **`collect` + `jq`** — a rule over several files (a name taken twice, a reference that leads nowhere, a directory that lacks something); it has no `match`, `loc` or `fix` at the top:
 
    ```yaml
@@ -179,6 +179,8 @@ dq fix -i --rules @std/k8s deploy.yaml   # restrict to one ruleset
 ```
 
 `--strict` promotes `warn`-severity violations to exit 1 (an `error` finding is exit 4 either way; `info` stays exit 0). A file that does not parse is a `lint.parse` result and the run exits 3, one that cannot be read is `lint.io` and exit 5; the other files are still linted and reported. A rule whose `match.filter` or `check.jq` raises is a `lint.rule_error` result and exit 3 too, because its findings may be missing: guard the expression (`type == "object" and .kind == "Pod"`), or pass `--allow-rule-errors` to accept it as a warning.
+
+`lint` and `check` use all cores; `--parallel N` limits them, and the output is the same. A rule shows at most 1,000 findings in a file, then `more than 1000 findings in this file; the rest are not shown`: read it as a rule that does not fit the file, not as 1,000 places to edit.
 
 **A clean run may hide a rule that checked nothing.** The console says `nothing checked` when no rule checked a file, but `no findings` as soon as one did. A typo in `match.glob` or `match.filter` keeps a rule off every file. A data report (`-F json` and the like) lists the files each rule checked, `"rules": [{"id": "org.no-debug", "files": 112}]`, and `-v` prints them on stderr. `--require-used` (`lint`, `check`) makes a rule that checked no file a `lint.unused_rule` result and exit 3; `lint` does not ask it of `@std` rules, and refuses the flag (exit 6) when it loaded no others, as in a directory without `.dq/rules`. Use it where the run covers all the files, as in CI, not in a pre-commit hook that passes the changed ones. A typo inside `check.jq` is not seen this way: write a fixture.
 

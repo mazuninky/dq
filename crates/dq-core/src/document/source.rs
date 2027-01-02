@@ -1,6 +1,6 @@
 //! The bytes of a file, and where its lines start in them.
 
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 use std::sync::OnceLock;
 
 /// The bytes a document was read from, with the index of their lines.
@@ -57,16 +57,21 @@ impl PartialEq for SourceBytes {
 pub(crate) struct LineIndex(OnceLock<Vec<usize>>);
 
 impl LineIndex {
-    /// The 1-indexed `(line, col)` of the byte offset `at` in `bytes`, the
-    /// text this index is of. A line ends at its `\n`, a column counts
-    /// bytes, and an offset past the end is the end.
-    pub(crate) fn line_col(&self, bytes: &[u8], at: usize) -> (u32, u32) {
-        let starts = self.0.get_or_init(|| {
+    /// The first byte of every line of `bytes`, the text this index is of.
+    fn starts(&self, bytes: &[u8]) -> &[usize] {
+        self.0.get_or_init(|| {
             let after_breaks = bytes.iter().enumerate().filter(|&(_, &b)| b == b'\n');
             std::iter::once(0)
                 .chain(after_breaks.map(|(i, _)| i + 1))
                 .collect()
-        });
+        })
+    }
+
+    /// The 1-indexed `(line, col)` of the byte offset `at` in `bytes`, the
+    /// text this index is of. A line ends at its `\n`, a column counts
+    /// bytes, and an offset past the end is the end.
+    pub(crate) fn line_col(&self, bytes: &[u8], at: usize) -> (u32, u32) {
+        let starts = self.starts(bytes);
         let at = at.min(bytes.len());
         // The first line starts at 0, so at least one start is counted.
         let line = starts.partition_point(|&start| start <= at);
@@ -74,6 +79,16 @@ impl LineIndex {
         let col = at - start.copied().unwrap_or(0) + 1;
         let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         (number(line), number(col))
+    }
+
+    /// The lines of `bytes`, the text this index is of, that `range` is on,
+    /// with the line break of the last.
+    pub(crate) fn lines_of(&self, bytes: &[u8], range: &Range<usize>) -> Range<usize> {
+        let starts = self.starts(bytes);
+        let after = starts.partition_point(|&start| start <= range.start);
+        let start = after.checked_sub(1).and_then(|i| starts.get(i));
+        let end = starts.get(starts.partition_point(|&start| start <= range.end));
+        start.copied().unwrap_or(0)..end.copied().unwrap_or(bytes.len())
     }
 }
 
@@ -116,6 +131,22 @@ mod tests {
                     "{text:?} at {at}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_range_is_on_whole_lines() {
+        let source = SourceBytes::from(b"ab\ncd\n\nef".to_vec());
+        for (range, lines) in [
+            (0..1, 0..3),
+            (1..2, 0..3),
+            (1..4, 0..6),
+            (3..5, 3..6),
+            (6..6, 6..7),
+            (8..9, 7..9),
+            (9..9, 7..9),
+        ] {
+            assert_eq!(source.lines().lines_of(&source, &range), lines, "{range:?}");
         }
     }
 

@@ -8,14 +8,17 @@ match:
   format: markdown
 check:
   jq: |
+    def nodes: objects | (.frontmatter | .. | objects), recurse(.children[]? | objects);
     def kids: .children? | arrays | .[] | objects;
-    [.. | objects | select(.type? == "paragraph" or .type? == "heading" or .type? == "list_item" or .type? == "table_cell" or .type? == "block_quote")][]
+    def is_image_without_alt: .type == "image" and (.alt // "" | tostring | test("^\\s*$"));
+    # Most files have none, and one walk over the nodes says so.
+    select(any(nodes; is_image_without_alt))
+    | nodes
+    | select(.type == "paragraph" or .type == "heading" or .type == "list_item" or .type == "table_cell" or .type == "block_quote")
     | . as $block
-    | [$block | recurse(kids) | select(.type == "image")][]
-    | . as $img
-    | ($img.alt // "" | tostring | gsub("^\\s+|\\s+$"; ""))
-    | select(. == "")
-    | { url: $img.url, position: $block.position }
+    | recurse(kids)
+    | select(is_image_without_alt)
+    | { url, position: $block.position }
   message: "Image '{{ .url }}' has empty alt text"
 references:
   - https://www.w3.org/WAI/tutorials/images/

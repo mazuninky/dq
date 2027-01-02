@@ -8,13 +8,18 @@ match:
   format: markdown
 check:
   jq: |
+    def nodes: objects | (.frontmatter | .. | objects), recurse(.children[]? | objects);
     def kids: .children? | arrays | .[] | objects;
-    [.. | objects | select(.type? == "paragraph" or .type? == "heading" or .type? == "list_item" or .type? == "table_cell" or .type? == "block_quote")][]
+    # Most files have none, and one walk over the nodes says so.
+    select(any(nodes; .type == "text" and (.value | tostring | contains("://"))))
+    | nodes
+    | select(.type == "paragraph" or .type == "heading" or .type == "list_item" or .type == "table_cell" or .type == "block_quote")
     | . as $block
     | kids
     | select(.type == "text")
-    | select(.value | tostring | test("https?://[^\\s<>)\\]\"]+"))
-    | { snippet: (.value | tostring), position: $block.position }
+    | (.value | tostring) as $text
+    | select($text | test("https?://[^\\s<>)\\]\"]+"))
+    | { snippet: $text, position: $block.position }
   message: "Bare URL in plain text: '{{ .snippet }}' (use autolink or labeled link)"
 references:
   - https://commonmark.org/help/

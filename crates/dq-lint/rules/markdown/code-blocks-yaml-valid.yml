@@ -18,7 +18,8 @@ match:
   format: markdown
 check:
   extract: |
-    [paths(objects | select(.type == "code_block" and .fenced == true and .lang == "yaml")) as $p |
+    def nodes: objects | (.frontmatter | .. | objects), recurse(.children[]? | objects);
+    [path(nodes | select(.type == "code_block" and .fenced == true and .lang == "yaml")) as $p |
      getpath($p) as $node |
      {value: $node.value, format: "yaml", anchor: (($p + ["value"]) | map("/" + tostring) | add)}]
   nested:

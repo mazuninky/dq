@@ -9,7 +9,7 @@ use std::io::Write;
 
 use dq_core::Pointer;
 
-use super::io_helpers::{load_document_with_path, select_document};
+use super::io_helpers::{View, load_document_with_path};
 use crate::cli::{Cli, GetArgs};
 use crate::output::Reporter;
 
@@ -44,10 +44,10 @@ pub fn run(
     }
 
     let (_fmt, doc) = load_document_with_path(&args.file, input_format, cli.template_mode())?;
-    let view = select_document(&doc, doc_arg, &args.file)?;
+    let view = View::of(&doc, doc_arg, &args.file)?;
     let pointer = Pointer::parse(&args.pointer).map_err(anyhow::Error::new)?;
-    let value = pointer.resolve(view.as_ref()).map_err(anyhow::Error::new)?;
-    reporter.report_value(value, out)?;
+    let value = view.value_at(&pointer).map_err(anyhow::Error::new)?;
+    reporter.report_value(&value, out)?;
     Ok(())
 }
 

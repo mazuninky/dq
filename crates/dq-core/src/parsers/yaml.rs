@@ -20,7 +20,7 @@ use std::hash::BuildHasher as _;
 use std::io::Write;
 use std::str::Utf8Error;
 
-use indexmap::IndexMap;
+use crate::Map;
 use serde::de::{
     self, DeserializeSeed as _, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
 };
@@ -544,7 +544,7 @@ pub(super) fn node_to_value(node: Node) -> Value {
         Node::Sequence(items) => Value::Array(items.into_iter().map(node_to_value).collect()),
         Node::Mapping(entries) => {
             // The keys are apart: `read_nodes` checked them.
-            let mut out = IndexMap::with_capacity(entries.len());
+            let mut out = Map::with_capacity(entries.len());
             for entry in entries {
                 out.insert(entry.key, node_to_value(entry.value));
             }

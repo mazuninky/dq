@@ -491,9 +491,7 @@ impl UnusedRules {
             file: unused.file.clone(),
             line: 1,
             col: 1,
-            span: None,
             references: Vec::new(),
-            fix: None,
         })
     }
 

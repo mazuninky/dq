@@ -85,7 +85,7 @@
 //!
 //! Whole-document jq transformation. Outside a YAML stream the output
 //! replaces the document tree (via [`Document::value_only`]), which
-//! **drops the original bytes and the span map** — subsequent `fix.ops`
+//! **drops the original bytes and the spans** — subsequent `fix.ops`
 //! rules on the same file will see a read-only document and surface
 //! [`dq_core::Error::WriteUnavailable`] from [`EditScript::apply`]. The
 //! fixer catches that and logs a warn-level skip rather than aborting
@@ -104,7 +104,7 @@ use camino::Utf8Path;
 use dq_core::{Document, EditScript, Pointer, Segment};
 
 use crate::error::{ExecError, Result};
-use crate::evaluator::{CompiledRule, Evaluator, RuleError, RuleErrorStage, run_on_document};
+use crate::evaluator::{CompiledRule, Evaluator, RuleError, RuleErrorStage};
 use crate::exceptions::ExceptionRun;
 
 /// Result of applying every rule's fix to one document.
@@ -347,7 +347,7 @@ impl Fixer {
                 return Ok(());
             }
         };
-        let violations = match run_on_document(check_engine, value) {
+        let violations = match check_engine.run_value(value) {
             Ok(violations) if violations.is_empty() => return Ok(()),
             Ok(violations) => violations,
             Err(err) => {
@@ -753,7 +753,7 @@ fn apply_jq_branch(
     }
 
     // Otherwise replace the document with a value-only one. **NB**: this
-    // drops `original_bytes` and the span map. Subsequent `fix.ops` rules
+    // drops `original_bytes` and the spans. Subsequent `fix.ops` rules
     // on the same file will surface `WriteUnavailable` from
     // `EditScript::apply`; that is caught and downgraded to a warn in
     // `apply_ops_branch`. A stream stays a stream — the format writer
@@ -788,7 +788,7 @@ fn rule_applies_to(
         return false;
     }
     if let Some(filter) = rule.filter_engine.as_ref() {
-        match run_on_document(filter, value) {
+        match filter.run_value(value) {
             Ok(out) => {
                 let Some(first) = out.first() else {
                     return false;

@@ -1,24 +1,10 @@
-//! JSON (RFC 8259) parser and writer.
+//! JSON (RFC 8259): the format, its writer, and how values are written into
+//! a text that stays. The reader is [`super::json_read`].
 //!
-//! Numbers preserve their original textual representation for any integer
-//! that overflows `i64` and any float whose `f64` round-trip would be lossy.
-//! Object key order is preserved through `serde_json`'s `preserve_order`
-//! feature.
-//!
-//! # Write-pat (M2 §5)
-//!
-//! On top of the M1 read path the parser now builds a [`SpanMap`] keyed by
-//! canonical RFC 6901 pointer — every scalar leaf records its exact byte
-//! range so [`Document::set_at`] can splice replacement bytes into
-//! `original_bytes` while leaving every other byte (including comments
-//! captured as line content, whitespace, and key order) intact. The same
-//! pattern as YAML §3 / TOML §4: parse twice, once for the value tree
-//! (`serde_json` with `arbitrary_precision`) and once for the spans (a
-//! purpose-built byte scanner that does not allocate `Value`s).
-//!
-//! JSONC (`//` line comments and `/* */` block comments) is rejected at
-//! parse time with a clear [`Error::Parse`] message; the strict RFC 8259
-//! grammar is the only one supported.
+//! Numbers keep the text they are written with when they overflow `i64` or
+//! a round trip through `f64` would lose digits. Object key order is kept;
+//! of a key given twice the last value counts, at the place of the first.
+//! Comments (JSONC) are an [`Error::Parse`].
 //!
 //! ## Insertion-renderer indent
 //!
@@ -30,22 +16,17 @@
 //! indent step than the surrounding source. Existing keys are byte-spliced
 //! so their indent is byte-preserved.
 
-use std::cell::OnceCell;
-use std::collections::HashMap;
 use std::io::Write;
-use std::ops::Range;
 use std::str::FromStr;
 
-use indexmap::IndexMap;
-use serde_json::Value as JsonValue;
-use serde_json::value::Number as JsonNumber;
-
+use crate::Map;
 use crate::Result;
 use crate::WriteOptions;
-use crate::document::spans::{SpanContext, SpanMap, ValueSpan};
-use crate::document::{Document, FormatTag, Value, bom_end};
-use crate::error::{Error, char_span, invalid_utf8_span};
+use crate::document::spans::SpanContext;
+use crate::document::{Document, Value};
+use crate::error::Error;
 use crate::format::Format;
+use crate::parsers::json_read::read;
 use crate::textual_edit::{InsertionRenderer, ScalarRenderer};
 use crate::write_options::canonicalize_keys;
 
@@ -63,20 +44,13 @@ impl Format for Json {
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
-        // M2 §5: parse once for the value tree (M1 read path) and once for
-        // the spans. Both fall through the same `Error::Parse` on malformed
-        // input — the span scanner runs first because it has the strictest
-        // contract (it rejects JSONC before serde_json would reject the
-        // comment as unexpected token), giving a clearer diagnostic.
-        let spans = build_span_map(bytes)?;
-        let json: JsonValue =
-            serde_json::from_slice(&bytes[bom_end(bytes)..]).map_err(|e| serde_error(bytes, &e))?;
-        Ok(Document::with_spans(
-            json_value_to_value(json),
-            bytes.to_vec(),
-            spans,
-            FormatTag::Json,
-        ))
+        let nodes = read(bytes)?;
+        Ok(Document::json(bytes.to_vec(), nodes))
+    }
+
+    fn parse_owned(&self, bytes: Vec<u8>) -> Result<Document> {
+        let nodes = read(&bytes)?;
+        Ok(Document::json(bytes, nodes))
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -92,14 +66,9 @@ impl Format for Json {
                     source,
                 });
         }
-        if let Some(values) = doc.values() {
-            // JSON has no native multi-document concept; surface as an
-            // array. Round-trip from multi-doc YAML is intentional.
-            let arr = Value::Array(values.to_vec());
-            write_value_pretty(&arr, w, 0)?;
-        } else {
-            write_value_pretty(doc.value(), w, 0)?;
-        }
+        // JSON has no stream of documents: one of YAML is written as the
+        // array of them, which its value is.
+        write_value_pretty(doc.value(), w, 0)?;
         end_line(w)
     }
 
@@ -119,18 +88,12 @@ impl Format for Json {
             return self.write(doc, w);
         }
 
-        // Compute the value tree to emit. Multi-doc JSON is collapsed into
-        // an array (matching `write`'s behaviour); the canonicalize step
-        // sorts keys at every depth when requested.
-        let value: Value = if let Some(values) = doc.values() {
-            Value::Array(values.to_vec())
-        } else {
-            doc.value().clone()
-        };
+        let sorted;
         let value = if opts.sort_keys {
-            canonicalize_keys(&value)
+            sorted = canonicalize_keys(doc.value());
+            &sorted
         } else {
-            value
+            doc.value()
         };
 
         match opts.indent {
@@ -138,13 +101,13 @@ impl Format for Json {
             // shape `serde_json::to_writer` would emit with the default
             // `CompactFormatter`. We use the local helper so big-numeric
             // literals stay byte-perfect.
-            Some(0) => write_value_compact(&value, w)?,
+            Some(0) => write_value_compact(value, w)?,
             // `Some(n)` (n >= 1) → pretty-print with `n` spaces per level.
-            Some(n) => write_value_pretty_with_step(&value, w, 0, n as usize)?,
+            Some(n) => write_value_pretty_with_step(value, w, 0, n as usize)?,
             // `None` → preserve the M2 default whitespace shape (2-space
             // indent, surrounding newlines). This is the shape `dq fmt`
             // produces when only `--sort-keys` was passed.
-            None => write_value_pretty(&value, w, 0)?,
+            None => write_value_pretty(value, w, 0)?,
         }
         end_line(w)
     }
@@ -159,688 +122,14 @@ fn end_line(w: &mut dyn Write) -> Result<()> {
     })
 }
 
-/// Parse `bytes` as JSON, returning the read-pat [`Value`] tree alongside the
-/// write-pat [`SpanMap`].
-///
-/// Mirrors [`crate::parsers::yaml_spans::parse_with_spans`] for the JSON
-/// path: callers that need both pay the cost of two parses (one through
-/// `serde_json`, one through the byte scanner). The tradeoff is the same —
-/// for the document sizes M2 targets the cost is well under budget and the
-/// resulting code is much simpler than building a single parser that
-/// produces both.
+/// Parse `bytes` as JSON into a [`Document`] that can be edited.
 ///
 /// # Errors
 ///
 /// - [`Error::Parse`] when the input is not valid UTF-8, contains JSONC
 ///   comments, or fails strict JSON parsing.
-pub fn parse_with_spans(bytes: &[u8]) -> Result<(Value, SpanMap)> {
-    let spans = build_span_map(bytes)?;
-    let json: JsonValue =
-        serde_json::from_slice(&bytes[bom_end(bytes)..]).map_err(|e| serde_error(bytes, &e))?;
-    Ok((json_value_to_value(json), spans))
-}
-
-/// Parse `bytes` as JSON and assemble a [`Document`] carrying both the value
-/// tree and the spans needed for the write path.
-///
-/// # Errors
-///
-/// Forwards [`parse_with_spans`] errors verbatim.
 pub fn parse_json_with_spans(bytes: &[u8]) -> Result<Document> {
-    let (value, spans) = parse_with_spans(bytes)?;
-    Ok(Document::with_spans(
-        value,
-        bytes.to_vec(),
-        spans,
-        FormatTag::Json,
-    ))
-}
-
-// ---------------------------------------------------------------------------
-// Span scanner
-// ---------------------------------------------------------------------------
-
-/// Build a [`SpanMap`] from JSON source bytes via a manual byte scanner.
-///
-/// The scanner walks `bytes` directly (no AST allocation), tracks a path
-/// stack of pointer segments, and records one [`ValueSpan`] per scalar leaf
-/// keyed by canonical RFC 6901 pointer. Non-empty container values
-/// (objects / arrays) do not get their own span entry — only their leaf
-/// scalars do — matching the §3 / §4 contract.
-///
-/// **Empty** containers (`{}` / `[]`) are the one exception: they DO produce
-/// a span entry keyed at the container's own pointer. The empty-parent
-/// mkdir-p path in [`crate::document::Document::set_at`] uses that span as
-/// the splice anchor — there is no sibling to anchor against, but the
-/// `{`/`}` byte range is recorded here so the splicer can insert the first
-/// key inside them.
-///
-/// JSONC (`//` line / `/* */` block comments) is rejected at this layer
-/// with a structured [`Error::Parse`] before the value tree parse runs.
-fn build_span_map(bytes: &[u8]) -> Result<SpanMap> {
-    Ok(scan(bytes, false)?.0)
-}
-
-/// What [`json_container_ranges`] returns.
-pub(crate) type ContainerRanges = HashMap<String, Range<usize>>;
-
-/// Bytes of every non-empty object and array, brackets included, keyed by
-/// canonical pointer — what the span map leaves out. The edits that remove
-/// or insert next to a whole collection need them.
-///
-/// # Errors
-///
-/// Same as [`build_span_map`].
-pub(crate) fn json_container_ranges(bytes: &[u8]) -> Result<ContainerRanges> {
-    Ok(scan(bytes, true)?.1.unwrap_or_default())
-}
-
-/// The span map, and with `containers` the ranges
-/// [`json_container_ranges`] returns.
-fn scan(bytes: &[u8], containers: bool) -> Result<(SpanMap, Option<ContainerRanges>)> {
-    if let Err(err) = std::str::from_utf8(bytes) {
-        return Err(Error::parse_at(
-            bytes,
-            invalid_utf8_span(bytes, err),
-            "source is not valid UTF-8",
-        ));
-    }
-    let lines = LineIndex::new(bytes);
-    let mut scanner = Scanner::new(bytes, lines);
-    // RFC 8259 §8.1: a byte order mark may open the text; it is no value.
-    scanner.pos = bom_end(bytes);
-    scanner.containers = containers.then(HashMap::new);
-    let mut spans = SpanMap::new();
-    scanner.skip_ws_and_check_jsonc()?;
-    if scanner.eof() {
-        // Empty input — let the value tree parser surface its error.
-        return Ok((spans, scanner.containers));
-    }
-    scanner.scan_value(&mut Vec::new(), &mut spans, SpanContext::BlockMapValue)?;
-    Ok((spans, scanner.containers))
-}
-
-struct Scanner<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    lines: LineIndex,
-    /// Non-empty collections seen so far, when collecting them.
-    containers: Option<ContainerRanges>,
-}
-
-impl<'a> Scanner<'a> {
-    fn new(bytes: &'a [u8], lines: LineIndex) -> Self {
-        Self {
-            bytes,
-            pos: 0,
-            lines,
-            containers: None,
-        }
-    }
-
-    /// Note the non-empty collection at `path` spanning `range`.
-    fn note_container(&mut self, path: &[String], range: Range<usize>) {
-        if let Some(containers) = self.containers.as_mut() {
-            containers.insert(pointer_for(path), range);
-        }
-    }
-
-    fn eof(&self) -> bool {
-        self.pos >= self.bytes.len()
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, off: usize) -> Option<u8> {
-        self.bytes.get(self.pos + off).copied()
-    }
-
-    fn bump(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    /// Skip whitespace. Reject `//` and `/*` comments with a structured
-    /// [`Error::Parse`] — JSONC is not supported.
-    fn skip_ws_and_check_jsonc(&mut self) -> Result<()> {
-        loop {
-            match self.peek() {
-                Some(b' ' | b'\t' | b'\n' | b'\r') => {
-                    self.pos += 1;
-                }
-                Some(b'/') => {
-                    let next = self.peek_at(1);
-                    if matches!(next, Some(b'/' | b'*')) {
-                        return Err(self.parse_error(
-                            self.pos,
-                            "comments are not valid JSON; JSONC is not supported",
-                        ));
-                    }
-                    return Ok(());
-                }
-                _ => return Ok(()),
-            }
-        }
-    }
-
-    /// Build an [`Error::Parse`] at the character at byte offset `at`, or
-    /// at the end of the source, with `message`.
-    fn parse_error(&self, at: usize, message: &str) -> Error {
-        Error::parse_at(self.bytes, char_span(self.bytes, at), message)
-    }
-
-    /// Scan one JSON value at `self.pos`, recording a [`ValueSpan`] entry
-    /// for scalars at the canonical pointer for `path`. Non-empty containers
-    /// recurse without producing a span entry; **empty** containers (`{}` /
-    /// `[]`) DO produce a span keyed at the container's own pointer so
-    /// [`crate::document::Document::set_at`]'s empty-parent mkdir-p path
-    /// can splice into them.
-    fn scan_value(
-        &mut self,
-        path: &mut Vec<String>,
-        spans: &mut SpanMap,
-        context: SpanContext,
-    ) -> Result<()> {
-        self.skip_ws_and_check_jsonc()?;
-        let start = self.pos;
-        match self.peek() {
-            Some(b'{') => {
-                self.bump();
-                let was_empty = self.scan_object(path, spans)?;
-                if !was_empty {
-                    self.note_container(path, start..self.pos);
-                }
-                if was_empty {
-                    // Record an empty-container span for the parent's
-                    // pointer so `Document::set_at` can locate the `{}`
-                    // body when inserting the first key. `value_range`
-                    // covers the literal `{ ... }` including any internal
-                    // whitespace; `context` is the parent's context, which
-                    // is what the empty-parent splicer keys off.
-                    self.record_empty_container(path, spans, start, self.pos, context);
-                }
-            }
-            Some(b'[') => {
-                self.bump();
-                let was_empty = self.scan_array(path, spans)?;
-                if was_empty {
-                    self.record_empty_container(path, spans, start, self.pos, context);
-                } else {
-                    self.note_container(path, start..self.pos);
-                }
-            }
-            Some(b'"') => {
-                let end = self.scan_string()?;
-                self.record_scalar(path, spans, start, end, context);
-            }
-            Some(b't') | Some(b'f') => {
-                let end = self.scan_bool()?;
-                self.record_scalar(path, spans, start, end, context);
-            }
-            Some(b'n') => {
-                let end = self.scan_null()?;
-                self.record_scalar(path, spans, start, end, context);
-            }
-            Some(b'-') | Some(b'0'..=b'9') => {
-                let end = self.scan_number()?;
-                self.record_scalar(path, spans, start, end, context);
-            }
-            Some(_) => {
-                // Let serde_json produce the canonical diagnostic — we only
-                // need a non-panicking exit here.
-                return Err(
-                    self.parse_error(self.pos, "expected JSON value (object, array, scalar)")
-                );
-            }
-            None => {
-                return Err(self.parse_error(self.pos, "unexpected EOF while parsing value"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns `true` when the object turned out to be empty (`{}`), so the
-    /// caller can record a container span for the empty-parent mkdir-p path.
-    fn scan_object(&mut self, path: &mut Vec<String>, spans: &mut SpanMap) -> Result<bool> {
-        // The `{` was already consumed.
-        self.skip_ws_and_check_jsonc()?;
-        if matches!(self.peek(), Some(b'}')) {
-            self.bump();
-            return Ok(true);
-        }
-        loop {
-            self.skip_ws_and_check_jsonc()?;
-            // Key must be a string.
-            if !matches!(self.peek(), Some(b'"')) {
-                return Err(self.parse_error(self.pos, "expected string key in object"));
-            }
-            let key_start = self.pos;
-            let key_end = self.scan_string()?;
-            // Inner key text without surrounding quotes.
-            let key_inner = &self.bytes[key_start + 1..key_end - 1];
-            let key_str = decode_json_string(key_inner)
-                .ok_or_else(|| self.parse_error(key_start, "invalid JSON string escape in key"))?;
-
-            self.skip_ws_and_check_jsonc()?;
-            if !matches!(self.peek(), Some(b':')) {
-                return Err(self.parse_error(self.pos, "expected ':' after object key"));
-            }
-            self.bump();
-
-            path.push(pointer_escape(&key_str));
-            self.scan_value(path, spans, SpanContext::BlockMapValue)?;
-            path.pop();
-
-            self.skip_ws_and_check_jsonc()?;
-            match self.peek() {
-                Some(b',') => {
-                    self.bump();
-                }
-                Some(b'}') => {
-                    self.bump();
-                    return Ok(false);
-                }
-                _ => {
-                    return Err(self.parse_error(self.pos, "expected ',' or '}' in object"));
-                }
-            }
-        }
-    }
-
-    /// Returns `true` when the array turned out to be empty (`[]`). Mirrors
-    /// [`Self::scan_object`] — see its docs.
-    fn scan_array(&mut self, path: &mut Vec<String>, spans: &mut SpanMap) -> Result<bool> {
-        // The `[` was already consumed.
-        self.skip_ws_and_check_jsonc()?;
-        if matches!(self.peek(), Some(b']')) {
-            self.bump();
-            return Ok(true);
-        }
-        let mut idx: usize = 0;
-        loop {
-            path.push(idx.to_string());
-            self.scan_value(path, spans, SpanContext::BlockSeqItem)?;
-            path.pop();
-            idx += 1;
-            self.skip_ws_and_check_jsonc()?;
-            match self.peek() {
-                Some(b',') => {
-                    self.bump();
-                }
-                Some(b']') => {
-                    self.bump();
-                    return Ok(false);
-                }
-                _ => {
-                    return Err(self.parse_error(self.pos, "expected ',' or ']' in array"));
-                }
-            }
-        }
-    }
-
-    /// Scan a JSON string literal starting at the opening `"`, returning the
-    /// byte position one past the closing `"`. Validates the structure but
-    /// does not decode escapes — callers that need the inner text use
-    /// [`decode_json_string`].
-    fn scan_string(&mut self) -> Result<usize> {
-        // Opening `"`.
-        if !matches!(self.peek(), Some(b'"')) {
-            return Err(self.parse_error(self.pos, "expected '\"'"));
-        }
-        self.bump();
-        loop {
-            match self.bump() {
-                Some(b'"') => return Ok(self.pos),
-                Some(b'\\') => {
-                    // Skip the escaped byte. \uXXXX has 4 more hex digits;
-                    // we don't validate them — serde_json will reject if
-                    // malformed.
-                    if self.peek() == Some(b'u') {
-                        self.bump();
-                        for _ in 0..4 {
-                            if self.bump().is_none() {
-                                return Err(
-                                    self.parse_error(self.pos, "unexpected EOF inside \\u escape")
-                                );
-                            }
-                        }
-                    } else if self.bump().is_none() {
-                        return Err(
-                            self.parse_error(self.pos, "unexpected EOF after backslash escape")
-                        );
-                    }
-                }
-                Some(_) => continue,
-                None => {
-                    return Err(self.parse_error(self.pos, "unterminated string literal"));
-                }
-            }
-        }
-    }
-
-    fn scan_bool(&mut self) -> Result<usize> {
-        let rest = &self.bytes[self.pos..];
-        if rest.starts_with(b"true") {
-            self.pos += 4;
-            return Ok(self.pos);
-        }
-        if rest.starts_with(b"false") {
-            self.pos += 5;
-            return Ok(self.pos);
-        }
-        Err(self.parse_error(self.pos, "expected 'true' or 'false'"))
-    }
-
-    fn scan_null(&mut self) -> Result<usize> {
-        let rest = &self.bytes[self.pos..];
-        if rest.starts_with(b"null") {
-            self.pos += 4;
-            return Ok(self.pos);
-        }
-        Err(self.parse_error(self.pos, "expected 'null'"))
-    }
-
-    /// Scan a number literal — minus / digits / fraction / exponent. Returns
-    /// the byte position one past the last digit. Validation is loose; the
-    /// `serde_json` second pass produces the canonical error on malformed
-    /// numbers.
-    fn scan_number(&mut self) -> Result<usize> {
-        if matches!(self.peek(), Some(b'-')) {
-            self.bump();
-        }
-        // Integer part.
-        match self.peek() {
-            Some(b'0') => {
-                self.bump();
-            }
-            Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.bump();
-                }
-            }
-            _ => return Err(self.parse_error(self.pos, "expected digit in number")),
-        }
-        // Fraction.
-        if matches!(self.peek(), Some(b'.')) {
-            self.bump();
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.bump();
-            }
-        }
-        // Exponent.
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.bump();
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.bump();
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.bump();
-            }
-        }
-        Ok(self.pos)
-    }
-
-    /// Record a [`ValueSpan`] for the scalar at `[start..end)`.
-    fn record_scalar(
-        &self,
-        path: &[String],
-        spans: &mut SpanMap,
-        start: usize,
-        end: usize,
-        context: SpanContext,
-    ) {
-        let pointer = pointer_for(path);
-        let value_range = start..end;
-        let line_range = self.lines.line_start(start)..self.lines.line_end(end, self.bytes.len());
-        let indent = self.lines.indent_for(self.bytes, start);
-        spans.insert(
-            pointer,
-            ValueSpan {
-                value_range,
-                line_range,
-                indent,
-                context,
-            },
-        );
-    }
-
-    /// Record a [`ValueSpan`] for an **empty** `{}` / `[]` container at
-    /// `[start..end)`.
-    ///
-    /// Mirrors [`Self::record_scalar`] but keys the span at the container's
-    /// own pointer (i.e. the parent's pointer from the splicer's
-    /// perspective). The `value_range` spans the empty literal **including**
-    /// both braces; the empty-parent splicer in
-    /// [`crate::document::Document::set_at`] uses that range to anchor the
-    /// new key between the `{` and `}`.
-    fn record_empty_container(
-        &self,
-        path: &[String],
-        spans: &mut SpanMap,
-        start: usize,
-        end: usize,
-        context: SpanContext,
-    ) {
-        let pointer = pointer_for(path);
-        let value_range = start..end;
-        let line_range = self.lines.line_start(start)..self.lines.line_end(end, self.bytes.len());
-        let indent = self.lines.indent_for(self.bytes, start);
-        spans.insert(
-            pointer,
-            ValueSpan {
-                value_range,
-                line_range,
-                indent,
-                context,
-            },
-        );
-    }
-}
-
-/// Precomputed line table over the source bytes, used by the [`Scanner`] to
-/// resolve line-relative span attributes (`line_range`, `indent`) in
-/// `O(log L)` per scalar instead of the naive `O(line_width)` backward scan.
-///
-/// The pre-fix code called `compute_line_range` and `compute_indent` helpers
-/// that each performed a linear backward scan from the scalar's byte offset
-/// to the nearest preceding `\n`. For a single-line JSON array of N elements
-/// the per-element scan distance grew linearly with the element index,
-/// yielding total `O(N²)` work — observable as a 14-second parse on a
-/// 10 000-element flat array vs. ~50 ms for the equivalent YAML.
-///
-/// `LineIndex` is built once before the scan loop and replaces both
-/// helpers with `slice::partition_point` lookups against a precomputed
-/// table of newline offsets. Indents are cached per line via `OnceCell`,
-/// so the first lookup on a line pays the indent-width scan and every
-/// subsequent lookup on the same line is `O(1)`.
-///
-/// This type is module-local on purpose: only the JSON parser needs it,
-/// and exposing it as a public utility would require a wider refactor of
-/// the other parsers' span builders.
-struct LineIndex {
-    /// Sorted byte offsets of every `\n` in the source. Line 0 starts at
-    /// offset 0; line `i` (`i ≥ 1`) starts at `newline_offsets[i-1] + 1`.
-    newline_offsets: Vec<usize>,
-    /// Lazily computed indent (spaces + tabs from line start) per line.
-    /// Indexed by line number — same length as `newline_offsets.len() + 1`
-    /// to account for the implicit final line that may not end with a `\n`.
-    indents: Vec<OnceCell<u32>>,
-}
-
-impl LineIndex {
-    /// Build the line table for `bytes` in a single forward pass.
-    ///
-    /// Intentionally does **not** depend on the `memchr` crate as a direct
-    /// dependency, even though it is already pulled in transitively by `serde_json` / `regex`. On top of
-    /// the unavoidable `serde_json::from_slice` cost the linear scan here
-    /// is negligible.
-    fn new(bytes: &[u8]) -> Self {
-        let newline_offsets: Vec<usize> = bytes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &b)| (b == b'\n').then_some(i))
-            .collect();
-        let indents = (0..newline_offsets.len() + 1)
-            .map(|_| OnceCell::new())
-            .collect();
-        Self {
-            newline_offsets,
-            indents,
-        }
-    }
-
-    /// Return the byte offset of the start of the line containing `offset`.
-    ///
-    /// Matches the old `compute_line_range`'s `start` semantics: the byte
-    /// immediately after the most recent `\n` strictly before `offset`, or
-    /// `0` when no such `\n` exists. `O(log L)` where `L` is the number of
-    /// lines.
-    fn line_start(&self, offset: usize) -> usize {
-        let line = self.newline_offsets.partition_point(|&n| n < offset);
-        if line == 0 {
-            0
-        } else {
-            self.newline_offsets[line - 1] + 1
-        }
-    }
-
-    /// Return the byte offset of the start of the line *after* the one
-    /// containing `offset`, or `total` if `offset` is on the last line.
-    ///
-    /// Matches the old `compute_line_range`'s `end` semantics: the trailing
-    /// `\n` of the containing line is included in the returned range
-    /// (the byte at the returned offset is the first byte of the next
-    /// line, mirroring the old `end += 1` post-clamp adjustment). `O(log
-    /// L)`.
-    fn line_end(&self, offset: usize, total: usize) -> usize {
-        let offset = offset.min(total);
-        let line = self.newline_offsets.partition_point(|&n| n < offset);
-        if line < self.newline_offsets.len() {
-            // `+ 1` to include the `\n` byte itself, matching the
-            // post-clamp `end += 1` from the old helper.
-            self.newline_offsets[line] + 1
-        } else {
-            total
-        }
-    }
-
-    /// Return the indent (spaces + tabs from line start) of the line
-    /// containing `offset`. `O(log L)` on the first call per line and
-    /// `O(1)` thereafter via `OnceCell` caching.
-    ///
-    /// The indent predicate is identical to the old `compute_indent`:
-    /// count consecutive `b' '` / `b'\t'` from the line start, break on
-    /// any other byte. Since JSON scalars never start with whitespace,
-    /// the indent count is identical regardless of where on the line
-    /// `offset` falls.
-    fn indent_for(&self, bytes: &[u8], offset: usize) -> u32 {
-        let line = self.newline_offsets.partition_point(|&n| n < offset);
-        *self.indents[line].get_or_init(|| {
-            let start = self.line_start(offset);
-            let mut indent = 0_u32;
-            for &b in &bytes[start..] {
-                if b == b' ' || b == b'\t' {
-                    indent = indent.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
-            indent
-        })
-    }
-}
-
-/// Build the canonical RFC 6901 pointer for `path`. Empty path → root.
-fn pointer_for(path: &[String]) -> String {
-    if path.is_empty() {
-        String::new()
-    } else {
-        let mut out = String::new();
-        for seg in path {
-            out.push('/');
-            out.push_str(seg);
-        }
-        out
-    }
-}
-
-/// RFC 6901 escaping: `~` → `~0`, `/` → `~1`. Order matters.
-fn pointer_escape(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
-}
-
-/// Decode a JSON string literal's inner bytes (without surrounding quotes)
-/// into the string's actual character content. Returns `None` for malformed
-/// escapes — caller produces a structured `Error::Parse` in that case.
-fn decode_json_string(inner: &[u8]) -> Option<String> {
-    // Use serde_json itself to decode: wrap with quotes and parse.
-    let mut buf = Vec::with_capacity(inner.len() + 2);
-    buf.push(b'"');
-    buf.extend_from_slice(inner);
-    buf.push(b'"');
-    serde_json::from_slice::<String>(&buf).ok()
-}
-
-/// `err`, which `serde_json` raised on `bytes` past their byte order mark,
-/// as an [`Error::Parse`] at the character it stopped at; an error at the
-/// end of the input at that end. `serde_json` counts lines by `\n` alone,
-/// and columns in bytes, a column being that of the last byte it read — 0
-/// when that was the line break before. Its message without the position.
-fn serde_error(bytes: &[u8], err: &serde_json::Error) -> Error {
-    let start = bom_end(bytes);
-    let span = if err.is_eof() {
-        bytes.len()..bytes.len()
-    } else {
-        let line_start = match err.line().saturating_sub(1) {
-            0 => start,
-            breaks => bytes
-                .iter()
-                .enumerate()
-                .filter(|&(_, &b)| b == b'\n')
-                .nth(breaks - 1)
-                .map_or(bytes.len(), |(at, _)| at + 1),
-        };
-        char_span(bytes, (line_start + err.column()).saturating_sub(1))
-    };
-    let message = err.to_string();
-    let position = format!(" at line {} column {}", err.line(), err.column());
-    Error::parse_at(
-        bytes,
-        span,
-        message.strip_suffix(&position).unwrap_or(&message),
-    )
-}
-
-fn json_value_to_value(v: JsonValue) -> Value {
-    match v {
-        JsonValue::Null => Value::Null,
-        JsonValue::Bool(b) => Value::Bool(b),
-        JsonValue::Number(n) => json_number_to_value(&n),
-        JsonValue::String(s) => Value::String(s),
-        JsonValue::Array(items) => {
-            Value::Array(items.into_iter().map(json_value_to_value).collect())
-        }
-        JsonValue::Object(map) => {
-            let mut out = IndexMap::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k, json_value_to_value(v));
-            }
-            Value::Map(out)
-        }
-    }
-}
-
-/// The number a JSON literal spells, with its exact value
-/// ([`Value::from_number_literal`]): a float literal with more digits than
-/// an `f64` holds stays a [`Value::BigFloat`] instead of rounding.
-fn json_number_to_value(n: &JsonNumber) -> Value {
-    // With `arbitrary_precision` enabled, the underlying representation is the
-    // original textual literal; `as_str()` gives it back to us verbatim.
-    let literal = n.as_str();
-    Value::from_number_literal(literal).unwrap_or_else(|| Value::BigFloat(literal.to_owned()))
+    Json.parse(bytes)
 }
 
 /// Write a `Value` as pretty-printed JSON with the M2 default 2-space indent
@@ -972,7 +261,7 @@ fn write_array(
 }
 
 fn write_object(
-    map: &IndexMap<String, Value>,
+    map: &Map,
     w: &mut dyn Write,
     indent: usize,
     pretty: bool,
@@ -1178,8 +467,11 @@ pub(crate) fn detect_indent_style(bytes: &[u8]) -> IndentStyle {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
     use crate::Pointer;
+    use crate::document::FormatTag;
 
     fn parse(s: &str) -> Document {
         Json.parse(s.as_bytes()).unwrap()
@@ -1249,7 +541,7 @@ mod tests {
     fn write_pretty_is_two_space_indent() {
         // After §5 the writer is byte-preserving when `original_bytes` is
         // populated. Build a value-only doc to exercise the pretty path.
-        let mut map = IndexMap::new();
+        let mut map = Map::new();
         let arr = Value::Array(vec![Value::Int(1), Value::Int(2)]);
         map.insert("a".into(), arr);
         let doc = Document::single(Value::Map(map));
@@ -1421,7 +713,7 @@ mod tests {
         // Input: `{"x": 42}` — the integer `42` lives at bytes 6..8.
         let bytes = b"{\"x\": 42}";
         let doc = Json.parse(bytes).expect("parse");
-        let span = doc.spans().get("/x").expect("/x span");
+        let span = doc.spans().shift_remove("/x").expect("/x span");
         assert_eq!(&bytes[span.value_range.clone()], b"42");
         assert_eq!(span.context, SpanContext::BlockMapValue);
     }
@@ -1430,7 +722,7 @@ mod tests {
     fn parse_records_value_byte_range_for_string_including_quotes() {
         let bytes = b"{\"name\": \"dq\"}";
         let doc = Json.parse(bytes).expect("parse");
-        let span = doc.spans().get("/name").expect("/name span");
+        let span = doc.spans().shift_remove("/name").expect("/name span");
         assert_eq!(&bytes[span.value_range.clone()], b"\"dq\"");
     }
 
@@ -1438,7 +730,7 @@ mod tests {
     fn parse_records_array_items_with_block_seq_context() {
         let bytes = b"{\"tags\": [\"rust\", \"cli\"]}";
         let doc = Json.parse(bytes).expect("parse");
-        let span0 = doc.spans().get("/tags/0").expect("/tags/0");
+        let span0 = doc.spans().shift_remove("/tags/0").expect("/tags/0");
         assert_eq!(&bytes[span0.value_range.clone()], b"\"rust\"");
         assert_eq!(span0.context, SpanContext::BlockSeqItem);
     }
@@ -1447,9 +739,15 @@ mod tests {
     fn parse_records_nested_object_pointers() {
         let bytes = b"{\"server\": {\"host\": \"localhost\", \"port\": 8080}}";
         let doc = Json.parse(bytes).expect("parse");
-        let span_host = doc.spans().get("/server/host").expect("/server/host");
+        let span_host = doc
+            .spans()
+            .shift_remove("/server/host")
+            .expect("/server/host");
         assert_eq!(&bytes[span_host.value_range.clone()], b"\"localhost\"");
-        let span_port = doc.spans().get("/server/port").expect("/server/port");
+        let span_port = doc
+            .spans()
+            .shift_remove("/server/port")
+            .expect("/server/port");
         assert_eq!(&bytes[span_port.value_range.clone()], b"8080");
     }
 

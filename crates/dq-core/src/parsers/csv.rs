@@ -12,7 +12,10 @@ use std::io::Write;
 use camino::Utf8PathBuf;
 use indexmap::IndexMap;
 
+use crate::Map;
+
 use crate::Result;
+use crate::document::nodes::NodeTable;
 use crate::document::{Document, FormatTag, Layout, Value};
 use crate::error::{Error, invalid_utf8_span};
 use crate::format::Format;
@@ -38,7 +41,7 @@ impl Format for Csv {
         let (value, layout) = parse_with_delimiter(bytes, b',', "csv")?;
         Ok(Document::value_only(value, FormatTag::Csv)
             .with_layout(layout)
-            .with_source_bytes(bytes))
+            .with_source(bytes.to_vec(), NodeTable::default()))
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -59,7 +62,7 @@ impl Format for Tsv {
         let (value, layout) = parse_with_delimiter(bytes, b'\t', "tsv")?;
         Ok(Document::value_only(value, FormatTag::Tsv)
             .with_layout(layout)
-            .with_source_bytes(bytes))
+            .with_source(bytes.to_vec(), NodeTable::default()))
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -143,7 +146,7 @@ fn parse_with_delimiter(
     for (record_idx, result) in rdr.records().enumerate() {
         let record =
             result.map_err(|e| parse_error(bytes, &e, &format!("{upper} record {record_idx}")))?;
-        let mut row: IndexMap<String, Value> = IndexMap::with_capacity(headers.len());
+        let mut row: Map = Map::with_capacity(headers.len());
         for (i, cell) in record.iter().enumerate() {
             let key = headers
                 .get(i)
@@ -262,7 +265,7 @@ fn write_with_delimiter(
     for (idx, map) in rows.into_iter().enumerate() {
         let mut cells: Vec<String> = Vec::with_capacity(headers.len());
         for h in &headers {
-            match map.get(*h) {
+            match map.get(h) {
                 Some(Value::String(s)) => cells.push(s.clone()),
                 Some(Value::Bool(b)) => cells.push(b.to_string()),
                 Some(Value::Int(n)) => cells.push(n.to_string()),
@@ -274,7 +277,7 @@ fn write_with_delimiter(
                         format: format_name,
                         message: format!(
                             "row {idx} key '{h}': nested {} cannot be serialized to {format_name}",
-                            map.get(*h).expect("just matched").type_name(),
+                            map.get(h).expect("just matched").type_name(),
                         ),
                     });
                 }
@@ -400,7 +403,7 @@ mod tests {
 
     #[test]
     fn write_rejects_non_array_top_level() {
-        let mut m = IndexMap::new();
+        let mut m = Map::new();
         m.insert("a".into(), Value::Int(1));
         let doc = Document::value_only(Value::Map(m), FormatTag::Csv);
         let mut buf: Vec<u8> = Vec::new();

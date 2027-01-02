@@ -178,9 +178,7 @@ pub(crate) fn diagnostic(place: &Place, error: &RuleError) -> Diagnostic {
         file: place.file().or(place.source()).map(Utf8Path::to_owned),
         line: 1,
         col: 1,
-        span: None,
         references: Vec::new(),
-        fix: None,
     }
 }
 

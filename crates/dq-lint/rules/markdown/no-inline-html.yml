@@ -9,8 +9,10 @@ match:
   format: markdown
 check:
   jq: |
-    [.. | objects | select(.type? == "html_block" or .type? == "html_inline")][]
-    | { type: .type, position: (.position // null) }
+    def nodes: objects | (.frontmatter | .. | objects), recurse(.children[]? | objects);
+    nodes
+    | select(.type == "html_block" or .type == "html_inline")
+    | { type, position }
   message: "Inline HTML detected ({{ .type }}); prefer pure markdown when possible"
 references:
   - https://commonmark.org/help/

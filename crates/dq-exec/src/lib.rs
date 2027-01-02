@@ -22,6 +22,8 @@ pub mod evaluator;
 pub(crate) mod exceptions;
 /// Which files `match.glob` and `match.not` take.
 pub(crate) mod file_globs;
+/// How many findings of one rule a file shows.
+pub(crate) mod finding_limit;
 /// M10 autofix runtime — `Fixer::apply` runs every applicable rule's
 /// `fix.jq` against a document.
 pub mod fixer;
@@ -36,6 +38,8 @@ pub(crate) mod pattern;
 pub mod rule;
 /// The files of a rule directory — the walk, and rule or fixture by name.
 pub mod rule_dir;
+/// A document as the rules see it, its jq value made once.
+pub(crate) mod rule_input;
 /// Multi-rule containers and the three loaders (`from_str` / `from_path` / `from_std`).
 pub mod ruleset;
 /// M11 Phase 3: JSON Schema 2020-12 compilation + validation for the
@@ -51,7 +55,7 @@ pub mod test_runner;
 
 pub use diagnostic::{Diagnostic, Severity};
 pub use error::{ExecError, Result};
-pub use evaluator::{Evaluation, Evaluator, RuleError, RuleErrorStage, RuleReach};
+pub use evaluator::{Evaluation, Evaluator, FileEvaluation, RuleError, RuleErrorStage, RuleReach};
 pub use exceptions::{ExceptionUse, SuppressedFinding};
 pub use fixer::{FixOutcome, Fixer};
 pub use loader::{LoaderArgs, RuleLoader};
@@ -59,6 +63,7 @@ pub use over_files::{FileFacts, MissingFacts, RunError, RunEvaluation, RunFacts,
 pub use rule::{
     Check, CollectSource, Rule, RuleCheck, RuleException, RuleFix, RuleLoc, RuleMatch, SchemaNotes,
 };
+pub use rule_input::RuleInput;
 pub use ruleset::{FoundSchema, RuleSet, RuleSource};
 pub use test_runner::{
     ExpectedOutcome, ExpectedViolation, RuleTestCase, RuleTestFile, RuleTestInput, RuleTester,

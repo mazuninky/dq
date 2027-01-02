@@ -611,7 +611,7 @@ fn substitute(out: &str, marker: &str, fixes: &[Fix]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use indexmap::IndexMap;
+    use crate::Map;
 
     use crate::format::Format as _;
 
@@ -622,7 +622,7 @@ mod tests {
     }
 
     fn map(entries: &[(&str, Value)]) -> Value {
-        let mut m = IndexMap::new();
+        let mut m = Map::new();
         for (k, v) in entries {
             m.insert((*k).to_owned(), v.clone());
         }

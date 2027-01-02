@@ -19,7 +19,7 @@
 //! this file adds the inline-offset axis.
 
 use dq_core::format::Format;
-use dq_core::ir::{InlineBaseline, Provenance};
+use dq_core::ir::InlineBaseline;
 use dq_core::parsers::yaml_spans::parse_yaml_with_spans;
 use dq_core::parsers::{Jsonl, Markdown, Toml};
 use dq_core::pointer::Pointer;
@@ -36,22 +36,6 @@ fn yaml_block_scalar_at_script_carries_baseline_via_both_lookups() {
     let doc = parse_yaml_with_spans(bytes).expect("write-aware YAML parse must succeed");
     let pointer = Pointer::parse("/script").expect("/script parses");
 
-    // Path 1: pattern-match the underlying provenance entry directly.
-    let direct = doc.as_ir().provenance_for(&pointer);
-    match direct {
-        Some(Provenance::Original { inline_offset, .. }) => assert_eq!(
-            *inline_offset,
-            Some(InlineBaseline {
-                byte_start: 0,
-                line: 1,
-                col: 1,
-            }),
-            "Provenance::Original.inline_offset MUST be Some(0,1,1) for a YAML \
-             block scalar — composite-rule projection depends on this baseline",
-        ),
-        other => panic!("expected Original for /script, got: {other:?}"),
-    }
-
     // Path 2: the public lookup helper must agree with the underlying field.
     let helper = doc.as_ir().inline_offset_for(&pointer);
     let expected = InlineBaseline {
@@ -61,7 +45,7 @@ fn yaml_block_scalar_at_script_carries_baseline_via_both_lookups() {
     };
     assert_eq!(
         helper,
-        Some(&expected),
+        Some(expected),
         "Ir::inline_offset_for must agree with the underlying \
          Provenance::Original.inline_offset field",
     );
@@ -86,7 +70,7 @@ fn markdown_fenced_code_block_carries_baseline() {
     };
     assert_eq!(
         helper,
-        Some(&expected),
+        Some(expected),
         "fenced code block's `value` MUST carry inline_offset = Some(0,1,1)",
     );
 }
@@ -100,15 +84,8 @@ fn markdown_fenced_code_block_carries_baseline() {
 fn toml_scalar_carries_no_inline_offset() {
     let bytes = b"name = \"foo\"\nport = 8080\n";
     let doc = Toml.parse(bytes).expect("toml parse");
-    let any_inline_offset = doc.as_ir().provenance().values().any(|p| {
-        matches!(
-            p,
-            Provenance::Original {
-                inline_offset: Some(_),
-                ..
-            },
-        )
-    });
+    let any_inline_offset = dq_core::enumerate_pointers(&doc)
+        .any(|(pointer, _)| doc.as_ir().inline_offset_for(&pointer).is_some());
     assert!(
         !any_inline_offset,
         "TOML parser MUST NOT populate inline_offset on any entry — \
@@ -117,21 +94,24 @@ fn toml_scalar_carries_no_inline_offset() {
     );
 }
 
-/// JSONL parser does not record any provenance metadata (read-only format,
-/// no `SpanMap`). The contract is that `inline_offset_for` returns `None`
-/// for every pointer reachable in the value tree. We pin this with a
-/// shape-level assertion: the provenance map is empty, so no entry can
-/// carry inline-offset.
+/// The JSON Lines reader records no positions (read-only format), so
+/// `inline_offset_for` returns `None` for every pointer reachable in the
+/// value tree.
 #[test]
 fn jsonl_carries_no_inline_offset_anywhere() {
     let bytes = b"{\"a\":1}\n{\"a\":2}\n";
     let doc = Jsonl.parse(bytes).expect("jsonl parse");
-    assert!(
-        doc.as_ir().provenance().is_empty(),
-        "JSONL parser MUST emit an empty provenance map (read-only format); \
-         a regression that started populating entries would silently change \
-         the inline-offset contract for JSONL composite extracts",
-    );
+    let pointers: Vec<_> = dq_core::enumerate_pointers(&doc)
+        .map(|(pointer, _)| pointer)
+        .collect();
+    assert!(!pointers.is_empty(), "the input has nodes to ask about");
+    for pointer in &pointers {
+        assert_eq!(
+            doc.as_ir().inline_offset_for(pointer),
+            None,
+            "JSON Lines composite extracts have no inline baseline: {pointer:?}",
+        );
+    }
 }
 
 /// Lookup helper returns `None` when the entry is `Original` but

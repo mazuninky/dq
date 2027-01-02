@@ -45,6 +45,31 @@ that run exits 3 as well; see [below](#a-rule-that-raises). So does a run under
 [below](#a-rule-that-checks-nothing). A finding a rule accepts through
 [`except`](#exceptions) does not count; an exception that covers nothing exits 3.
 
+### Threads
+
+`lint` and `check` read and check files on all cores. `--parallel N` sets the number of
+threads, `1` is one file after another. What is printed does not depend on it: findings,
+errors and log lines come in the order of the files, byte for byte as with one thread. A few
+small files are not worth a second thread and are checked on one, and so is every file when
+`--plugins` is given. Besides the findings, dq holds only the files being worked on, so
+memory grows with the number of threads and the size of the files, not with their number.
+
+### At most 1,000 findings of a rule in a file
+
+Of one rule, 1,000 findings in a file are reported. In the place of the next one stands a
+finding of the same rule:
+
+```
+data/all.yaml:5012:3: warn: more than 1000 findings in this file; the rest are not shown [org.no-tabs]
+```
+
+This is about what is shown and nothing else. The rule still runs to the end: an error it
+raises, the [`except`](#exceptions) entries and the exit code are what they would be without
+the limit. The line has the severity of the finding it replaces, and when a more severe one
+comes later, there is a second such line. Findings of a composite rule count under the outer
+one; those an entry of `except` covers do not count. Rules over several files, plugins,
+`dq test` and `dq fix` have no limit.
+
 ## A whole repository
 
 ```sh
@@ -187,8 +212,11 @@ rule included.
 
 ## Evaluation
 
-`Evaluator::evaluate_file(path, &Ir, format_name) -> Vec<Diagnostic>` runs
-every rule in declaration order:
+`Evaluator::file(path, …)` starts the evaluation of one file: `text` runs the rules on its
+text, `document` those on one of its documents, every rule in declaration order. All jq
+expressions of a document run over one converted value, a `RuleInput`.
+`Evaluator::evaluate_file(path, &Ir, format_name) -> Vec<Diagnostic>` is the same for a
+single document:
 
 1. **Format**: skip unless the file's format is in `match.format` (if set; only a rule
    on text may leave it out).
@@ -353,8 +381,7 @@ dq lint -F sarif 'k8s/**/*.yaml' | jq 'del(.runs[].results[] | select(.suppressi
 
 ```rust
 pub struct Diagnostic { rule_id, severity, message, file: Option<Utf8PathBuf>,
-                        line: u32, col: u32, span: Option<Range<usize>>,
-                        references: Vec<String>, fix: Option<RuleFix> }
+                        line: u32, col: u32, references: Vec<String> }
 ```
 
 Serialised for reporters as `{path, line, col, message, severity, rule_id,
@@ -389,7 +416,7 @@ first line of its document in a YAML stream). `loc` overrides it with jq
 expressions evaluated against the violation value:
 
 1. `loc.pointer` (preferred) must produce a JSON Pointer string; it is looked
-   up in the input IR's provenance and gives an exact `line:col` when the
+   up among the nodes of the input and gives an exact `line:col` when the
    format has positions (YAML, JSON, TOML, HCL, Dockerfile).
 2. `loc.line` (deprecated, kept for older rules) produces a positive integer
    line; used when `loc.pointer` is unset or does not resolve.

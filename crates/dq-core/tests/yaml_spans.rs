@@ -24,7 +24,6 @@ use dq_core::parsers::yaml_spans::{
 };
 use dq_core::textual_edit::{InsertionRenderer, ScalarRenderer};
 use dq_core::{InlineBaseline, Pointer, Value};
-use indexmap::IndexMap;
 use pretty_assertions::assert_eq;
 
 // -----------------------------------------------------------------------
@@ -277,7 +276,7 @@ fn insertion_renderer_nested_map_output_is_parsable() {
     // surfaces it without depending on the exact output bytes (which the
     // unit tests already pin).
     let renderer = YamlInsertionRenderer;
-    let mut inner = IndexMap::new();
+    let mut inner = dq_core::Map::new();
     inner.insert("type".into(), Value::String("RollingUpdate".into()));
     let fragment = renderer.render_insertion(
         "strategy",
@@ -615,7 +614,7 @@ fn positions_of_and_after_a_commented_quoted_value() {
     assert_eq!(inline("/a"), None);
     assert_eq!(
         inline("/e"),
-        Some(&InlineBaseline {
+        Some(InlineBaseline {
             byte_start: 0,
             line: 1,
             col: 1

@@ -11,7 +11,7 @@ use crate::pointer::{Pointer, Segment};
 ///
 /// Container nodes (objects, arrays) are emitted first; their children
 /// follow. Leaf nodes are emitted exactly once. Order within an object
-/// follows insertion order (`IndexMap`).
+/// follows insertion order ([`crate::Map`]).
 pub fn enumerate_pointers(doc: &Document) -> impl Iterator<Item = (Pointer, &'static str)> + '_ {
     let mut out: Vec<(Pointer, &'static str)> = Vec::new();
     if let Some(values) = doc.values() {
@@ -56,7 +56,7 @@ fn walk(value: &Value, path: &mut Vec<Segment>, out: &mut Vec<(Pointer, &'static
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indexmap::IndexMap;
+    use crate::Map;
 
     #[test]
     fn enumerate_emits_root_for_scalar() {
@@ -69,7 +69,7 @@ mod tests {
 
     #[test]
     fn enumerate_walks_objects_in_insertion_order() {
-        let mut map = IndexMap::new();
+        let mut map = Map::new();
         map.insert("z".to_owned(), Value::Int(1));
         map.insert("a".to_owned(), Value::Int(2));
         let doc = Document::single(Value::Map(map));

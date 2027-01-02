@@ -49,8 +49,8 @@
 //!
 //! ## Positions
 //!
-//! The document keeps the source text (a UTF-8 BOM removed) and a provenance
-//! entry with a span for every node of every instruction, so a diagnostic's
+//! The document keeps the source text (a UTF-8 BOM removed) and the
+//! place of every node of every instruction, so a diagnostic's
 //! pointer resolves to a `line:col`:
 //!
 //! - `/N`, `/N/instruction` and `/N/line` resolve to the instruction keyword
@@ -77,15 +77,14 @@
 use std::io::Write;
 use std::ops::Range;
 
-use indexmap::IndexMap;
+use crate::Map;
 
 use crate::Result;
+use crate::document::nodes::{NodeTable, Place};
 use crate::document::spans::{SpanContext, ValueSpan};
 use crate::document::{Document, FormatTag, Value};
 use crate::error::Error;
 use crate::format::Format;
-use crate::ir::{Provenance, ProvenanceMap};
-use crate::pointer::{Pointer, Segment};
 
 /// Dockerfile format implementation (read-only).
 #[derive(Debug, Clone, Copy)]
@@ -101,6 +100,7 @@ impl Format for Dockerfile {
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
+        NodeTable::check_len(bytes.len())?;
         let text =
             std::str::from_utf8(bytes).map_err(|e| Error::invalid_utf8(bytes, e, "Dockerfile"))?;
         let instructions = parse_instructions(text)?;
@@ -108,22 +108,22 @@ impl Format for Dockerfile {
         // first line counts from the character after it; the instruction
         // offsets (and the parse errors' spans) count from the file start.
         let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
-        let mut provenance = ProvenanceMap::new();
+        let mut places = Vec::new();
         let mut rows = Vec::with_capacity(instructions.len());
         for (index, instr) in instructions.into_iter().enumerate() {
-            record_provenance(&mut provenance, index, &instr, bom);
-            let mut row: IndexMap<String, Value> = IndexMap::with_capacity(3);
+            note_places(&mut places, index, &instr, bom);
+            let mut row: Map = Map::with_capacity(3);
             row.insert("instruction".into(), Value::String(instr.keyword));
             row.insert("arguments".into(), instr.arguments);
             row.insert("line".into(), Value::Int(i64::from(instr.line)));
             rows.push(Value::Map(row));
         }
-        Ok(Document::with_value_bytes_and_provenance(
-            Value::Array(rows),
-            text.as_bytes()[bom..].to_vec(),
-            FormatTag::Dockerfile,
-            provenance,
-        ))
+        Ok(
+            Document::value_only(Value::Array(rows), FormatTag::Dockerfile).with_source(
+                text.as_bytes()[bom..].to_vec(),
+                NodeTable::of_places(places)?,
+            ),
+        )
     }
 
     fn write(&self, _doc: &Document, _w: &mut dyn Write) -> Result<()> {
@@ -191,12 +191,11 @@ struct Position {
     indent: u32,
 }
 
-/// Record a provenance entry with a span for `/index` and every node under
-/// it: the row and its `instruction` / `line` at the keyword, `arguments`
+/// Puts the places of row `index` and of every node in it into `places`: the row and its `instruction` / `line` at the keyword, `arguments`
 /// and everything inside it at the first argument. `bom` is the length of
 /// the BOM the document's bytes no longer carry.
-fn record_provenance(
-    provenance: &mut ProvenanceMap,
+fn note_places(
+    places: &mut Vec<(Vec<String>, Place)>,
     index: usize,
     instr: &Instruction,
     bom: usize,
@@ -209,39 +208,33 @@ fn record_provenance(
         indent: pos.indent,
         context,
     };
-    let row = Pointer::new(vec![Segment::Index(index)]);
-    let mut insert = |pointer: Pointer, span: ValueSpan| {
-        provenance.insert(
-            pointer.as_canonical(),
-            Provenance::original(pointer, Some(span)),
-        );
-    };
-    insert(row.clone(), span(pos.keyword, SpanContext::BlockSeqItem));
+    let row = vec![index.to_string()];
+    let within = |path: &[String], segment: String| [path, &[segment]].concat();
+    places.push((
+        row.clone(),
+        span(pos.keyword, SpanContext::BlockSeqItem).into(),
+    ));
     for field in ["instruction", "line"] {
-        insert(
-            row.with_segment(Segment::Key(field.to_owned())),
-            span(pos.keyword, SpanContext::BlockMapValue),
-        );
+        places.push((
+            within(&row, field.to_owned()),
+            span(pos.keyword, SpanContext::BlockMapValue).into(),
+        ));
     }
-    let mut stack = vec![(
-        row.with_segment(Segment::Key("arguments".to_owned())),
-        &instr.arguments,
-    )];
-    while let Some((pointer, value)) = stack.pop() {
+    let mut stack = vec![(within(&row, "arguments".to_owned()), &instr.arguments)];
+    while let Some((path, value)) = stack.pop() {
         match value {
-            Value::Map(map) => stack.extend(
-                map.iter()
-                    .map(|(key, v)| (pointer.with_segment(Segment::Key(key.clone())), v)),
-            ),
+            Value::Map(map) => {
+                stack.extend(map.iter().map(|(key, v)| (within(&path, key.clone()), v)));
+            }
             Value::Array(items) => stack.extend(
                 items
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| (pointer.with_segment(Segment::Index(i)), v)),
+                    .map(|(i, v)| (within(&path, i.to_string()), v)),
             ),
             _ => {}
         }
-        insert(pointer, span(pos.arguments, SpanContext::BlockMapValue));
+        places.push((path, span(pos.arguments, SpanContext::BlockMapValue).into()));
     }
 }
 
@@ -640,11 +633,7 @@ fn split_flags(rest: &str) -> (Vec<&str>, &str) {
 /// `ENV` / `LABEL` arguments: `name=value …`, or the legacy `name value…`
 /// (the name maps to the rest of the line). Leading builder flags are
 /// skipped; with `--unset` the words are names only and map to `null`.
-fn parse_name_values(
-    keyword: &str,
-    rest: &str,
-    escape: char,
-) -> std::result::Result<IndexMap<String, Value>, String> {
+fn parse_name_values(keyword: &str, rest: &str, escape: char) -> std::result::Result<Map, String> {
     let (flags, rest) = split_flags(rest);
     if rest.is_empty() {
         return Err(format!("{keyword} requires at least one argument"));
@@ -654,7 +643,7 @@ fn parse_name_values(
         name == "--unset" && !value.eq_ignore_ascii_case("false")
     });
     let words = parse_words(rest, escape);
-    let mut out = IndexMap::new();
+    let mut out = Map::new();
     if unset {
         for word in &words {
             if word.contains('=') {
@@ -700,8 +689,8 @@ fn parse_name_values(
 }
 
 /// `ARG` arguments: `name` (→ `null`) or `name=default`, several per line.
-fn parse_arg(rest: &str, escape: char) -> std::result::Result<IndexMap<String, Value>, String> {
-    let mut out = IndexMap::new();
+fn parse_arg(rest: &str, escape: char) -> std::result::Result<Map, String> {
+    let mut out = Map::new();
     for word in parse_words(rest, escape) {
         let (name, value) = match word.split_once('=') {
             Some((name, value)) => (name, Value::String(unquote(value, escape))),
@@ -790,6 +779,7 @@ fn shell_words_raw(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pointer::Pointer;
 
     fn s(text: &str) -> Value {
         Value::String(text.to_owned())

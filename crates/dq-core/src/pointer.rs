@@ -1,5 +1,7 @@
 //! JSON Pointer (RFC 6901) — parser, canonical renderer, and `Document` navigation.
 
+use std::borrow::Cow;
+
 use crate::Result;
 use crate::document::Value;
 use crate::error::{Error, PathErrorKind};
@@ -264,7 +266,10 @@ fn unescape_segment(seg: &str) -> std::result::Result<String, String> {
     Ok(out)
 }
 
-fn escape_segment(seg: &str) -> String {
+pub(crate) fn escape_segment(seg: &str) -> Cow<'_, str> {
+    if !seg.contains(['~', '/']) {
+        return Cow::Borrowed(seg);
+    }
     let mut out = String::with_capacity(seg.len());
     for c in seg.chars() {
         match c {
@@ -275,7 +280,7 @@ fn escape_segment(seg: &str) -> String {
             other => out.push(other),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Suggest up to three keys from `candidates` whose Levenshtein distance to
@@ -335,7 +340,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indexmap::IndexMap;
+    use crate::Map;
     use pretty_assertions::assert_eq;
 
     // ---- Pointer::parse — Task 3.1, ≥ 12 cases (existing + new) ----
@@ -560,7 +565,7 @@ mod tests {
 
     #[test]
     fn resolve_object_key() {
-        let mut map = IndexMap::new();
+        let mut map = Map::new();
         map.insert("port".into(), Value::Int(8080));
         let v = Value::Map(map);
         let p = Pointer::parse("/port").unwrap();
@@ -569,7 +574,7 @@ mod tests {
 
     #[test]
     fn resolve_missing_key_suggests_close() {
-        let mut map = IndexMap::new();
+        let mut map = Map::new();
         map.insert("port".into(), Value::Int(8080));
         let v = Value::Map(map);
         let p = Pointer::parse("/prot").unwrap();

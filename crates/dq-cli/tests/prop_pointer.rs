@@ -14,8 +14,6 @@
 //!
 //! ≥ 100 cases per run by default; persistence file is gitignored so flakes
 //! cannot cause CI to fail silently on a stale fixture.
-
-use indexmap::IndexMap;
 use proptest::prelude::*;
 
 use dq_core::{Document, Pointer, Value, enumerate_pointers};
@@ -46,7 +44,7 @@ fn value_strategy() -> impl Strategy<Value = Value> {
             prop_oneof![
                 proptest::collection::vec(inner.clone(), 0..=5).prop_map(Value::Array),
                 proptest::collection::vec((key_strategy(), inner), 0..=5).prop_map(|kvs| {
-                    let mut m = IndexMap::new();
+                    let mut m = dq_core::Map::new();
                     for (k, v) in kvs {
                         // IndexMap dedups keys; enumeration treats each key
                         // exactly once, which matches the test's expectation.

@@ -129,18 +129,18 @@ fn without_nulls(patch: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{FormatTag, SpanContext, SpanMap, ValueSpan};
+    use crate::Map;
     use crate::format::Format;
-    use indexmap::IndexMap;
+    use crate::parsers::parse_yaml_with_spans;
     use pretty_assertions::assert_eq;
 
     #[test]
     fn apply_merge_into_a_root_that_is_no_map_takes_the_patch_without_nulls() {
         let mut doc = crate::parsers::parse_yaml_with_spans(b"- 1\n- 2\n").unwrap();
-        let mut inner = IndexMap::new();
+        let mut inner = Map::new();
         inner.insert("d".to_owned(), Value::Null);
         inner.insert("e".to_owned(), Value::Int(2));
-        let mut patch = IndexMap::new();
+        let mut patch = Map::new();
         patch.insert("a".to_owned(), Value::Int(1));
         patch.insert("b".to_owned(), Value::Null);
         patch.insert("c".to_owned(), Value::Map(inner));
@@ -148,64 +148,20 @@ mod tests {
         assert_eq!(doc.original_bytes(), b"a: 1\nc:\n  e: 2\n");
     }
 
-    fn block_map_span(
-        value_start: usize,
-        value_end: usize,
-        line_start: usize,
-        line_end: usize,
-    ) -> ValueSpan {
-        ValueSpan {
-            value_range: value_start..value_end,
-            line_range: line_start..line_end,
-            indent: 0,
-            context: SpanContext::BlockMapValue,
-        }
-    }
-
     fn map_one(key: &str, value: Value) -> Value {
-        let mut m = IndexMap::new();
+        let mut m = Map::new();
         m.insert(key.to_owned(), value);
         Value::Map(m)
     }
 
-    /// `a: <int>\nb: <int>\n` shape with spans for both keys.
+    /// The write-aware YAML document `a: <int>\nb: <int>\n`.
     fn yaml_two_key_doc(a: i64, b: i64) -> Document {
-        // Bytes layout: `a: <a>\nb: <b>\n`. With single-digit values:
-        // index 0..1 = "a", 1 = ':', 2 = ' ', 3 = '<a>', 4 = '\n'
-        // index 5 = "b", 6 = ':', 7 = ' ', 8 = '<b>', 9 = '\n'
-        let bytes = format!("a: {a}\nb: {b}\n").into_bytes();
-        let mut spans = SpanMap::new();
-        let a_value_start = 3;
-        let a_value_end = a_value_start + a.to_string().len();
-        let a_line_end = a_value_end + 1; // include trailing \n
-        spans.insert(
-            "/a".into(),
-            block_map_span(a_value_start, a_value_end, 0, a_line_end),
-        );
-        let b_value_start = a_line_end + 3; // after "b: "
-        let b_value_end = b_value_start + b.to_string().len();
-        let b_line_end = b_value_end + 1;
-        spans.insert(
-            "/b".into(),
-            block_map_span(b_value_start, b_value_end, a_line_end, b_line_end),
-        );
-        let mut value = IndexMap::new();
-        value.insert("a".into(), Value::Int(a));
-        value.insert("b".into(), Value::Int(b));
-        Document::with_spans(Value::Map(value), bytes, spans, FormatTag::Yaml)
+        parse_yaml_with_spans(format!("a: {a}\nb: {b}\n").as_bytes()).expect("parses")
     }
 
-    /// `a: <int>\n` shape with a single key span.
+    /// The write-aware YAML document `key: <int>\n`.
     fn yaml_doc_one(key: &str, n: i64) -> Document {
-        let bytes = format!("{key}: {n}\n").into_bytes();
-        let value_start = key.len() + 2;
-        let value_end = bytes.len() - 1;
-        let mut spans = SpanMap::new();
-        spans.insert(
-            format!("/{key}"),
-            block_map_span(value_start, value_end, 0, bytes.len()),
-        );
-        Document::with_spans(map_one(key, Value::Int(n)), bytes, spans, FormatTag::Yaml)
+        parse_yaml_with_spans(format!("{key}: {n}\n").as_bytes()).expect("parses")
     }
 
     // ---- scalar replace ----
@@ -319,7 +275,7 @@ mod tests {
         let mut doc = crate::parsers::json::Json
             .parse(b"{}")
             .expect("parse empty JSON object");
-        let mut inner = IndexMap::new();
+        let mut inner = Map::new();
         inner.insert("b".into(), Value::Int(2));
         let patch = map_one("a", Value::Map(inner.clone()));
         apply_merge(&mut doc, &patch)

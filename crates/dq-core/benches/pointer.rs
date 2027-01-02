@@ -15,8 +15,8 @@
 //! escaping path.
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use dq_core::Map;
 use dq_core::{Pointer, Segment, Value};
-use indexmap::IndexMap;
 use std::hint::black_box;
 
 const DEPTHS: &[usize] = &[1, 4, 16, 64];
@@ -37,7 +37,7 @@ fn synth_pointer_string(depth: usize) -> String {
 fn synth_nested_value(depth: usize) -> Value {
     let mut current = Value::Int(1);
     for _ in 0..depth {
-        let mut map: IndexMap<String, Value> = IndexMap::new();
+        let mut map: Map = Map::new();
         map.insert("x".to_owned(), current);
         current = Value::Map(map);
     }

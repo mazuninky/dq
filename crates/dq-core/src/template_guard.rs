@@ -296,6 +296,27 @@ pub fn guarded_parse(
     }
 }
 
+/// [`guarded_parse`] by `format`, of bytes the caller has no more use for.
+///
+/// # Errors
+///
+/// Those of [`guarded_parse`].
+pub fn guarded_parse_owned(
+    bytes: Vec<u8>,
+    mode: TemplateMode,
+    format: &dyn crate::Format,
+) -> crate::Result<crate::Document> {
+    let is_plain = match mode {
+        TemplateMode::Allow => true,
+        TemplateMode::RawStrings => false,
+        TemplateMode::Guard => detect_templates(&bytes).is_none(),
+    };
+    if is_plain {
+        return format.parse_owned(bytes);
+    }
+    guarded_parse(&bytes, mode, |bytes| format.parse(bytes))
+}
+
 /// Whether `err`, the error of `bytes` read as they are, is a mistake of
 /// the file and not of its templates: read with the templates taken out
 /// ([`Bared`]), the file fails with the same message on the same line, and
@@ -1201,16 +1222,9 @@ pub fn check_templates_kept(
         // A place in the text dq would write is no place in the file.
         crate::Error::Parse {
             line, col, message, ..
-        } => crate::Error::Parse {
-            file: None,
-            line: 0,
-            col: 0,
-            span: 0..0,
-            snippet: String::new(),
-            message: format!(
-                "the text dq would write does not parse: {message} (line {line}, column {col})"
-            ),
-        },
+        } => crate::Error::parse_without_place(format!(
+            "the text dq would write does not parse: {message} (line {line}, column {col})"
+        )),
         other => other,
     })?;
     let mut read_back = Found::default();
@@ -1272,10 +1286,10 @@ fn check_blocks_kept(
         // and, when the edit removed its line, with the node's key line and
         // the comments above it: the lines between the content before the
         // node and the node.
+        let spans = doc.spans();
         let mut regions = Vec::new();
         for edited in &found.edited_nodes {
-            let (inside, outside): (Vec<_>, Vec<_>) = doc
-                .spans()
+            let (inside, outside): (Vec<_>, Vec<_>) = spans
                 .iter()
                 .partition(|(pointer, _)| under(pointer, edited));
             let Some(start) = inside.iter().map(|(_, s)| s.line_range.start).min() else {

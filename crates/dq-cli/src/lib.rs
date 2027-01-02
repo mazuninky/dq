@@ -13,7 +13,9 @@ pub mod error;
 pub mod exit_code;
 mod git;
 mod glob;
+mod in_order;
 pub mod jq;
+pub mod log;
 pub mod output;
 pub mod skill;
 

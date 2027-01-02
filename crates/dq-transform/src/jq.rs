@@ -137,6 +137,26 @@ mod stub {
                 hint: FEATURE_DISABLED_HINT,
             })
         }
+
+        /// Always returns [`JqError::FeatureDisabled`] when the
+        /// `embedded-jq` feature is off.
+        pub fn run_input(&self, _input: &JqInput) -> Result<Vec<dq_core::Value>, JqError> {
+            Err(JqError::FeatureDisabled {
+                hint: FEATURE_DISABLED_HINT,
+            })
+        }
+    }
+
+    /// Feature-disabled stub for [`crate::JqInput`].
+    #[derive(Debug)]
+    pub struct JqInput;
+
+    impl JqInput {
+        /// An input no engine takes.
+        #[must_use]
+        pub fn of(_document: &dq_core::Ir<'_>) -> Self {
+            Self
+        }
     }
 
     /// Feature-disabled stub.
@@ -185,7 +205,7 @@ mod stub {
 }
 
 #[cfg(not(feature = "embedded-jq"))]
-pub use stub::{JqEngine, ir_to_val, serde_to_val, val_to_owned_ir, val_to_serde};
+pub use stub::{JqEngine, JqInput, ir_to_val, serde_to_val, val_to_owned_ir, val_to_serde};
 
 // ---------------------------------------------------------------------------
 // Real implementation behind the `embedded-jq` feature.
@@ -204,6 +224,7 @@ mod imp {
     use jaq_core::load::{Arena, File, Loader};
     use jaq_core::{Compiler, Ctx, Exn, ValX, Vars, data};
     use jaq_json::{Num, Val};
+    use std::borrow::Cow;
 
     /// Compiled jq filter, designed to be shared across rayon workers via
     /// `Arc<JqEngine>`.
@@ -315,9 +336,23 @@ mod imp {
         /// - [`JqError::Runtime`] if the filter raises an exception or calls
         ///   `halt` or `halt_error`.
         pub fn run_value(&self, input: &dq_core::Value) -> Result<Vec<dq_core::Value>, JqError> {
+            self.run_val(value_to_val(input))
+        }
+
+        /// [`Self::run_value`] on a value that stays the caller's, for the
+        /// next program to run on.
+        ///
+        /// # Errors
+        ///
+        /// Those of [`Self::run_value`].
+        pub fn run_input(&self, input: &JqInput) -> Result<Vec<dq_core::Value>, JqError> {
+            self.run_val(input.0.clone())
+        }
+
+        fn run_val(&self, input: Val) -> Result<Vec<dq_core::Value>, JqError> {
             let ctx = Ctx::<data::JustLut<Val>>::new(&self.filter.lut, Vars::new([]));
             let mut out = Vec::new();
-            for result in self.filter.id.run((ctx, value_to_val(input))) {
+            for result in self.filter.id.run((ctx, input)) {
                 out.push(val_to_value(&output(result)?)?);
             }
             Ok(out)
@@ -425,6 +460,44 @@ mod imp {
         }
     }
 
+    /// A value several jq programs run on ([`JqEngine::run_input`]).
+    ///
+    /// The programs share it and none sees what another made of it: one that
+    /// changes a value it does not own alone copies it first.
+    #[derive(Debug)]
+    pub struct JqInput(Val);
+
+    impl JqInput {
+        /// The value of `document`; of JSON it is made from the text, with
+        /// no [`dq_core::Value`] between.
+        #[must_use]
+        pub fn of(document: &dq_core::Ir<'_>) -> Self {
+            document
+                .read_as()
+                .unwrap_or_else(|| Self(value_to_val(document.value())))
+        }
+    }
+
+    impl dq_core::FromJson for JqInput {
+        fn scalar(value: dq_core::Value) -> Self {
+            Self(value_to_val(&value))
+        }
+
+        fn string(text: Cow<'_, str>) -> Self {
+            Self(Val::from(text.into_owned()))
+        }
+
+        fn array(items: Vec<Self>) -> Self {
+            Self(items.into_iter().map(|Self(item)| item).collect())
+        }
+
+        fn object<'a>(len: usize, members: impl Iterator<Item = (Cow<'a, str>, Self)>) -> Self {
+            let mut map = jaq_json::Map::with_capacity_and_hasher(len, Default::default());
+            map.extend(members.map(|(key, Self(value))| (Val::from(key.into_owned()), value)));
+            Self(Val::obj(map))
+        }
+    }
+
     /// The jq number a `BigInt` / `BigFloat` literal spells.
     fn literal_to_val(v: &dq_core::Value, literal: &str) -> Val {
         if let Some(f) = v.non_finite_float() {
@@ -521,15 +594,9 @@ mod imp {
     /// [`dq_core::Value`] tree directly, so a NaN or an infinity reaches jq
     /// as a number (see [`JqEngine::run_value`]).
     ///
-    /// # Provenance is discarded
-    ///
-    /// `jaq_json::Val` cannot carry pointer-keyed provenance — it is a
-    /// plain JSON shape. The conversion therefore drops the input
-    /// [`dq_core::ProvenanceMap`]. Callers that need pointer-based
-    /// attribution should re-emit RFC 6901 pointer strings from the jq
-    /// expression itself and look them up against the **input** `Ir` via
-    /// [`dq_core::Ir::span_for`] / [`dq_core::Ir::provenance_for`] — see
-    /// the `data-query-exec` capability's `loc.pointer` requirement.
+    /// A `Val` knows nothing of where its parts stood in a file. To place
+    /// a finding, have the jq expression emit pointers and look them up in
+    /// the input: [`dq_core::Ir::span_for`].
     ///
     /// # Errors
     ///
@@ -539,96 +606,21 @@ mod imp {
         Ok(value_to_val(input.value()))
     }
 
-    /// Convert a [`jaq_json::Val`] into a fresh [`dq_core::OwnedIr`].
+    /// Convert a [`jaq_json::Val`] into a fresh [`dq_core::OwnedIr`], of the
+    /// format `format`. A NaN or an infinity stays a float.
     ///
-    /// IR-aware variant of [`val_to_serde`]: converts the `Val` directly
-    /// into a [`dq_core::Value`] (a NaN or an infinity stays a float) to
-    /// produce an [`dq_core::OwnedIr`] whose [`dq_core::ProvenanceMap`]
-    /// marks every value-tree node as
-    /// [`dq_core::Provenance::Synthetic`] with reason
-    /// [`dq_core::SyntheticReason::Computed`]. The supplied `format` is
-    /// stamped onto the resulting `OwnedIr`.
-    ///
-    /// # Why every node is `Synthetic { Computed }`
-    ///
-    /// jaq's `Val` shape carries no source-location metadata — by the time
-    /// a value reaches this function the input pointer has been lost (a
-    /// generic jq filter such as `.x + .y` emits a value with no clear
-    /// input correspondence). The `Computed` reason is the explicit "I do
-    /// not know" signal callers use to suppress span lookup. Callers that
-    /// need pointer attribution should opt in by emitting pointer-tagged
-    /// shapes (`[pointer, value]` pairs) from their jq expressions and
-    /// reconstructing provenance host-side.
-    ///
-    /// # Pointer enumeration
-    ///
-    /// Every reachable [`dq_core::Pointer`] in the produced `Value` tree
-    /// gets one entry in the resulting [`dq_core::ProvenanceMap`]. The
-    /// walk is inline (rather than going through
-    /// [`dq_core::enumerate_pointers`], which operates on a
-    /// [`dq_core::Document`]) — keying the map directly off the canonical
-    /// pointer strings produced by [`dq_core::Pointer::as_canonical`]
-    /// matches the same convention used by
-    /// [`dq_core::Document::with_spans`] for [`dq_core::ProvenanceMap`].
+    /// Nothing in it has a position: what a jq filter emits need not
+    /// correspond to any one node of its input.
     ///
     /// # Errors
     ///
-    /// Returns [`JqError::Conversion`] when the underlying [`val_to_serde`]
-    /// conversion fails (e.g. a non-UTF-8 [`jaq_json::Val::BStr`]).
+    /// Returns [`JqError::Conversion`] when `val` has no [`dq_core::Value`]
+    /// (e.g. a non-UTF-8 [`jaq_json::Val::BStr`]).
     pub fn val_to_owned_ir(
         val: &Val,
         format: dq_core::FormatTag,
     ) -> Result<dq_core::OwnedIr, JqError> {
-        let dq_value = val_to_value(val)?;
-        let mut provenance = dq_core::ProvenanceMap::new();
-        record_synthetic_provenance(&dq_value, &mut Vec::new(), &mut provenance);
-        Ok(dq_core::OwnedIr::new(dq_value, provenance, format))
-    }
-
-    /// Walk `value` in pre-order and record one
-    /// [`dq_core::Provenance::Synthetic`] entry per addressable node into
-    /// `out`, keyed by the canonical RFC 6901 form of the running path.
-    ///
-    /// Mirrors the leaf-and-container traversal used by
-    /// [`dq_core::enumerate_pointers`] but operates on a bare
-    /// [`dq_core::Value`] (not a [`dq_core::Document`]) so it can run
-    /// against the freshly-built tree from [`val_to_value`] without
-    /// needing a document envelope.
-    fn record_synthetic_provenance(
-        value: &dq_core::Value,
-        path: &mut Vec<dq_core::Segment>,
-        out: &mut dq_core::ProvenanceMap,
-    ) {
-        let pointer = dq_core::Pointer::new(path.clone());
-        out.insert(
-            pointer.as_canonical(),
-            dq_core::Provenance::Synthetic {
-                reason: dq_core::SyntheticReason::Computed,
-            },
-        );
-        match value {
-            dq_core::Value::Array(items) => {
-                for (idx, item) in items.iter().enumerate() {
-                    path.push(dq_core::Segment::Index(idx));
-                    record_synthetic_provenance(item, path, out);
-                    path.pop();
-                }
-            }
-            dq_core::Value::Map(map) => {
-                for (k, v) in map {
-                    path.push(dq_core::Segment::Key(k.clone()));
-                    record_synthetic_provenance(v, path, out);
-                    path.pop();
-                }
-            }
-            dq_core::Value::Null
-            | dq_core::Value::Bool(_)
-            | dq_core::Value::Int(_)
-            | dq_core::Value::BigInt(_)
-            | dq_core::Value::Float(_)
-            | dq_core::Value::BigFloat(_)
-            | dq_core::Value::String(_) => {}
-        }
+        Ok(dq_core::OwnedIr::new(val_to_value(val)?, format))
     }
 
     /// Convert a [`jaq_json::Val`] back into a [`serde_json::Value`].
@@ -656,7 +648,7 @@ mod imp {
     /// fall back to `format!("{key}")` (jaq's `Display` impl) and reject
     /// keys that produce an empty string.
     ///
-    /// Object iteration order matches the underlying `IndexMap` (which is
+    /// Object iteration order matches the underlying map (which is
     /// insertion order); this preserves key order across the round-trip.
     ///
     /// # Errors
@@ -933,7 +925,7 @@ mod imp {
 }
 
 #[cfg(feature = "embedded-jq")]
-pub use imp::{JqEngine, ir_to_val, serde_to_val, val_to_owned_ir, val_to_serde};
+pub use imp::{JqEngine, JqInput, ir_to_val, serde_to_val, val_to_owned_ir, val_to_serde};
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -1165,56 +1157,13 @@ mod tests_enabled {
     // -- IR-aware adapters (Phase 2 of add-ir-foundation) --------------
 
     #[test]
-    fn ir_to_val_preserves_value_and_discards_provenance() {
-        // Construct an `Ir` whose ProvenanceMap is non-empty (so we can
-        // observe that the provenance is dropped on the way to `Val`); the
-        // round-trip back through `val_to_owned_ir` should yield a value
-        // equal to the input plus a Synthetic-only provenance map.
-        use dq_core::{
-            FormatTag, Ir, OwnedIr, Pointer, Provenance, ProvenanceMap, SyntheticReason, Value,
-        };
+    fn ir_to_val_and_back_keeps_the_value() {
+        use dq_core::{FormatTag, Ir, Value};
 
-        // Build the value tree via the `from_serde_json` pathway so we don't
-        // need to import `indexmap` (which is not a direct dependency of
-        // dq-transform).
         let value = Value::from_serde_json(&serde_json::json!({"a": 1}));
-
-        let mut provenance = ProvenanceMap::new();
-        provenance.insert(
-            String::new(),
-            Provenance::Synthetic {
-                reason: SyntheticReason::Constructed,
-            },
-        );
-        let pointer = Pointer::parse("/a").expect("/a parses");
-        provenance.insert(
-            pointer.as_canonical(),
-            Provenance::Synthetic {
-                reason: SyntheticReason::Constructed,
-            },
-        );
-
-        let ir = Ir::new(&value, &provenance, FormatTag::Yaml);
-        let val = ir_to_val(&ir).expect("ir_to_val");
-        let owned: OwnedIr = val_to_owned_ir(&val, FormatTag::Yaml).expect("val_to_owned_ir");
-        let (round_value, round_provenance, round_format) = owned.into_parts();
-        assert_eq!(round_value, value, "value must round-trip structurally");
-        assert_eq!(round_format, FormatTag::Yaml);
-        // Every provenance entry must be `Synthetic { Computed }` per the
-        // documented contract — even though the input map carried
-        // `Synthetic { Constructed }`, ir_to_val drops it.
-        assert!(
-            !round_provenance.is_empty(),
-            "round-tripped provenance must enumerate every node",
-        );
-        for (_, prov) in &round_provenance {
-            match prov {
-                Provenance::Synthetic { reason } => {
-                    assert_eq!(*reason, SyntheticReason::Computed);
-                }
-                other => panic!("expected Synthetic{{Computed}}, got: {other:?}"),
-            }
-        }
+        let val = ir_to_val(&Ir::new(&value, FormatTag::Yaml)).expect("ir_to_val");
+        let owned = val_to_owned_ir(&val, FormatTag::Yaml).expect("val_to_owned_ir");
+        assert_eq!(owned.into_parts(), (value, FormatTag::Yaml));
     }
 
     // -- run_value: no serde_json in between ---------------------------
@@ -1240,6 +1189,62 @@ mod tests_enabled {
 
     fn string(s: &str) -> dq_core::Value {
         dq_core::Value::String(s.to_owned())
+    }
+
+    #[test]
+    fn programs_share_an_input_and_none_sees_what_another_made_of_it() {
+        let value = parsed("yaml", "{a: [1, {b: x}], n: .nan}");
+        let input = JqInput::of(&dq_core::Ir::new(&value, dq_core::FormatTag::Yaml));
+        let run = |expression: &str| {
+            let engine = JqEngine::compile(expression).expect("compile");
+            engine.run_input(&input).expect("run_input")
+        };
+        // What one program makes of it, the next does not see.
+        for expression in [
+            ".a[1].b = 2",
+            "del(.a)",
+            ".a += [3] | .a",
+            "[..]",
+            ".",
+            ".a",
+        ] {
+            let alone = run_value(expression, &value);
+            let shared = run(expression);
+            assert_eq!(shared.len(), alone.len(), "{expression}");
+            for (one, other) in shared.iter().zip(&alone) {
+                assert!(one.same_data(other), "{expression}: {one:?} {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn run_input_sees_what_run_value_does() {
+        let json = r#"{"b": [1, -2.50, 1e400, 123456789012345678901, "\u00e9\n"],
+            "a": {"k": null, "k2": true, "k": {"": [[], {}]}}, "b2": "x", "n": 1E400}"#;
+        let yaml = "a: .nan\nb: [1, .inf]\n";
+        for (format, text) in [("json", json), ("yaml", yaml)] {
+            let doc = dq_core::by_name(format)
+                .expect("known format")
+                .parse(text.as_bytes())
+                .expect("parses");
+            for expression in [".", "keys_unsorted", "[..]", "map_values(type)", "tojson"] {
+                let engine = JqEngine::compile(expression).expect("compile");
+                // First, so that no `Value` of the document is there yet.
+                let from_text = engine
+                    .run_input(&JqInput::of(&doc.as_ir()))
+                    .expect("run_input");
+                let from_value = engine.run_value(doc.value()).expect("run_value");
+                assert_eq!(
+                    format!("{from_text:?}"),
+                    format!("{from_value:?}"),
+                    "{format}: {expression}"
+                );
+                let made = engine
+                    .run_input(&JqInput::of(&doc.as_ir()))
+                    .expect("run_input");
+                assert_eq!(format!("{made:?}"), format!("{from_value:?}"));
+            }
+        }
     }
 
     #[test]
@@ -1338,7 +1343,7 @@ mod tests_enabled {
         use dq_core::FormatTag;
         let val = serde_to_val(&serde_json::json!({"x": 1})).expect("serde_to_val");
         let owned = val_to_owned_ir(&val, FormatTag::Json).expect("val_to_owned_ir");
-        let (_v, _p, fmt) = owned.into_parts();
+        let (_, fmt) = owned.into_parts();
         assert_eq!(fmt, FormatTag::Json);
     }
 }

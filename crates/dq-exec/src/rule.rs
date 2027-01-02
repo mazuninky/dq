@@ -731,7 +731,7 @@ pub enum Check {
     },
     /// A check of the text of a file, line by line, whatever its format: the
     /// file is not parsed. Such a rule has no `match.filter`, `loc` or `fix`,
-    /// and is no `nested` rule. [`crate::Evaluator::evaluate_text_reporting`]
+    /// and is no `nested` rule. [`crate::FileEvaluation::text`]
     /// runs it.
     Pattern {
         /// Regular expression in the syntax of the `regex` crate. Every match
@@ -1139,7 +1139,7 @@ pub type RuleCheck = Check;
 /// `pointer` (preferred) → `line` (deprecated, M8 fallback) → intrinsic
 /// (line 1, col 1 today). The `pointer` expression must produce a
 /// non-empty RFC 6901 string the evaluator looks up in the input `Ir`'s
-/// provenance map; on a successful span lookup the diagnostic's `line` and
+/// positions; on a successful span lookup the diagnostic's `line` and
 /// `col` come from the source bytes. `loc.file` is independent of this
 /// chain and continues to override the diagnostic's file path.
 #[derive(Debug, Clone, Default, Deserialize)]

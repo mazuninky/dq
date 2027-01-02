@@ -11,3 +11,8 @@ tests:
       Read [the API reference](https://example.com) before filing a bug.
     expected:
       violations: []
+  - name: a no-break space is part of the text
+    input: |
+      [here&nbsp;](https://example.com) for the docs.
+    expected:
+      violations: []

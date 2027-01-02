@@ -584,3 +584,21 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **`segments` belongs to the rule, not to `.dq/config.yaml`.** `dq check` and `dq test` do not read the config, and one rule must not mean two things. `*` goes on crossing `/` by default, as existing rules count on it.
 
 **Deferred or left out.** Looking at code without comments and strings; matches over several lines; such a rule inside a composite one.
+
+## 2027-01-02 — Speed and memory
+
+**What it did.** Positions are one flat table of nodes; JSON has a reader of dq's own; `lint` and `check` work on all cores; the binary has mimalloc. On an M4 Pro: `get` from 77 MB of JSON 2.3 s → 0.1 s and 3.2 GB → 222 MB, `dq lint` over 10,000 YAML files 5.7 s → 0.4 s, `set` in 1.9 MB of YAML 0.28 s → 0.15 s. Behaviour: [reference/ir-and-edit-ops.md](reference/ir-and-edit-ops.md#the-node-table-cratesdq-coresrcdocumentnodesrs), [reference/lint-engine.md](reference/lint-engine.md#threads).
+
+**Decisions and reasons**
+
+- **Measured first.** A profile of each kind of command said where the time goes: two maps with a pointer as text for every node, the same document converted to jq values once per rule, memory given back piece by piece. Parsing itself was the smaller part.
+- **A node has a number, not a path.** The pointer of every node was written out and hashed though a run looks up a handful. In the table a pointer is found by going down, and a node takes 16 bytes. The price is a limit of 4 GB for a file, as offsets have 32 bits.
+- **A JSON reader of our own.** A general reader either gives values and no positions or is run twice. One pass that only checks the text and fills the table is enough: values are made from it when asked for, for the one that is printed or for jq. It is tested against `serde_json`, which stays for what is not a file. SIMD readers were measured and not taken: they want padding and copies, and the time is no longer in the scanning.
+- **YAML keeps its libraries for now.** Its spans and its values come from two parsers that must agree, and a reader of our own has to take every file they take.
+- **dq's own map.** Objects are mostly small: pairs in a list beat a hash table up to about 16 keys, and take a third of its memory.
+- **Files in parallel, results in order.** One thread prints, in the order of the files, log lines included, so that a report can be compared and a run repeated. The text being worked on at once is limited, not only the number of files.
+- **All cores by default.** The output does not depend on it, and who lints in a hook waits for it. Commands that write keep one thread unless told otherwise.
+- **1,000 findings of a rule in a file.** A rule with a million findings took gigabytes and nobody reads them. The rule still runs to the end: a limit that hid its errors would turn a failing run into a clean one.
+- **mimalloc**, out of four allocators measured on macOS, glibc and musl (arm64): the fastest on all three, and it builds with the C compiler that is needed anyway. Only the binary has it.
+
+**Deferred or left out.** A YAML reader of our own, then TOML and HCL by measurement; positions for objects and arrays with content, which the table now has; threads for commands that read and do not lint.

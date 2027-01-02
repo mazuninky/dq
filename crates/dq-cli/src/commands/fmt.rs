@@ -30,7 +30,7 @@ use std::io::Write;
 
 use camino::Utf8Path;
 use dq_core::template_guard::TemplateMode;
-use dq_core::{Document, FormatTag, WriteOptions};
+use dq_core::{FormatTag, WriteOptions};
 
 use super::io_helpers::load_document_for_rewrite;
 use crate::bulk::{self, FileOp, FileOpResult};
@@ -113,10 +113,7 @@ impl<'a> FileOp for FmtFileOp<'a> {
         // two-space indent, one final line break, as every JSON re-emit.
         let value_tree;
         let to_emit = if doc.format() == FormatTag::Json {
-            value_tree = match doc.values() {
-                Some(values) => Document::multi_value_only(values.to_vec(), FormatTag::Json),
-                None => Document::value_only(doc.value().clone(), FormatTag::Json),
-            };
+            value_tree = doc.without_source();
             &value_tree
         } else {
             &doc

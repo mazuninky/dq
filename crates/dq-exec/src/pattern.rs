@@ -165,37 +165,37 @@ impl CompiledPattern {
         template::render(&self.message, &violation.value)
     }
 
-    /// What the check finds in `text`, in the order of the text.
-    pub(crate) fn violations(&self, text: &Text<'_>) -> Vec<TextViolation> {
-        let mut found = Vec::new();
-        for (line, range) in self.lines_to_search(text) {
-            let line_text = &text.bytes[range];
+    /// What the check finds in `text`, in the order of the text. Each is
+    /// looked for when it is asked for: a short pattern may find something at
+    /// every character of a big file.
+    pub(crate) fn violations(&self, text: &Text<'_>) -> impl Iterator<Item = TextViolation> {
+        let missing = (self.absent && self.matches(text).next().is_none()).then(|| TextViolation {
+            line: 1,
+            col: 1,
+            value: Value::Map(std::iter::empty().collect()),
+        });
+        let found = (!self.absent).then(|| self.matches(text));
+        found.into_iter().flatten().chain(missing)
+    }
+
+    /// The matches in `text` that take some of it.
+    fn matches(&self, text: &Text<'_>) -> impl Iterator<Item = TextViolation> {
+        self.lines_to_search(text)
+            .map(|(line, range)| (line, &text.bytes[range]))
             // Without it every line would pay for the places of the groups.
-            if !self.regex.is_match(line_text) {
-                continue;
-            }
-            for captures in self.regex.captures_iter(line_text) {
-                let Some(whole) = captures.get(0).filter(|whole| !whole.is_empty()) else {
-                    continue;
-                };
-                if self.absent {
-                    return Vec::new();
-                }
-                found.push(TextViolation {
-                    line,
-                    col: one_based(whole.start()),
-                    value: self.value_of(&captures),
-                });
-            }
-        }
-        if self.absent {
-            found.push(TextViolation {
-                line: 1,
-                col: 1,
-                value: Value::Map(std::iter::empty().collect()),
-            });
-        }
-        found
+            .filter(|(_, line_text)| self.regex.is_match(line_text))
+            .flat_map(move |(line, line_text)| {
+                self.regex
+                    .captures_iter(line_text)
+                    .filter_map(move |captures| {
+                        let whole = captures.get(0).filter(|whole| !whole.is_empty())?;
+                        Some(TextViolation {
+                            line,
+                            col: one_based(whole.start()),
+                            value: self.value_of(&captures),
+                        })
+                    })
+            })
     }
 
     /// `match` and the named groups of `captures`. A group that took no part
@@ -480,7 +480,7 @@ mod tests {
     fn places(pattern: &CompiledPattern, text: &[u8]) -> Vec<(u32, u32)> {
         let text = Text::of(text).expect("text");
         let found = pattern.violations(&text);
-        found.iter().map(|v| (v.line, v.col)).collect()
+        found.map(|v| (v.line, v.col)).collect()
     }
 
     /// The search of the whole text may only leave out lines without a match:
@@ -724,9 +724,9 @@ mod tests {
             let pattern = CompiledPattern::compile("t.p", "(?<a>x)(?<b>y)?(z)", false, secret, "");
             let pattern = pattern.expect("pattern");
             let text = Text::of(b"-xz").expect("text");
-            let mut found = pattern.violations(&text);
-            assert_eq!((found[0].line, found[0].col), (1, 2));
-            found.remove(0).value
+            let found = pattern.violations(&text).next().expect("a finding");
+            assert_eq!((found.line, found.col), (1, 2));
+            found.value
         };
         let map = |fields: [(&str, &str); 3]| {
             let fields = fields.map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())));

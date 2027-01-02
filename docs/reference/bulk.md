@@ -92,7 +92,8 @@ default 1. Each file still goes through its own atomic write. Per-file output
 is buffered and flushed in matched-file order, so output is identical to a
 sequential run. A compiled jq expression (`set --jq`) or rule set (`fix`) is
 built once and shared by the workers. `--parallel` on a single file runs
-sequentially.
+sequentially. `lint` and `check` use all CPUs without the flag, see
+[lint-engine.md](lint-engine.md#threads).
 
 ## Exit codes of a bulk run
 

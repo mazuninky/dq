@@ -73,7 +73,7 @@ harmless) or refuses it, as noted.
 | `--backup` | With `-i`, copy the file that is replaced to `<file>.bak` first, beside the real file when it is reached through a link. |
 | `--check` | Write nothing; exit 1 if any file would change. |
 | `--continue-on-error` | Bulk runs: keep going past failing files, exit 7 at the end if any failed. |
-| `--parallel <N>` | Bulk runs: N worker threads (`0` = number of CPUs). |
+| `--parallel <N>` | N threads (`0` = number of CPUs). `lint` / `check`: default `0`, see [lint-engine.md](lint-engine.md#threads). Bulk writes: default `1`. |
 | `--sort-keys` | Sort map keys on re-emit paths; no-op for textual edits and reads. |
 | `--indent <N>` | Indent width for JSON / JSONL re-emit; ignored elsewhere. |
 | `--allow-templates`, `--raw-template-strings` | Template guard escape hatches; mutually exclusive. See [template-guard.md](template-guard.md). |

@@ -12,12 +12,15 @@
 //! API. The `super` here refers to `crate::commands` (they're declared via
 //! `pub mod io_helpers;`).
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Read;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use dq_core::atomic_write::Original;
-use dq_core::template_guard::{TemplateMode, WriteGuard, guarded_parse, parse_for_write};
+use dq_core::template_guard::{
+    TemplateMode, WriteGuard, guarded_parse, guarded_parse_owned, parse_for_write,
+};
 use dq_core::{Document, Format, Pointer, Segment, Value};
 
 use crate::cli::{Cli, DocSelector};
@@ -59,38 +62,23 @@ pub(crate) fn load_document_for_rewrite(
 ) -> anyhow::Result<(&'static dyn Format, Document, Option<Original>)> {
     let format = pick_format(file, format_override)?;
     let (bytes, original) = read_for_edit(file)?;
-    let doc = guarded_parse(&bytes, templates, |b| format.parse(b))
+    let doc = guarded_parse_owned(bytes, templates, format)
         .map_err(|e| anyhow::Error::new(name_source(e, file)))?;
     Ok((format, doc, original))
 }
 
 /// Parse `bytes`, the content of `file`, for the **lint read path**, choosing
-/// the span-aware parser when one exists for the format. The bytes are the
-/// caller's: they may come from the index of a repository, and `dq fix` needs
-/// them as well (stdin cannot be read twice).
+/// the span-aware parser when one exists for the format. The bytes come from
+/// the caller: they may be of the index of a repository, and `dq fix` lends
+/// them, as it needs them after this (stdin cannot be read twice).
 ///
-/// # Why a separate helper
-///
-/// `loc.pointer` resolution in the evaluator looks up
-/// `Ir::line_col_for(&Pointer)`, which only resolves to a `(line, col)`
-/// when the parser populated `Provenance::Original { span: Some(_), .. }`
-/// for the value at that pointer. The default `Format::parse` for YAML and
-/// JSON is span-LESS — it routes through `serde_norway` / `serde_json`'s
-/// `Deserializer::from_slice` and produces a `Document` whose `spans` map
-/// is empty, which collapses every `loc.pointer` resolution to `(1, 1)`.
-/// The write-mode commands (`set`, `del`, `patch`, `merge`) already
-/// dispatch through `parse_yaml_with_spans` / `parse_json_with_spans` for
-/// the same reason — see e.g. `commands::set::parse_to_document`.
-///
-/// This helper routes YAML and JSON through their span-collecting parsers.
-/// Every other format falls through to `Format::parse`: span-aware for TOML
-/// via `toml_edit`; positions for diagnostics alone, with no textual edits,
-/// for HCL, Dockerfile and a Markdown fenced code block's content; none for
-/// the rest, whose findings fall through to `(1, 1)`.
-///
-/// We deliberately do NOT change the semantics of [`load_document_with_path`]
-/// — it is shared with every read command (`get`, `query`, `select`, etc.)
-/// where the extra span bookkeeping is pure overhead.
+/// A finding is placed by its pointer ([`dq_core::Ir::line_col_for`]), so the
+/// document has to know where its nodes stand. Of YAML the reading commands
+/// take the faster parser that does not (`Format::parse`); here the one that
+/// does is called, a stream coming back as one document. The other formats
+/// have one parser: it places the nodes of JSON, TOML, HCL, a Dockerfile and
+/// the fenced code blocks of Markdown, and none of the rest, whose findings
+/// stand at `(1, 1)`.
 ///
 /// # Errors
 ///
@@ -99,16 +87,16 @@ pub(crate) fn load_document_for_rewrite(
 pub(crate) fn parse_for_lint(
     file: &Utf8Path,
     format: &'static dyn Format,
-    bytes: &[u8],
+    bytes: Cow<'_, [u8]>,
     templates: TemplateMode,
 ) -> anyhow::Result<Document> {
-    let doc_result = guarded_parse(bytes, templates, |b| match format.name() {
+    let doc_result = match (format.name(), bytes) {
         // Stream-aware: a multi-document stream comes back as one, so the
         // lint pipeline and `dq fix` work on each document by itself.
-        "yaml" => dq_core::parse_yaml_stream_with_spans(b),
-        "json" => dq_core::parse_json_with_spans(b),
-        _ => format.parse(b),
-    });
+        ("yaml", bytes) => guarded_parse(&bytes, templates, dq_core::parse_yaml_stream_with_spans),
+        (_, Cow::Owned(bytes)) => guarded_parse_owned(bytes, templates, format),
+        (_, Cow::Borrowed(bytes)) => guarded_parse(bytes, templates, |b| format.parse(b)),
+    };
     doc_result.map_err(|e| anyhow::Error::new(name_source(e, file)))
 }
 
@@ -125,9 +113,9 @@ pub(crate) fn name_source(mut err: dq_core::Error, path: &Utf8Path) -> dq_core::
 }
 
 /// Parse `bytes` as `format` into a document an edit can change: YAML
-/// stream-aware and JSON through their span-collecting parsers (so `--doc
-/// N` tells a stream of documents from a document holding a sequence),
-/// every other format through `Format::parse` (write-aware for TOML,
+/// through its stream-aware parser that knows positions (so `--doc N`
+/// tells a stream of documents from a document holding a sequence), every
+/// other format through `Format::parse` (write-aware for JSON and TOML,
 /// rewritten whole for XML, HCL, INI, dotenv and CSV, read-only for the
 /// rest). The one parser `set`, `del`, `patch` and `merge` share.
 pub(crate) fn parse_for_edit(
@@ -136,7 +124,6 @@ pub(crate) fn parse_for_edit(
 ) -> dq_core::Result<Document> {
     match format.name() {
         "yaml" => dq_core::parse_yaml_stream_with_spans(bytes),
-        "json" => dq_core::parse_json_with_spans(bytes),
         _ => format.parse(bytes),
     }
 }
@@ -413,8 +400,7 @@ pub(crate) fn select_document<'a>(
     doc: &'a Document,
     doc_arg: Option<DocSelector>,
     file: &Utf8Path,
-) -> anyhow::Result<std::borrow::Cow<'a, Value>> {
-    use std::borrow::Cow;
+) -> anyhow::Result<Cow<'a, Value>> {
     match (doc.values(), doc_arg) {
         (_, Some(DocSelector::All)) => Ok(Cow::Owned(Value::Array(
             doc.values()
@@ -432,6 +418,60 @@ pub(crate) fn select_document<'a>(
         (None, Some(DocSelector::Index(index))) => {
             checked_index(doc, index, file)?;
             Ok(Cow::Borrowed(doc.value()))
+        }
+    }
+}
+
+/// What `--doc` selects of a document, for a command that reads some of it.
+pub(crate) enum View<'a> {
+    /// All of it: no one document of a stream, and no array around it.
+    Whole(&'a Document),
+    /// The value [`select_document`] gives.
+    Part(Cow<'a, Value>),
+}
+
+impl<'a> View<'a> {
+    /// The view of `doc` that `--doc` asks for.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`select_document`].
+    pub(crate) fn of(
+        doc: &'a Document,
+        doc_arg: Option<DocSelector>,
+        file: &Utf8Path,
+    ) -> anyhow::Result<Self> {
+        if doc.is_multi() || doc_arg == Some(DocSelector::All) {
+            return select_document(doc, doc_arg, file).map(Self::Part);
+        }
+        if let Some(DocSelector::Index(index)) = doc_arg {
+            checked_index(doc, index, file)?;
+        }
+        Ok(Self::Whole(doc))
+    }
+
+    /// The value at `pointer` ([`Document::value_at`]).
+    ///
+    /// # Errors
+    ///
+    /// [`dq_core::Error::Path`] for a pointer that names nothing.
+    pub(crate) fn value_at(&self, pointer: &Pointer) -> dq_core::Result<Cow<'_, Value>> {
+        match self {
+            Self::Whole(doc) => doc.value_at(pointer),
+            Self::Part(value) => pointer.resolve(value).map(Cow::Borrowed),
+        }
+    }
+
+    /// The value at `pointer` for a command that asks for its type or its
+    /// keys alone ([`Document::outline_at`]).
+    ///
+    /// # Errors
+    ///
+    /// [`dq_core::Error::Path`] for a pointer that names nothing.
+    pub(crate) fn outline_at(&self, pointer: &Pointer) -> dq_core::Result<Cow<'_, Value>> {
+        match self {
+            Self::Whole(doc) => doc.outline_at(pointer),
+            Self::Part(_) => self.value_at(pointer),
         }
     }
 }
@@ -467,6 +507,75 @@ mod tests {
     use dq_core::Value;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// What a view gives is what the whole selected value would, however much
+    /// of the document it made for it.
+    #[test]
+    fn a_view_reads_as_the_selected_value() {
+        let file = Utf8Path::new("x");
+        for (format, text, doc_args) in [
+            ("json", r#"{"a": [1, {"b": null}], "c": "d"}"#, vec![None]),
+            ("yaml", "a: [1, {b: null}]\nc: d\n", vec![None]),
+            (
+                "yaml",
+                "a: [1, {b: 2}]\n---\nc: d\n",
+                vec![
+                    Some(DocSelector::Index(1)),
+                    Some(DocSelector::Index(0)),
+                    Some(DocSelector::All),
+                ],
+            ),
+            (
+                "json",
+                "[1]",
+                vec![Some(DocSelector::Index(0)), Some(DocSelector::All)],
+            ),
+        ] {
+            let parse = dq_core::by_name(format).expect(format);
+            for doc_arg in doc_args {
+                let doc = parse.parse(text.as_bytes()).expect(text);
+                let whole = select_document(&doc, doc_arg, file).expect(text);
+                let doc = parse.parse(text.as_bytes()).expect(text);
+                let view = View::of(&doc, doc_arg, file).expect(text);
+                for pointer in [
+                    "", "/a", "/a/1", "/a/1/b", "/c", "/0", "/0/a/1", "/1/c", "/x",
+                ] {
+                    let at = Pointer::parse(pointer).expect(pointer);
+                    let want = at.resolve(&whole).ok();
+                    assert_eq!(
+                        view.value_at(&at).ok().as_deref(),
+                        want,
+                        "{text:?} at {pointer:?}"
+                    );
+                    let outline = view.outline_at(&at).ok();
+                    assert_eq!(
+                        outline.as_deref().map(shape),
+                        want.map(shape),
+                        "the outline of {text:?} at {pointer:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The type of `value` with the keys or the length it has.
+    fn shape(value: &Value) -> (&'static str, Vec<String>) {
+        match value {
+            Value::Map(map) => ("map", map.keys().map(ToString::to_string).collect()),
+            Value::Array(items) => ("array", vec![items.len().to_string()]),
+            Value::String(text) => ("string", vec![text.clone()]),
+            _ => ("scalar", Vec::new()),
+        }
+    }
+
+    #[test]
+    fn a_view_refuses_a_document_that_is_not_there() {
+        let doc = dq_core::by_name("json")
+            .expect("json")
+            .parse(b"{}")
+            .expect("parse");
+        assert!(View::of(&doc, Some(DocSelector::Index(1)), Utf8Path::new("x")).is_err());
+    }
 
     #[test]
     fn pick_format_uses_override_when_set() {

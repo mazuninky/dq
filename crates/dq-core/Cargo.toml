@@ -20,7 +20,7 @@ saphyr-parser = { workspace = true }
 toml = { workspace = true }
 # `toml_edit` powers the M2 §4 TOML round-trip path: it parses the source
 # into a textual-edit DOM whose nodes carry byte spans (`Item::span()`),
-# which the `SpanMap` builder records so `Document::set_at` / `del_at`
+# which the reader records so `Document::set_at` / `del_at`
 # can splice the replacement into `original_bytes` while preserving
 # comments, key order, and formatting (the same way `cargo` mutates
 # `Cargo.toml`). The read-only `toml` crate is retained for the

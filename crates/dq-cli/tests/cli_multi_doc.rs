@@ -2102,3 +2102,70 @@ fn set_jq_empty_array_over_a_stream_prints_nothing() {
     }
     assert_eq!(scratch.read("s.yaml"), STREAM);
 }
+
+/// `/b` is an object of the second document, which has no place of its own.
+/// The first key of that document is the empty one.
+#[test]
+fn a_finding_on_an_object_of_a_later_document_stands_at_that_document() {
+    let scratch = Scratch::new();
+    scratch.write("b.yaml", "a: 1\n---\n\"\": 5\nb:\n  c: 1\n");
+    scratch.write(
+        "b.yml",
+        "{id: t.b, description: d, severity: error, match: {format: yaml, filter: 'has(\"b\")'}, \
+         check: {jq: '.b', message: b}, loc: {pointer: '\"/b\"'}}\n",
+    );
+    assert_eq!(
+        scratch.diagnostics(&["lint", "--rules", "b.yml", "b.yaml"]),
+        (4, vec![diag("t.b", 3, 1)])
+    );
+}
+
+/// dq's two YAML readers do not agree on how many documents this holds: one
+/// ends the comment at U+2028, the other does not.
+const SPLIT_AT_A_LINE_SEPARATOR: &str = "# a\u{2028}b: 1\n---\nk: {c: 1}\nm:\n  c: 2\nc: 3\n";
+
+const C_RULE: &str = "{id: t.c, description: d, severity: error, match: {format: yaml}, \
+    check: {jq: 'select(type == \"object\" and has(\"c\")) | .c', message: 'c is {{.}}'}, \
+    loc: {pointer: '\"/c\"'}}\n";
+
+/// No place is better than a wrong one: line 5 holds another `c`. With a line
+/// feed for the separator the readers agree, and the finding has its place.
+#[test]
+fn a_finding_has_no_place_where_the_yaml_readers_disagree_on_the_documents() {
+    let scratch = Scratch::new();
+    scratch.write("c.yml", C_RULE);
+    let agreed = SPLIT_AT_A_LINE_SEPARATOR.replace('\u{2028}', "\n");
+    for (source, place) in [(SPLIT_AT_A_LINE_SEPARATOR, (1, 1)), (&agreed, (7, 4))] {
+        scratch.write("u.yaml", source);
+        assert_eq!(
+            scratch.diagnostics(&["lint", "--rules", "c.yml", "u.yaml"]),
+            (4, vec![diag("t.c", place.0, place.1)]),
+            "{source:?}"
+        );
+    }
+}
+
+/// Document 0, the one an edit takes unasked, has no `/c`; document 1 has it,
+/// and is refused as well. With a line feed for the separator it is edited.
+#[test]
+fn an_edit_is_refused_and_writes_nothing_where_the_yaml_readers_disagree() {
+    let scratch = Scratch::new();
+    for doc in [&[][..], &["--doc", "1"]] {
+        for edit in [&["set", "u.yaml", "/c", "9"][..], &["del", "u.yaml", "/c"]] {
+            let args = [doc, edit, &["-i"]].concat();
+            scratch.write("u.yaml", SPLIT_AT_A_LINE_SEPARATOR);
+            let (code, stderr) = scratch.run(&args).expect_err("refused");
+            assert_eq!(code, 2, "{args:?}: {stderr}");
+            assert_eq!(
+                scratch.read("u.yaml"),
+                SPLIT_AT_A_LINE_SEPARATOR,
+                "{args:?}"
+            );
+        }
+    }
+    let agreed = SPLIT_AT_A_LINE_SEPARATOR.replace('\u{2028}', "\n");
+    scratch.write("u.yaml", &agreed);
+    let args = ["--doc", "1", "set", "u.yaml", "/c", "9", "-i"];
+    scratch.run(&args).expect("edited");
+    assert_eq!(scratch.read("u.yaml"), agreed.replace("c: 3", "c: 9"));
+}

@@ -20,6 +20,9 @@ use tracing_subscriber::EnvFilter;
 
 use dq::Cli;
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(unix)]
 fn restore_sigpipe() {
     // Without this, piping output into `head` (or any consumer that closes
@@ -52,7 +55,7 @@ fn init_tracing(verbose: u8, quiet: bool, ansi: bool) {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_directive));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
-        .with_writer(std::io::stderr)
+        .with_writer(dq::log::LogWriter::default)
         .with_ansi(ansi)
         .with_target(false)
         .fmt_fields(dq::output::log_fields())

@@ -12,7 +12,7 @@
 
 use camino::{Utf8Path, Utf8PathBuf};
 use dq_exec::{
-    Diagnostic, ExceptionUse, Rule, RuleException, RuleReach, RuleSource, Severity,
+    Diagnostic, Evaluation, ExceptionUse, Rule, RuleException, RuleReach, RuleSource, Severity,
     SuppressedFinding,
 };
 
@@ -132,21 +132,15 @@ impl<'a> ExceptionCoverage<'a> {
         self.rules.is_empty()
     }
 
-    /// Add one document: how far each rule got on it
-    /// ([`dq_exec::Evaluation::reached`]), whether it left a part of it out
-    /// ([`dq_exec::Evaluation::partial`]) and what became of its entries
-    /// ([`dq_exec::Evaluation::exceptions`]).
-    pub(crate) fn record_document(
-        &mut self,
-        reached: &[RuleReach],
-        partial: &[bool],
-        uses: &[Vec<ExceptionUse>],
-    ) {
+    /// Add what the rules found in the text or one document of a file.
+    pub(crate) fn record_document(&mut self, evaluation: &Evaluation) {
         for rule in &mut self.rules {
-            let checked = reached[rule.index] == RuleReach::Checked;
+            let checked = evaluation.reached[rule.index] == RuleReach::Checked;
             rule.checked |= checked;
-            for (entry, on_document) in rule.entries.iter_mut().zip(&uses[rule.index]) {
-                entry.add_document(checked, partial[rule.index], *on_document);
+            let partial = evaluation.partial[rule.index];
+            let uses = &evaluation.exceptions[rule.index];
+            for (entry, on_document) in rule.entries.iter_mut().zip(uses) {
+                entry.add_document(checked, partial, *on_document);
             }
         }
     }
@@ -220,12 +214,12 @@ impl<'a> ExceptionCoverage<'a> {
 
 /// `findings` for the `suppressed` key of a report: each as it would be under
 /// `diagnostics`, and the `reason`.
-pub(crate) fn suppressed_list(findings: &[SuppressedFinding]) -> serde_json::Value {
+pub(crate) fn suppressed_list(findings: Vec<SuppressedFinding>) -> serde_json::Value {
     findings
-        .iter()
+        .into_iter()
         .map(|finding| {
             let mut value = finding.diagnostic.to_serde_json();
-            value["reason"] = finding.reason.as_str().into();
+            value["reason"] = finding.reason.into();
             value
         })
         .collect()
@@ -279,9 +273,7 @@ impl UnusedExceptions {
             file: unused.file.clone(),
             line: 1,
             col: 1,
-            span: None,
             references: Vec::new(),
-            fix: None,
         })
     }
 
@@ -338,6 +330,15 @@ mod tests {
         unused.0.iter().map(|one| one.number).collect()
     }
 
+    /// What one document gave the rule.
+    fn document(reach: RuleReach, partial: bool, uses: Vec<ExceptionUse>) -> Evaluation {
+        let mut evaluation = Evaluation::default();
+        evaluation.reached.push(reach);
+        evaluation.partial.push(partial);
+        evaluation.exceptions.push(uses);
+        evaluation
+    }
+
     const MATCHED: ExceptionUse = ExceptionUse {
         path_matched: true,
         covered: false,
@@ -361,10 +362,10 @@ mod tests {
              {where: .x, reason: r}]",
         );
         let mut coverage = coverage(&set);
-        coverage.record_document(&[RuleReach::Checked], &[false], &[vec![MATCHED; 3]]);
+        coverage.record_document(&document(RuleReach::Checked, false, vec![MATCHED; 3]));
         assert_eq!(unused(&coverage, RequireUsed::Nothing, false), [1]);
         assert_eq!(unused(&coverage, RequireUsed::AllButStd, false), [1, 2, 3]);
-        coverage.record_document(&[RuleReach::Checked], &[false], &[vec![COVERED; 3]]);
+        coverage.record_document(&document(RuleReach::Checked, false, vec![COVERED; 3]));
         assert!(unused(&coverage, RequireUsed::All, false).is_empty());
     }
 
@@ -383,7 +384,7 @@ mod tests {
             for order in [[whole, other], [other, whole]] {
                 let mut coverage = coverage(&set);
                 for (reach, partial) in order {
-                    coverage.record_document(&[reach], &[partial], &[vec![MATCHED]]);
+                    coverage.record_document(&document(reach, partial, vec![MATCHED]));
                 }
                 let found = unused(&coverage, RequireUsed::Nothing, false);
                 assert_eq!(!found.is_empty(), told, "{order:?}");
@@ -392,7 +393,7 @@ mod tests {
         }
 
         let mut coverage = coverage(&set);
-        coverage.record_document(&[Checked], &[false], &[vec![MATCHED]]);
+        coverage.record_document(&document(Checked, false, vec![MATCHED]));
         coverage.record_left_out(&[RuleReach::NoDocument], &[vec![MATCHED]]);
         assert!(unused(&coverage, RequireUsed::Nothing, false).is_empty());
         assert_eq!(unused(&coverage, RequireUsed::All, false), [1]);
@@ -402,18 +403,18 @@ mod tests {
     fn an_entry_the_run_already_fails_on_is_not_unused_as_well() {
         let set = rules(ONE_FILE);
         let mut raised = coverage(&set);
-        raised.record_document(&[RuleReach::Checked], &[false], &[vec![RAISED]]);
+        raised.record_document(&document(RuleReach::Checked, false, vec![RAISED]));
         assert!(unused(&raised, RequireUsed::All, false).is_empty());
         assert_eq!(unused(&raised, RequireUsed::Nothing, true), [1]);
 
         // A file that does not parse, which the rule is not about, then one
         // it may be about.
         let mut unparsed = coverage(&set);
-        unparsed.record_document(
-            &[RuleReach::Checked],
-            &[false],
-            &[vec![ExceptionUse::default()]],
-        );
+        unparsed.record_document(&document(
+            RuleReach::Checked,
+            false,
+            vec![ExceptionUse::default()],
+        ));
         unparsed.record_fault(&[RuleReach::GlobMissed], &[vec![MATCHED]]);
         assert_eq!(unused(&unparsed, RequireUsed::All, false), [1]);
         unparsed.record_fault(&[RuleReach::NoDocument], &[vec![MATCHED]]);
@@ -421,7 +422,7 @@ mod tests {
 
         // The rule checked nothing.
         let mut skipped = coverage(&set);
-        skipped.record_document(&[RuleReach::FilteredOut], &[false], &[vec![MATCHED]]);
+        skipped.record_document(&document(RuleReach::FilteredOut, false, vec![MATCHED]));
         assert!(unused(&skipped, RequireUsed::All, false).is_empty());
     }
 
@@ -434,7 +435,7 @@ mod tests {
             (ExceptionUse::default(), false),
         ] {
             let mut coverage = coverage(&set);
-            coverage.record_document(&[RuleReach::OverFiles], &[false], &[vec![MATCHED]]);
+            coverage.record_document(&document(RuleReach::OverFiles, false, vec![MATCHED]));
             assert!(unused(&coverage, RequireUsed::All, false).is_empty());
             coverage.record_run(0, &[use_]);
             let found = unused(&coverage, RequireUsed::Nothing, false);
@@ -466,7 +467,7 @@ mod tests {
              {path: b.yaml, where: .x, reason: 'long gone '}]",
         );
         let mut coverage = coverage(&set);
-        coverage.record_document(&[RuleReach::Checked], &[false], &[vec![COVERED, MATCHED]]);
+        coverage.record_document(&document(RuleReach::Checked, false, vec![COVERED, MATCHED]));
         let unused = coverage.unused(RequireUsed::Nothing, false, Utf8Path::new("/w"));
         let results: Vec<_> = unused.diagnostics().collect();
         assert_eq!(results.len(), 1);
@@ -494,9 +495,7 @@ mod tests {
             file: Some("a.yaml".into()),
             line: 2,
             col: 3,
-            span: None,
             references: Vec::new(),
-            fix: None,
         };
         let mut expected = diagnostic.to_serde_json();
         expected["reason"] = "r".into();
@@ -504,7 +503,10 @@ mod tests {
             diagnostic,
             reason: "r".to_owned(),
         };
-        assert_eq!(suppressed_list(&[finding]), serde_json::json!([expected]));
-        assert_eq!(suppressed_list(&[]), serde_json::json!([]));
+        assert_eq!(
+            suppressed_list(vec![finding]),
+            serde_json::json!([expected])
+        );
+        assert_eq!(suppressed_list(Vec::new()), serde_json::json!([]));
     }
 }

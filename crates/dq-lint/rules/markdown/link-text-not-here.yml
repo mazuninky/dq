@@ -8,13 +8,14 @@ match:
   format: markdown
 check:
   jq: |
+    def nodes: objects | (.frontmatter | .. | objects), recurse(.children[]? | objects);
     def kids: .children? | arrays | .[] | objects;
     def text: [recurse(kids) | select(.type == "text") | .value | strings] | join("");
-    [.. | objects | select(.type? == "link")][]
-    | . as $l
-    | ($l | text | gsub("^\\s+|\\s+$"; "") | ascii_downcase)
-    | select(. == "click here" or . == "this page" or . == "this link" or . == "here" or . == "this")
-    | { text: ., url: $l.url }
+    nodes
+    | select(.type == "link")
+    | (text | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $text
+    | select($text == "click here" or $text == "this page" or $text == "this link" or $text == "here" or $text == "this")
+    | { text: $text, url }
   message: "Link text '{{ .text }}' is generic; describe the target instead"
 references:
   - https://www.w3.org/WAI/WCAG21/Techniques/general/G91

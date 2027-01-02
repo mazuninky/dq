@@ -134,6 +134,8 @@ use std::io::{Cursor, Write};
 use camino::Utf8PathBuf;
 use encoding_rs::{DecoderResult, Encoding, REPLACEMENT, UTF_8, UTF_16BE, UTF_16LE};
 use indexmap::IndexMap;
+
+use crate::Map;
 use quick_xml::events::attributes::{AttrError, Attribute};
 use quick_xml::events::{
     BytesCData, BytesDecl, BytesEnd, BytesPI, BytesRef, BytesStart, BytesText, Event,
@@ -143,6 +145,7 @@ use quick_xml::reader::Reader;
 use quick_xml::{Writer, XmlVersion};
 
 use crate::Result;
+use crate::document::nodes::NodeTable;
 use crate::document::{Document, FormatTag, Layout, Value};
 use crate::error::Error;
 use crate::format::Format;
@@ -192,7 +195,7 @@ impl Format for Xml {
         });
         Ok(Document::value_only(value, FormatTag::Xml)
             .with_layout(Layout::Xml(XmlLayout { crlf, top }))
-            .with_source_bytes(bytes))
+            .with_source(bytes.to_vec(), NodeTable::default()))
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -315,7 +318,7 @@ struct Frame {
     start: usize,
     /// Attributes map; populated on Start and frozen by the time the
     /// element is finalised.
-    attrs: IndexMap<String, Value>,
+    attrs: Map,
     /// Children grouped by tag name. The inner `Vec<Value>` preserves
     /// document order across same-tag siblings.
     children: IndexMap<String, Vec<Value>>,
@@ -344,7 +347,7 @@ impl Frame {
         Self {
             tag,
             start,
-            attrs: IndexMap::new(),
+            attrs: Map::new(),
             children: IndexMap::new(),
             text: String::new(),
             has_text: false,
@@ -366,7 +369,7 @@ impl Frame {
                  inner element positions will not round-trip — text was folded into '{KEY_TEXT}'",
             );
         }
-        let mut out: IndexMap<String, Value> = IndexMap::new();
+        let mut out: Map = Map::new();
         if !self.attrs.is_empty() {
             out.insert(KEY_ATTRS.to_owned(), Value::Map(self.attrs));
         }
@@ -434,7 +437,7 @@ fn parse_text(
     // `<name>Alice</name>`'s value is `"Alice"`, not `""` after a trim).
     cfg.trim_text(false);
 
-    let mut top: IndexMap<String, Value> = IndexMap::new();
+    let mut top: Map = Map::new();
     let mut top_children: IndexMap<String, Vec<Value>> = IndexMap::new();
     let mut top_pi: Vec<String> = Vec::new();
     let mut top_comments: Vec<String> = Vec::new();
@@ -482,7 +485,7 @@ fn parse_text(
                             .to_owned(),
                     ));
                 };
-                let mut decl_map: IndexMap<String, Value> = IndexMap::new();
+                let mut decl_map: Map = Map::new();
                 let fields = [
                     ("version", Some(decl.version)),
                     ("encoding", decl.encoding),
@@ -753,8 +756,8 @@ fn parse_text(
                 decl.insert(key.to_owned(), label);
             }
             _ => {
-                let decl = IndexMap::from([(key.to_owned(), label)]);
-                top.shift_insert(0, KEY_XML_DECL.to_owned(), Value::Map(decl));
+                let decl = Map::from([(key.to_owned(), label)]);
+                top.insert_first(KEY_XML_DECL.to_owned(), Value::Map(decl));
             }
         }
     }
@@ -2521,7 +2524,7 @@ fn write_line_break(
 fn write_element(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     tag: &str,
-    body: &IndexMap<String, Value>,
+    body: &Map,
     indent_level: usize,
     unencodable: &mut Unencodable,
     scope: &Scope<'_>,
@@ -2714,7 +2717,7 @@ fn write_element(
                 }
                 Value::Null => {
                     // Empty child element.
-                    let tmp = IndexMap::new();
+                    let tmp = Map::new();
                     write_element(writer, k, &tmp, child_indent, unencodable, &scope)?;
                 }
                 // Scalar-shaped child: emitted as `<k>text</k>`. This shape
@@ -2726,7 +2729,7 @@ fn write_element(
                 | Value::Float(_)
                 | Value::BigInt(_)
                 | Value::BigFloat(_)) => {
-                    let mut tmp = IndexMap::new();
+                    let mut tmp = Map::new();
                     tmp.insert(KEY_TEXT.to_owned(), scalar.clone());
                     write_element(writer, k, &tmp, child_indent, unencodable, &scope)?;
                 }
@@ -2788,7 +2791,7 @@ pub(crate) fn read_back_form(top: &Value) -> Value {
     let Value::Map(top) = top else {
         return top.clone();
     };
-    let mut out = IndexMap::with_capacity(top.len());
+    let mut out = Map::with_capacity(top.len());
     for (key, value) in top {
         let form = match key.as_str() {
             KEY_XML_DECL => declaration_form(value),
@@ -2816,7 +2819,7 @@ fn declaration_form(entry: &Value) -> Option<Value> {
     if !decl.written {
         return None;
     }
-    let mut out = IndexMap::from([("version".to_owned(), Value::String(decl.version))]);
+    let mut out = Map::from([("version".to_owned(), Value::String(decl.version))]);
     for (field, text) in [("encoding", decl.encoding), ("standalone", decl.standalone)] {
         if let Some(text) = text {
             out.insert(field.to_owned(), Value::String(text));
@@ -2826,8 +2829,8 @@ fn declaration_form(entry: &Value) -> Option<Value> {
 }
 
 /// The element `body` as it reads back: see [`read_back_form`].
-fn element_form(body: &IndexMap<String, Value>) -> Value {
-    let mut out = IndexMap::with_capacity(body.len());
+fn element_form(body: &Map) -> Value {
+    let mut out = Map::with_capacity(body.len());
     for (key, value) in body {
         let form = match key.as_str() {
             KEY_ATTRS => match value {
@@ -2867,8 +2870,8 @@ fn children_form(value: &Value) -> Option<Value> {
         .iter()
         .map(|item| match item {
             Value::Map(body) => element_form(body),
-            Value::Null => Value::Map(IndexMap::new()),
-            scalar => element_form(&IndexMap::from([(KEY_TEXT.to_owned(), scalar.clone())])),
+            Value::Null => Value::Map(Map::new()),
+            scalar => element_form(&Map::from([(KEY_TEXT.to_owned(), scalar.clone())])),
         })
         .collect();
     (!forms.is_empty()).then_some(Value::Array(forms))
@@ -3507,9 +3510,9 @@ mod tests {
     #[test]
     fn a_scalar_text_is_written_and_a_container_one_refused() {
         let element = |text: Value| {
-            let mut body = IndexMap::new();
+            let mut body = Map::new();
             body.insert(KEY_TEXT.to_owned(), text);
-            let mut top = IndexMap::new();
+            let mut top = Map::new();
             top.insert("x".to_owned(), Value::Array(vec![Value::Map(body)]));
             Value::Map(top)
         };
@@ -3575,9 +3578,9 @@ mod tests {
     #[test]
     fn a_child_entry_that_is_no_list_is_refused_and_a_null_one_is_empty() {
         let element = |child: Value| {
-            let mut body = IndexMap::new();
+            let mut body = Map::new();
             body.insert("c".to_owned(), child);
-            let mut top = IndexMap::new();
+            let mut top = Map::new();
             top.insert("x".to_owned(), Value::Array(vec![Value::Map(body)]));
             Value::Map(top)
         };
@@ -3593,9 +3596,9 @@ mod tests {
     #[test]
     fn scalar_items_are_written_and_a_container_item_refused() {
         let element = |key: &str, entry: Value| {
-            let mut body = IndexMap::new();
+            let mut body = Map::new();
             body.insert(key.to_owned(), entry);
-            let mut top = IndexMap::new();
+            let mut top = Map::new();
             top.insert("x".to_owned(), Value::Array(vec![Value::Map(body)]));
             Value::Map(top)
         };
@@ -3625,15 +3628,12 @@ mod tests {
     #[test]
     fn declaration_fields_are_scalar_text_and_a_foreign_one_refused() {
         let doc = |decl: Value| {
-            let mut top = IndexMap::new();
+            let mut top = Map::new();
             top.insert(KEY_XML_DECL.to_owned(), decl);
-            top.insert(
-                "r".to_owned(),
-                Value::Array(vec![Value::Map(IndexMap::new())]),
-            );
+            top.insert("r".to_owned(), Value::Array(vec![Value::Map(Map::new())]));
             Value::Map(top)
         };
-        let mut decl = IndexMap::new();
+        let mut decl = Map::new();
         decl.insert("version".to_owned(), Value::Float(1.1));
         assert_eq!(
             render(&doc(Value::Map(decl.clone()))),
@@ -3685,9 +3685,9 @@ mod tests {
         let err = check_item(KEY_CDATA, owner, "\u{FFFE}", false).expect_err("refused");
         assert!(err.to_string().contains("holds U+FFFE"), "{err}");
 
-        let mut body = IndexMap::new();
+        let mut body = Map::new();
         body.insert(KEY_CDATA.to_owned(), Value::String("a]]>b]]>".to_owned()));
-        let mut top = IndexMap::new();
+        let mut top = Map::new();
         top.insert("r".to_owned(), Value::Array(vec![Value::Map(body)]));
         let xml = render(&Value::Map(top));
         assert_eq!(xml, "<r><![CDATA[a]]]]><![CDATA[>b]]]]><![CDATA[>]]></r>");
@@ -4335,14 +4335,14 @@ mod tests {
 
     #[test]
     fn a_second_root_and_top_level_text_are_refused() {
-        let empty = || Value::Array(vec![Value::Map(IndexMap::new())]);
-        let mut top = IndexMap::new();
+        let empty = || Value::Array(vec![Value::Map(Map::new())]);
+        let mut top = Map::new();
         top.insert("a".to_owned(), empty());
         top.insert("b".to_owned(), empty());
         let err = render_xml(&Value::Map(top), false).expect_err("refused");
         assert!(err.to_string().contains("holds 'a' and 'b'"), "{err}");
 
-        let mut top = IndexMap::new();
+        let mut top = Map::new();
         top.insert(KEY_CDATA.to_owned(), Value::Array(vec![Value::Int(1)]));
         top.insert("r".to_owned(), empty());
         let err = render_xml(&Value::Map(top), false).expect_err("refused");
@@ -4353,7 +4353,7 @@ mod tests {
         );
     }
 
-    fn root_element_body<'a>(v: &'a Value, tag: &str) -> &'a IndexMap<String, Value> {
+    fn root_element_body<'a>(v: &'a Value, tag: &str) -> &'a Map {
         let Value::Map(top) = v else {
             panic!("expected top map")
         };
@@ -4542,8 +4542,8 @@ mod tests {
         // Top-level map carrying ONLY conventional keys (e.g. only `#xml`)
         // has no element to emit. Reject with `Error::Format` rather than
         // emitting an empty document.
-        let mut top = IndexMap::new();
-        let mut decl = IndexMap::new();
+        let mut top = Map::new();
+        let mut decl = Map::new();
         decl.insert("version".into(), Value::String("1.0".into()));
         top.insert(KEY_XML_DECL.into(), Value::Map(decl));
         let err = render_xml(&Value::Map(top), false).expect_err("no root must reject");
@@ -4615,8 +4615,8 @@ mod tests {
         // We synthesise the value directly rather than parsing because
         // `<name>...</name>` alone is a complete document — exactly the
         // shape the writer's leaf branch handles.
-        let mut top = IndexMap::new();
-        let mut leaf = IndexMap::new();
+        let mut top = Map::new();
+        let mut leaf = Map::new();
         leaf.insert(KEY_TEXT.to_owned(), Value::String("Alice".into()));
         top.insert("name".into(), Value::Array(vec![Value::Map(leaf)]));
         let out = render(&Value::Map(top));

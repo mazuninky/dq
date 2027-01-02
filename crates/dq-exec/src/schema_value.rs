@@ -51,8 +51,8 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+use dq_core::Map;
 use dq_core::Value;
-use indexmap::IndexMap;
 use jsonschema::json::{Array, Json, JsonNumber, Node, NodeIdentity, Object};
 use jsonschema::types::JsonType;
 
@@ -84,7 +84,7 @@ pub(crate) struct DqNode<'a>(pub(crate) &'a Value);
 
 /// A map node's members.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct DqObject<'a>(&'a IndexMap<String, Value>);
+pub(crate) struct DqObject<'a>(&'a Map);
 
 /// An array node's items.
 #[derive(Debug, Clone, Copy)]
@@ -170,7 +170,7 @@ impl<'a> Node<'a, DqJson> for DqNode<'a> {
 }
 
 /// Iterator over a map node's members.
-pub(crate) struct DqMembers<'a>(indexmap::map::Iter<'a, String, Value>);
+pub(crate) struct DqMembers<'a>(dq_core::map::Iter<'a>);
 
 impl<'a> Iterator for DqMembers<'a> {
     type Item = (&'a str, DqNode<'a>);
@@ -1534,7 +1534,7 @@ mod tests {
             .to_string();
         assert_eq!(message, "18446744073709551616 was expected");
         let property = validator(serde_json::json!({"properties": {"a": {"const": 1}}}));
-        let doc = |a: Value| Value::Map(IndexMap::from([("a".to_owned(), a)]));
+        let doc = |a: Value| Value::Map(Map::from([("a".to_owned(), a)]));
         assert!(property.is_valid(DqNode(&doc(Value::Float(1.0)))));
         assert!(!property.is_valid(DqNode(&doc(Value::Int(2)))));
         let two = doc(Value::Int(2));
@@ -1542,7 +1542,7 @@ mod tests {
         assert_eq!(error.instance_path().as_str(), "/a");
         assert_eq!(error.evaluation_path().as_str(), "/properties/a/const");
         let nested = validator(serde_json::json!({"const": {"a": [1, null]}}));
-        assert!(nested.is_valid(DqNode(&Value::Map(IndexMap::from([(
+        assert!(nested.is_valid(DqNode(&Value::Map(Map::from([(
             "a".to_owned(),
             Value::Array(vec![Value::Float(1.0), Value::Null]),
         )])))));
@@ -1734,7 +1734,7 @@ mod tests {
         assert!(!string.is_valid(DqNode(&big(".inf"))));
         // A note finds its place under a name RFC 6901 escapes.
         let escaped = yaml_validator("properties: {'a/b~c': {const: -.inf}}\n");
-        let doc = |x: Value| Value::Map(IndexMap::from([("a/b~c".to_owned(), x)]));
+        let doc = |x: Value| Value::Map(Map::from([("a/b~c".to_owned(), x)]));
         assert!(escaped.is_valid(DqNode(&doc(big("-.inf")))));
         assert!(!escaped.is_valid(DqNode(&doc(Value::String("-.inf".to_owned())))));
     }
@@ -1755,7 +1755,7 @@ mod tests {
     #[test]
     fn messages_spell_non_finite_floats_the_yaml_way() {
         let string = validator(serde_json::json!({"type": "string"}));
-        let doc = Value::Map(IndexMap::from([("x".to_owned(), big(".nan"))]));
+        let doc = Value::Map(Map::from([("x".to_owned(), big(".nan"))]));
         let array = validator(serde_json::json!({"type": "array"}));
         let message = array
             .iter_errors(DqNode(&doc))

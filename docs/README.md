@@ -37,7 +37,7 @@ How dq behaves today.
   errors and number handling.
 - [reference/jq-mode.md](reference/jq-mode.md) — `dq jq` in place of jq:
   arguments, exit codes, differences.
-- [reference/ir-and-edit-ops.md](reference/ir-and-edit-ops.md) — IR, provenance,
+- [reference/ir-and-edit-ops.md](reference/ir-and-edit-ops.md) — positions, IR,
   inline offsets, `EditScript`.
 - [reference/lint-engine.md](reference/lint-engine.md) — rule files, evaluation,
   messages, `loc`, rule loading, fixtures, fixes, YAML streams.

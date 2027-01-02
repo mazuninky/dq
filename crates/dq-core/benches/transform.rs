@@ -31,8 +31,8 @@
 //!   every level, O(depth) each, but clones nothing.
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+use dq_core::Map;
 use dq_core::{Document, PatchOp, Pointer, Value, apply_merge, apply_patch, diff};
-use indexmap::IndexMap;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::hint::black_box;
 
@@ -40,7 +40,7 @@ use std::hint::black_box;
 /// every transform bench below. Flat shape keeps the per-op cost
 /// deterministic and isolates the engine cost from tree traversal cost.
 fn synth_flat_map(n: usize) -> Value {
-    let mut map: IndexMap<String, Value> = IndexMap::with_capacity(n);
+    let mut map: Map = Map::with_capacity(n);
     for i in 0..n {
         map.insert(format!("key_{i}"), Value::Int(i as i64));
     }
@@ -88,15 +88,15 @@ const DEEP_FANOUT: usize = 16;
 /// merge patches.
 fn synth_deep_tree(depth: usize, leaf: impl Fn(usize) -> Option<Value>) -> Value {
     assert!(depth >= 2, "depth counts the two fan-out levels");
-    let mut root: IndexMap<String, Value> = IndexMap::with_capacity(DEEP_FANOUT);
+    let mut root: Map = Map::with_capacity(DEEP_FANOUT);
     for i in 0..DEEP_FANOUT {
-        let mut mid: IndexMap<String, Value> = IndexMap::with_capacity(DEEP_FANOUT);
+        let mut mid: Map = Map::with_capacity(DEEP_FANOUT);
         for j in 0..DEEP_FANOUT {
             let Some(mut node) = leaf(i * DEEP_FANOUT + j) else {
                 continue;
             };
             for _ in 2..depth {
-                let mut single: IndexMap<String, Value> = IndexMap::with_capacity(1);
+                let mut single: Map = Map::with_capacity(1);
                 single.insert("n".to_owned(), node);
                 node = Value::Map(single);
             }
@@ -195,7 +195,7 @@ fn bench_diff(c: &mut Criterion) {
 fn bench_apply_patch(c: &mut Criterion) {
     let mut group = c.benchmark_group("transform/apply_patch");
     // Doc-size ladder is bracketed at 1_000 entries — every `set_at`
-    // call walks the span map to splice into `original_bytes`, so the
+    // call reads the document it has written again, so the
     // cost is *proportional to (op_count × doc_size)*, not just
     // op_count. A 10k-op variant against a 10k-entry doc landed at
     // 22s/iter on the spike, which criterion (rightly) rejects as too
@@ -239,7 +239,7 @@ fn bench_apply_merge_empty(c: &mut Criterion) {
     // already measured by `benches/parse.rs::parse/json`).
     let doc_bytes = serde_json::to_vec(&synth_flat_map(1_000)).expect("serialize doc");
     let proto_doc = parse_json_doc(&doc_bytes);
-    let empty_patch = Value::Map(IndexMap::new());
+    let empty_patch = Value::Map(Map::new());
     c.bench_function("transform/apply_merge_empty", |bencher| {
         bencher.iter_batched(
             || proto_doc.clone(),

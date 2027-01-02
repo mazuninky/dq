@@ -18,8 +18,8 @@
 //! Per design D2 the §4 baseline takes a pragmatic shortcut for missing
 //! pointers: rather than synthesizing `key = value\n` insertion bytes the
 //! way the YAML path does, we let `toml_edit` mutate the parsed
-//! `DocumentMut` in place, re-render the whole document, and rebuild the
-//! `SpanMap`. The §3 YAML path stays span-edit-only (it has to — its
+//! `DocumentMut` in place, re-render the whole document, and read it
+//! again. The §3 YAML path stays span-edit-only (it has to — its
 //! parser does not own a writer); TOML benefits from the `toml_edit`
 //! internal API and the cost is paid only on inserts. **The §4
 //! implementation does NOT yet exercise this path** — `Document::set_at`'s
@@ -45,15 +45,13 @@
 use std::io::Write;
 use std::ops::Range;
 
-use indexmap::IndexMap;
-use toml_edit::{
-    Array as TomlArray, ArrayOfTables, Document as TomlDocument, InlineTable, Item, Table,
-    Value as TomlValue,
-};
+use crate::Map;
+use toml_edit::{Document as TomlDocument, Item, Table, Value as TomlValue};
 
 use crate::Result;
 use crate::WriteOptions;
-use crate::document::spans::{SpanContext, SpanMap, ValueSpan};
+use crate::document::nodes::{Kind, NodeTable};
+use crate::document::spans::{SpanContext, ValueSpan};
 use crate::document::{Document, FormatTag, Value, bom_end, line_start};
 use crate::error::{Error, char_span};
 use crate::format::Format;
@@ -74,6 +72,7 @@ impl Format for Toml {
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
+        NodeTable::check_len(bytes.len())?;
         let text = std::str::from_utf8(bytes).map_err(|e| Error::invalid_utf8(bytes, e, "TOML"))?;
         // We parse via the immutable `toml_edit::Document` (named
         // `ImDocument` before 0.23) rather than `DocumentMut` because only
@@ -93,13 +92,27 @@ impl Format for Toml {
             Error::parse_at(bytes, span, e.message())
         })?;
 
-        let mut spans = SpanMap::new();
-        let value = build_value_and_spans(&doc, bytes, &mut spans);
+        let mut nodes = NodeTable::default();
+        let value = walk_table(doc.as_table(), bytes, &mut nodes);
+        if matches!(&value, Value::Map(map) if map.is_empty()) {
+            // An empty root is an empty container like any other; its place
+            // also tells an empty file apart from a read-only document.
+            nodes.place(
+                0,
+                ValueSpan {
+                    value_range: 0..0,
+                    line_range: 0..0,
+                    indent: 1,
+                    context: SpanContext::BlockMapValue,
+                }
+                .into(),
+            );
+        }
 
-        Ok(Document::with_spans(
+        Ok(Document::with_nodes(
             value,
             bytes.to_vec(),
-            spans,
+            nodes.checked()?,
             FormatTag::Toml,
         ))
     }
@@ -187,34 +200,8 @@ impl Format for Toml {
 }
 
 // ---------------------------------------------------------------------------
-// Span builder + Value construction
+// Values, and where they stand
 // ---------------------------------------------------------------------------
-
-/// Walk the parsed document, populating `spans` with one [`ValueSpan`] per
-/// scalar leaf and returning the equivalent [`Value`] tree.
-fn build_value_and_spans<S: AsRef<str>>(
-    doc: &TomlDocument<S>,
-    bytes: &[u8],
-    spans: &mut SpanMap,
-) -> Value {
-    let mut path: Vec<String> = Vec::new();
-    let mut map: IndexMap<String, Value> = IndexMap::new();
-    walk_table(doc.as_table(), bytes, &mut path, spans, &mut map);
-    if map.is_empty() {
-        // An empty root is an empty container like any other; its span
-        // also tells an empty file apart from a read-only document.
-        spans.insert(
-            String::new(),
-            ValueSpan {
-                value_range: 0..0,
-                line_range: 0..0,
-                indent: 1,
-                context: SpanContext::BlockMapValue,
-            },
-        );
-    }
-    Value::Map(map)
-}
 
 /// Byte offset where a new key of the root table goes when the root has
 /// no key of its own to follow: the start of the first table header
@@ -233,7 +220,7 @@ pub(crate) fn toml_root_insertion_point(bytes: &[u8]) -> Option<usize> {
 /// The non-empty inline tables and arrays (`k = { … }`, `k = [ … ]`), by
 /// canonical pointer: the bytes of their brackets, and whether they sit
 /// inside another inline collection rather than on a `key = value` line.
-/// The span map records none of them. `None` when the bytes do not parse.
+/// The document has no span for any of them. `None` when the bytes do not parse.
 pub(crate) fn toml_inline_collections(
     bytes: &[u8],
 ) -> Option<std::collections::HashMap<String, (Range<usize>, bool)>> {
@@ -299,7 +286,7 @@ fn collect_inline(
     }
 }
 
-/// Where the tables the span map records nothing for lie in a TOML
+/// Where the tables, which have no span of their own, lie in a TOML
 /// document: `[table]` / `[[array]]` sections and the lines of keys
 /// written under a dotted key (`a.b = 1`).
 #[derive(Debug, Default)]
@@ -485,256 +472,102 @@ fn first_header(table: &Table) -> Option<usize> {
         .min()
 }
 
-/// Walk a `[table]` (or the top-level document table). Children are pushed
-/// onto `out` in source order; nested tables and arrays-of-tables descend
-/// recursively, scalars record a span and produce a leaf value.
-fn walk_table(
-    table: &Table,
-    bytes: &[u8],
-    path: &mut Vec<String>,
-    spans: &mut SpanMap,
-    out: &mut IndexMap<String, Value>,
-) {
+/// The value of a `[table]` (or the top-level document table), its children
+/// in source order, with a node in `nodes` for it and all that is in it.
+fn walk_table(table: &Table, bytes: &[u8], nodes: &mut NodeTable) -> Value {
+    let id = nodes.open(Kind::Object);
+    let mut out = Map::new();
     for (key, item) in table.iter() {
-        path.push(pointer_escape(key));
-        match item {
-            Item::None => {
-                // `Item::None` is `toml_edit`'s placeholder for keys removed
-                // during mutation; on a freshly parsed document this is
-                // unreachable, but matching it explicitly keeps the walk
-                // total. Skip silently — no value to record.
+        // `Item::None` is `toml_edit`'s placeholder for a key an edit of its
+        // own removed: a parsed document has none.
+        if item.is_none() {
+            continue;
+        }
+        nodes.key(key);
+        let value = match item {
+            Item::None => Value::Null,
+            Item::Value(value) => walk_value(value, bytes, nodes, SpanContext::BlockMapValue),
+            Item::Table(child) => walk_table(child, bytes, nodes),
+            Item::ArrayOfTables(tables) => {
+                let id = nodes.open(Kind::Array);
+                let tables = tables.iter().map(|table| walk_table(table, bytes, nodes));
+                let value = Value::Array(tables.collect());
+                nodes.close(id);
+                value
             }
-            Item::Value(v) => {
-                let value = walk_value(v, bytes, path, spans);
-                out.insert(key.to_owned(), value);
-            }
-            Item::Table(child) => {
-                let mut child_map: IndexMap<String, Value> = IndexMap::new();
-                walk_table(child, bytes, path, spans, &mut child_map);
-                out.insert(key.to_owned(), Value::Map(child_map));
-            }
-            Item::ArrayOfTables(arr) => {
-                let value = walk_array_of_tables(arr, bytes, path, spans);
-                out.insert(key.to_owned(), value);
-            }
-        }
-        path.pop();
+        };
+        out.insert(key.to_owned(), value);
     }
-}
-
-/// Walk an inline `Value` (right-hand side of `key = value`).
-fn walk_value(
-    value: &TomlValue,
-    bytes: &[u8],
-    path: &mut Vec<String>,
-    spans: &mut SpanMap,
-) -> Value {
-    match value {
-        TomlValue::String(s) => {
-            record_scalar(value.span(), bytes, path, SpanContext::BlockMapValue, spans);
-            Value::String(s.value().clone())
-        }
-        TomlValue::Integer(i) => {
-            record_scalar(value.span(), bytes, path, SpanContext::BlockMapValue, spans);
-            Value::Int(*i.value())
-        }
-        TomlValue::Float(f) => {
-            record_scalar(value.span(), bytes, path, SpanContext::BlockMapValue, spans);
-            Value::Float(*f.value())
-        }
-        TomlValue::Boolean(b) => {
-            record_scalar(value.span(), bytes, path, SpanContext::BlockMapValue, spans);
-            Value::Bool(*b.value())
-        }
-        TomlValue::Datetime(dt) => {
-            // Datetime literals are preserved as the original textual form
-            // (date-time, local-date-time, date, time). Record the span so
-            // the literal byte range is known; downgrade to `Value::String`
-            // since the `dq` model has no `Datetime` variant. When the
-            // value is read and written back unchanged, the splice never
-            // fires and the literal is preserved byte-for-byte.
-            record_scalar(value.span(), bytes, path, SpanContext::BlockMapValue, spans);
-            Value::String(dt.value().to_string())
-        }
-        TomlValue::Array(arr) => {
-            walk_inline_array(arr, bytes, path, spans, SpanContext::BlockMapValue)
-        }
-        TomlValue::InlineTable(it) => {
-            walk_inline_table(it, bytes, path, spans, SpanContext::BlockMapValue)
-        }
-    }
-}
-
-/// Record a scalar's `ValueSpan` if `toml_edit` reported a byte span. The
-/// 0.25 API guarantees `span()` is `Some` for parsed values; the `None`
-/// branch only fires for synthesized values produced by mutation, which
-/// cannot occur here because we only walk freshly-parsed documents.
-fn record_scalar(
-    span: Option<Range<usize>>,
-    bytes: &[u8],
-    path: &[String],
-    context: SpanContext,
-    spans: &mut SpanMap,
-) {
-    let Some(value_range) = span else { return };
-    let pointer = pointer_for(path);
-    let line_range = compute_line_range(bytes, &value_range, context);
-    let indent = compute_indent(bytes, value_range.start);
-    spans.insert(
-        pointer,
-        ValueSpan {
-            value_range,
-            line_range,
-            indent,
-            context,
-        },
-    );
-}
-
-/// `entry` is the context of the entry holding the array — block for
-/// `key = [...]`, flow inside another inline value.
-fn walk_inline_array(
-    arr: &TomlArray,
-    bytes: &[u8],
-    path: &mut Vec<String>,
-    spans: &mut SpanMap,
-    entry: SpanContext,
-) -> Value {
-    if arr.is_empty() {
-        // Record an empty-container span for the empty inline array `[]`
-        // so the empty-parent mkdir-p path in
-        // [`crate::document::Document::set_at`] can locate the `[]` body.
-        record_empty_container(
-            arr.span(),
-            bytes,
-            path,
-            SpanContext::FlowSeqItem,
-            entry,
-            spans,
-        );
-        return Value::Array(Vec::new());
-    }
-    let mut out: Vec<Value> = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
-        path.push(idx.to_string());
-        // Inline-array items live inside `[ ... ]` — flow context.
-        let value = walk_value_with_context(item, bytes, path, spans, SpanContext::FlowSeqItem);
-        out.push(value);
-        path.pop();
-    }
-    Value::Array(out)
-}
-
-/// `entry`: see [`walk_inline_array`].
-fn walk_inline_table(
-    it: &InlineTable,
-    bytes: &[u8],
-    path: &mut Vec<String>,
-    spans: &mut SpanMap,
-    entry: SpanContext,
-) -> Value {
-    if it.is_empty() {
-        // Empty inline table `{}` — see [`walk_inline_array`] for the
-        // rationale. The splicer uses the recorded span as its anchor.
-        record_empty_container(
-            it.span(),
-            bytes,
-            path,
-            SpanContext::FlowMapValue,
-            entry,
-            spans,
-        );
-        return Value::Map(IndexMap::new());
-    }
-    let mut out: IndexMap<String, Value> = IndexMap::new();
-    for (key, value) in it.iter() {
-        path.push(pointer_escape(key));
-        let v = walk_value_with_context(value, bytes, path, spans, SpanContext::FlowMapValue);
-        out.insert(key.to_owned(), v);
-        path.pop();
-    }
+    nodes.close(id);
     Value::Map(out)
 }
 
-/// Record an empty-container [`ValueSpan`] at the current `path`'s pointer.
-///
-/// Mirrors [`record_scalar`] but is invoked for empty `{}` / `[]` literals.
-/// The span's `value_range` covers the literal **including** both
-/// delimiters; the empty-parent splicer in
-/// [`crate::document::Document::set_at`] anchors the new key inside it.
-fn record_empty_container(
-    span: Option<Range<usize>>,
-    bytes: &[u8],
-    path: &[String],
-    context: SpanContext,
-    entry: SpanContext,
-    spans: &mut SpanMap,
-) {
-    let Some(value_range) = span else { return };
-    let pointer = pointer_for(path);
-    // The container's own context is flow; its `line_range` follows the
-    // entry holding it, so `del` of `key = {}` removes the line.
-    let line_range = compute_line_range(bytes, &value_range, entry);
-    let indent = compute_indent(bytes, value_range.start);
-    spans.insert(
-        pointer,
-        ValueSpan {
-            value_range,
-            line_range,
-            indent,
-            context,
-        },
-    );
-}
-
-fn walk_value_with_context(
+/// An inline value (right-hand side of `key = value`, or inside another
+/// one), which is a `context` entry of what holds it.
+fn walk_value(
     value: &TomlValue,
     bytes: &[u8],
-    path: &mut Vec<String>,
-    spans: &mut SpanMap,
+    nodes: &mut NodeTable,
     context: SpanContext,
 ) -> Value {
-    match value {
-        TomlValue::String(s) => {
-            record_scalar(value.span(), bytes, path, context, spans);
-            Value::String(s.value().clone())
+    // `own` is the context of the node itself: that of an empty `[]` / `{}`
+    // is flow, while its lines are those of the entry that holds it, so that
+    // `del` of `key = {}` removes the line.
+    let (id, read, own) = match value {
+        TomlValue::Array(array) => {
+            let id = nodes.open(Kind::Array);
+            let items = array
+                .iter()
+                .map(|item| walk_value(item, bytes, nodes, SpanContext::FlowSeqItem));
+            let items: Vec<_> = items.collect();
+            nodes.close(id);
+            if !items.is_empty() {
+                return Value::Array(items);
+            }
+            (id, Value::Array(items), SpanContext::FlowSeqItem)
         }
-        TomlValue::Integer(i) => {
-            record_scalar(value.span(), bytes, path, context, spans);
-            Value::Int(*i.value())
+        TomlValue::InlineTable(table) => {
+            let id = nodes.open(Kind::Object);
+            let mut out = Map::new();
+            for (key, value) in table.iter() {
+                nodes.key(key);
+                let value = walk_value(value, bytes, nodes, SpanContext::FlowMapValue);
+                out.insert(key.to_owned(), value);
+            }
+            nodes.close(id);
+            if !out.is_empty() {
+                return Value::Map(out);
+            }
+            (id, Value::Map(out), SpanContext::FlowMapValue)
         }
-        TomlValue::Float(f) => {
-            record_scalar(value.span(), bytes, path, context, spans);
-            Value::Float(*f.value())
+        scalar => {
+            let read = match scalar {
+                TomlValue::Integer(number) => Value::Int(*number.value()),
+                TomlValue::Float(number) => Value::Float(*number.value()),
+                TomlValue::Boolean(value) => Value::Bool(*value.value()),
+                // There is no value for a point in time: its text is one.
+                // An edit elsewhere leaves the literal as it is.
+                TomlValue::Datetime(time) => Value::String(time.value().to_string()),
+                TomlValue::String(text) => Value::String(text.value().clone()),
+                TomlValue::Array(_) | TomlValue::InlineTable(_) => Value::Null,
+            };
+            (nodes.leaf(Kind::Scalar), read, context)
         }
-        TomlValue::Boolean(b) => {
-            record_scalar(value.span(), bytes, path, context, spans);
-            Value::Bool(*b.value())
-        }
-        TomlValue::Datetime(dt) => {
-            record_scalar(value.span(), bytes, path, context, spans);
-            Value::String(dt.value().to_string())
-        }
-        TomlValue::Array(arr) => walk_inline_array(arr, bytes, path, spans, context),
-        TomlValue::InlineTable(it) => walk_inline_table(it, bytes, path, spans, context),
+    };
+    // `toml_edit` knows the span of everything it parsed.
+    if let Some(value_range) = value.span() {
+        nodes.place(
+            id,
+            ValueSpan {
+                line_range: compute_line_range(bytes, &value_range, context),
+                indent: compute_indent(bytes, value_range.start),
+                value_range,
+                context: own,
+            }
+            .into(),
+        );
     }
-}
-
-fn walk_array_of_tables(
-    arr: &ArrayOfTables,
-    bytes: &[u8],
-    path: &mut Vec<String>,
-    spans: &mut SpanMap,
-) -> Value {
-    let mut out: Vec<Value> = Vec::with_capacity(arr.len());
-    for (idx, table) in arr.iter().enumerate() {
-        path.push(idx.to_string());
-        let mut child_map: IndexMap<String, Value> = IndexMap::new();
-        walk_table(table, bytes, path, spans, &mut child_map);
-        out.push(Value::Map(child_map));
-        path.pop();
-    }
-    Value::Array(out)
+    read
 }
 
 /// Build the canonical RFC 6901 pointer for `path`. Empty path → root (`""`).
@@ -1210,7 +1043,7 @@ mod tests {
         // Source: `a = 1\n` — the integer literal `1` is at byte 4.
         let bytes = b"a = 1\n";
         let doc = Toml.parse(bytes).expect("parse");
-        let span = doc.spans().get("/a").expect("/a span");
+        let span = doc.spans().shift_remove("/a").expect("/a span");
         let slice = &bytes[span.value_range.clone()];
         assert_eq!(
             slice, b"1",
@@ -1223,7 +1056,7 @@ mod tests {
     fn parse_records_value_byte_range_for_string_including_quotes() {
         let bytes = b"name = \"dq\"\n";
         let doc = Toml.parse(bytes).expect("parse");
-        let span = doc.spans().get("/name").expect("/name span");
+        let span = doc.spans().shift_remove("/name").expect("/name span");
         let slice = &bytes[span.value_range.clone()];
         assert_eq!(
             slice, b"\"dq\"",
@@ -1261,7 +1094,7 @@ mod tests {
     fn parse_inline_array_elements_have_flow_context() {
         let doc = parse_doc("nums = [1, 2, 3]\n");
         assert!(doc.spans().contains_key("/nums/0"));
-        let span = doc.spans().get("/nums/0").unwrap();
+        let span = doc.spans().shift_remove("/nums/0").unwrap();
         assert_eq!(span.context, SpanContext::FlowSeqItem);
     }
 
@@ -1269,7 +1102,7 @@ mod tests {
     fn parse_inline_table_values_have_flow_context() {
         let doc = parse_doc("point = { x = 1, y = 2 }\n");
         assert!(doc.spans().contains_key("/point/x"));
-        let span = doc.spans().get("/point/x").unwrap();
+        let span = doc.spans().shift_remove("/point/x").unwrap();
         assert_eq!(span.context, SpanContext::FlowMapValue);
     }
 
@@ -1374,7 +1207,7 @@ mod tests {
         // `original_bytes`. The writer falls back to `toml::to_string_pretty`
         // and produces parseable output; round-trip through `parse` recovers
         // the same in-memory tree.
-        let mut map = IndexMap::new();
+        let mut map = Map::new();
         map.insert("a".into(), Value::Int(1));
         let doc = Document::single(Value::Map(map));
         let mut buf: Vec<u8> = Vec::new();

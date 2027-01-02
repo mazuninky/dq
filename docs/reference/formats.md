@@ -14,8 +14,8 @@ else changes. The parser implementations live in
 A parsed document is a tree of `dq_core::Value`:
 
 `Null`, `Bool`, `Int(i64)`, `BigInt(String)`, `Float(f64)`,
-`BigFloat(String)`, `String`, `Array`, `Map` (an `IndexMap`, so key order is
-the source order).
+`BigFloat(String)`, `String`, `Array`, `Map` (pairs in the order of the
+source, each key once).
 
 Numbers keep their exact value:
 
@@ -157,13 +157,14 @@ Known limit shared by every YAML reader (saphyr, libyaml, PyYAML): `{n:
 
 ### JSON
 
-RFC 8259. Object key order is kept. Comments are refused: a file with `//`
+RFC 8259, by a reader of dq's own. Object key order is kept. Comments are refused: a file with `//`
 or `/* */` fails with "comments are not valid JSON; JSONC is not supported"
 (exit 3). A leading UTF-8 byte order mark is accepted; edits and `-i` keep
 it, `convert` output has none. Textual edits detect and reuse the file's
-indent (2 spaces, 4 spaces, tab) and its trailing-newline state. Numbers are
-handled with `serde_json`'s `arbitrary_precision`, so big literals pass
-through untouched. `--indent N` applies on re-emit (`--indent 0` gives
+indent (2 spaces, 4 spaces, tab) and its trailing-newline state. Numbers of any size
+pass through untouched. A key given twice in an object counts once, with the last value, in
+the place of the first: for reads, edits and findings alike. Objects and arrays
+may be nested 127 deep (`dq jq` takes 10,000). `--indent N` applies on re-emit (`--indent 0` gives
 compact output).
 
 Layout of what dq writes:

@@ -84,7 +84,7 @@ fn csv_rows(layout: &Layout, rows: &[Value]) -> Value {
                     columns
                         .iter()
                         .map(|column| {
-                            let cell = cells.get(*column).map_or_else(
+                            let cell = cells.get(column).map_or_else(
                                 || Value::String(String::new()),
                                 |cell| text(cell).map_or_else(|| cell.clone(), Value::String),
                             );
