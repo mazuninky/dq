@@ -16,3 +16,13 @@ tests:
       [here&nbsp;](https://example.com) for the docs.
     expected:
       violations: []
+  - name: code beside the word here is part of the text
+    input: |
+      [`foo` here](https://example.com)
+    expected:
+      violations: []
+  - name: here written as code passes
+    input: |
+      [`here`](https://example.com)
+    expected:
+      violations: []

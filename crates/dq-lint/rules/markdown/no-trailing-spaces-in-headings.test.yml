@@ -18,3 +18,26 @@ tests:
         - rule: markdown.no-trailing-spaces-in-headings
           message_contains: H2
           line: 3
+  - name: a heading that ends in code passes
+    input: |
+      ## Use `get`
+    expected:
+      violations: []
+  - name: a heading that ends in an image passes
+    input: |
+      ## Logo ![dq](logo.svg)
+    expected:
+      violations: []
+  - name: a heading that ends in a link around code passes
+    input: |
+      ## Use [`get`](https://example.com)
+    expected:
+      violations: []
+  - name: a space entity behind code is flagged
+    input: |
+      ## Use `get`&#32;
+    expected:
+      violations:
+        - rule: markdown.no-trailing-spaces-in-headings
+          message_contains: "H2"
+          line: 1

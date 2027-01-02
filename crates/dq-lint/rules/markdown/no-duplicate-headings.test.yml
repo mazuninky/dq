@@ -23,3 +23,34 @@ tests:
       More body.
     expected:
       violations: []
+  - name: headings of different code pass
+    input: |
+      ## `get`
+
+      ## `set`
+    expected:
+      violations: []
+  - name: the same words with different code pass
+    input: |
+      ## Use `get`
+
+      ## Use `set`
+    expected:
+      violations: []
+  - name: headings of images with different alt pass
+    input: |
+      ## ![get](a.svg)
+
+      ## ![set](b.svg)
+    expected:
+      violations: []
+  - name: the same code twice fires
+    input: |
+      ## `get`
+
+      ## `get`
+    expected:
+      violations:
+        - rule: markdown.no-duplicate-headings
+          message_contains: "'get'"
+          line: 3

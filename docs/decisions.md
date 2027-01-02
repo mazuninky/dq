@@ -595,6 +595,7 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **A node has a number, not a path.** The pointer of every node was written out and hashed though a run looks up a handful. In the table a pointer is found by going down, and a node takes 16 bytes. The price is a limit of 4 GB for a file, as offsets have 32 bits.
 - **A JSON reader of our own.** A general reader either gives values and no positions or is run twice. One pass that only checks the text and fills the table is enough: values are made from it when asked for, for the one that is printed or for jq. It is tested against `serde_json`, which stays for what is not a file. SIMD readers were measured and not taken: they want padding and copies, and the time is no longer in the scanning.
 - **YAML keeps its libraries for now.** Its spans and its values come from two parsers that must agree, and a reader of our own has to take every file they take.
+  Since then: see "Readers of our own" below.
 - **dq's own map.** Objects are mostly small: pairs in a list beat a hash table up to about 16 keys, and take a third of its memory.
 - **Files in parallel, results in order.** One thread prints, in the order of the files, log lines included, so that a report can be compared and a run repeated. The text being worked on at once is limited, not only the number of files.
 - **All cores by default.** The output does not depend on it, and who lints in a hook waits for it. Commands that write keep one thread unless told otherwise.
@@ -602,3 +603,17 @@ Since then: the `==` re-scan in `diff` and the subtree clones in `merge` are gon
 - **mimalloc**, out of four allocators measured on macOS, glibc and musl (arm64): the fastest on all three, and it builds with the C compiler that is needed anyway. Only the binary has it.
 
 **Deferred or left out.** A YAML reader of our own, then TOML and HCL by measurement; positions for objects and arrays with content, which the table now has; threads for commands that read and do not lint.
+
+## 2027-01-02 — Readers of our own for YAML and TOML
+
+**What it did.** YAML and TOML files are read into the node table in one pass, as JSON is. HCL keeps its parser and loses what dq did around it. On an M4 Pro, against the change before: `get` from 45 MB of YAML 0.75 s → 0.07 s and 802 → 105 MB, `set` 3.5 s → 0.8 s; `get` from 25 MB of TOML 0.48 s → 0.09 s and 1,635 → 227 MB; from 20 MB of HCL 0.83 s → 0.41 s and 1,090 → 670 MB. How it works: [reference/ir-and-edit-ops.md](reference/ir-and-edit-ops.md).
+
+**Decisions and reasons**
+
+- **A reader that gives up, not a reader of everything.** YAML's rare half is most of its grammar, and 96 % of real files do without it. What our reader does not take goes to the libraries, which were there before, so no file became unreadable and no error changed. The price is that both stay in the binary, and a file that gives up at its end is read one time more.
+- **The libraries judge the edits.** A reader with a mistake would read its own damage back as correct. The read-back of an edited text is therefore the library's, though it is the slower half of `set` now.
+- **Two readings compared in every debug build.** A list of cases holds what its author thought of; the whole test suite, and every fixture of every rule, holds more.
+- **TOML from the text, not from tokens of `toml_parser`.** The tokens alone took 339 MB for a file of 25 MB. Tables may stand in any order in the file and have one in the document: nodes are collected as they come and put in order once.
+- **No reader for HCL.** Its expressions are a language of their own, its files are small, and two thirds of the time were sorting and copying of ours, which is gone.
+
+**Deferred or left out.** Reading back without the events of the whole file, which is what `set` still needs memory for; anchors and scalars over several lines in our reader.

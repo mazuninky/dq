@@ -28,7 +28,7 @@ use serde_norway::Value as YamlValue;
 
 use crate::Result;
 use crate::WriteOptions;
-use crate::document::{Document, Value, bom_end};
+use crate::document::{Document, FormatTag, Value, bom_end};
 use crate::error::{Error, invalid_utf8_span, split_context};
 use crate::format::Format;
 use crate::write_options::canonicalize_keys;
@@ -47,28 +47,16 @@ impl Format for Yaml {
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
-        // A byte order mark is not content. serde_norway's scanner reads a
-        // leading one as part of the first line, and a second top-level key
-        // then fails with "did not find expected <document start>".
-        let bom = bom_end(bytes);
-        // What is read may stand in for the file's own text, byte for byte:
-        // an error is placed in the file.
-        let text = &bytes[bom..];
-        let mut documents =
-            read_documents(text).map_err(|e| e.relocated(text, bytes, |at| bom + at))?;
-        match documents.len() {
-            0 => Ok(Document::value_only(
-                Value::Null,
-                crate::document::FormatTag::Yaml,
-            )),
-            1 => Ok(Document::value_only(
-                documents.remove(0),
-                crate::document::FormatTag::Yaml,
-            )),
-            _ => Ok(Document::multi_value_only(
-                documents,
-                crate::document::FormatTag::Yaml,
-            )),
+        match super::yaml_read::read(bytes) {
+            Some(nodes) => Ok(Document::lazy(bytes.to_vec(), nodes, FormatTag::Yaml).read_only()),
+            None => read_by_library(bytes),
+        }
+    }
+
+    fn parse_owned(&self, bytes: Vec<u8>) -> Result<Document> {
+        match super::yaml_read::read(&bytes) {
+            Some(nodes) => Ok(Document::lazy(bytes, nodes, FormatTag::Yaml).read_only()),
+            None => read_by_library(&bytes),
         }
     }
 
@@ -115,6 +103,28 @@ impl Format for Yaml {
             let canon = canonicalize_keys(doc.value());
             write_one(&canon, w)
         }
+    }
+}
+
+/// The document of `bytes` as serde_norway reads it, the value alone.
+///
+/// # Errors
+///
+/// Those of [`Yaml`]'s [`Format::parse`].
+pub(super) fn read_by_library(bytes: &[u8]) -> Result<Document> {
+    // A byte order mark is not content. serde_norway's scanner reads a
+    // leading one as part of the first line, and a second top-level key
+    // then fails with "did not find expected <document start>".
+    let bom = bom_end(bytes);
+    // What is read may stand in for the file's own text, byte for byte:
+    // an error is placed in the file.
+    let text = &bytes[bom..];
+    let mut documents =
+        read_documents(text).map_err(|e| e.relocated(text, bytes, |at| bom + at))?;
+    match documents.len() {
+        0 => Ok(Document::value_only(Value::Null, FormatTag::Yaml)),
+        1 => Ok(Document::value_only(documents.remove(0), FormatTag::Yaml)),
+        _ => Ok(Document::multi_value_only(documents, FormatTag::Yaml)),
     }
 }
 
@@ -561,7 +571,7 @@ pub(super) fn node_to_value(node: Node) -> Value {
 /// literal to stays that `f64` here — [`super::yaml_numbers`] reads the
 /// literals no `f64` holds exactly. A NaN or an infinity keeps
 /// serde_norway's spelling (`.nan`, `-.inf`) as a [`Value::BigFloat`].
-fn number_value(n: &serde_norway::Number) -> Value {
+pub(super) fn number_value(n: &serde_norway::Number) -> Value {
     if let Some(i) = n.as_i64() {
         return Value::Int(i);
     }

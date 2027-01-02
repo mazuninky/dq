@@ -7,10 +7,13 @@
 //! is found by going down the table: from one child to the next is one step,
 //! however much is below it.
 //!
-//! The table of a JSON document holds all there is to know about it: its
+//! The table of a JSON document holds all there is to know about it, and so
+//! does that of a YAML or TOML one dq's own reader took: the
 //! [`Value`](super::Value) is made from the table and the text
-//! ([`crate::parsers::json_read`]). The readers of other formats make the value
-//! themselves and fill the table beside it.
+//! ([`super::make`]). The readers of other formats, and the YAML libraries
+//! and `toml_edit`, make the value themselves and fill the table beside it.
+
+pub(crate) mod assembly;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -19,8 +22,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::source::SourceBytes;
 use super::spans::{SpanContext, SpanMap, ValueSpan};
+use super::{bom_end, make};
 use crate::error::Error;
 use crate::ir::InlineBaseline;
+use crate::parsers::toml_read;
 use crate::pointer::{Pointer, Segment};
 
 /// The number of a node in its [`NodeTable`].
@@ -35,7 +40,12 @@ pub(crate) enum Kind {
     False,
     Number,
     String,
-    /// A scalar of a format whose reader makes the values itself.
+    /// A YAML scalar without quotes that its text makes what it is.
+    Plain,
+    /// A YAML block scalar: a string, its header in [`YamlNotes::headers`].
+    Block,
+    /// A scalar of a format whose reader makes the values itself; in a text
+    /// of TOML a date or time.
     Scalar,
     Array,
     Object,
@@ -50,16 +60,34 @@ impl Kind {
 }
 
 /// A string or key with an escape in it, as the source has it.
-const ESCAPED: u8 = 1;
+pub(crate) const ESCAPED: u8 = 1;
 /// A key whose text is in [`NodeTable::texts`], not in the source.
 const STORED: u8 = 1 << 1;
 /// Nobody said where the node stands: no position is given for it.
 const UNPLACED: u8 = 1 << 2;
 /// A key nobody can name: no lookup finds its value.
 const NAMELESS: u8 = 1 << 5;
-/// The contexts of a [`ValueSpan`] in two bits.
-const FLOW: u8 = 1 << 3;
-const ITEM: u8 = 1 << 4;
+/// The contexts of a [`ValueSpan`] in two bits. Of a node of TOML that has
+/// its lines from the text only the first is kept: it is inside an inline
+/// collection.
+pub(crate) const FLOW: u8 = 1 << 3;
+pub(crate) const ITEM: u8 = 1 << 4;
+/// A string or key that has no quotes around it in the source.
+pub(crate) const PLAIN: u8 = 1 << 6;
+
+/// How the keys and scalars of a source are spelled, and what its lines are
+/// to a node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Syntax {
+    /// That of JSON, and of YAML, whose table has [`YamlNotes`] beside it.
+    #[default]
+    Json,
+    Toml,
+    /// The reader makes the values, and stores a key that the text does not
+    /// have as it reads. A node has a position and no lines, but for a
+    /// heredoc, the one node with a baseline.
+    Hcl,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Node {
@@ -80,6 +108,52 @@ impl Node {
     pub(crate) fn is_escaped(&self) -> bool {
         self.flags & ESCAPED != 0
     }
+
+    /// Whether the text, a string or a key, has no quotes around it.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.flags & PLAIN != 0
+    }
+
+    /// Where the node stands among others, as its reader put it down.
+    pub(crate) fn context(&self) -> SpanContext {
+        match (self.flags & FLOW != 0, self.flags & ITEM != 0) {
+            (false, false) => SpanContext::BlockMapValue,
+            (false, true) => SpanContext::BlockSeqItem,
+            (true, false) => SpanContext::FlowMapValue,
+            (true, true) => SpanContext::FlowSeqItem,
+        }
+    }
+}
+
+/// What the table of a YAML text says beside its nodes, when dq's own reader
+/// filled it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct YamlNotes {
+    /// The header of every block scalar, by number of its node.
+    pub(crate) headers: Vec<(NodeId, BlockHeader)>,
+    /// The documents of the text.
+    pub(crate) documents: Vec<DocumentStart>,
+    /// A key without quotes is another text as the key of a value: `1.0` of
+    /// `1.00`, nothing of `~`.
+    pub(crate) has_respelled_keys: bool,
+}
+
+/// The line that begins a block scalar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockHeader {
+    /// Where its `|` or `>` is.
+    pub(crate) at: u32,
+    /// How many blanks are taken off every line of the text.
+    pub(crate) indent: u32,
+}
+
+/// Where a document of a YAML stream starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentStart {
+    /// Its `---`, or its first token.
+    pub(crate) at: u32,
+    /// Whether it has a `---`.
+    pub(crate) explicit: bool,
 }
 
 /// The lines of a node, where its text does not tell them.
@@ -94,6 +168,7 @@ struct Lines {
 #[derive(Debug, Default)]
 pub struct NodeTable {
     nodes: Vec<Node>,
+    syntax: Syntax,
     /// The keys that are not in the source as they read, one after another.
     texts: String,
     /// One entry a node, or none at all: then the lines of a node are those
@@ -101,6 +176,8 @@ pub struct NodeTable {
     lines: Vec<Lines>,
     /// The nodes a text of another format begins in, by number.
     baselines: Vec<(NodeId, InlineBaseline)>,
+    /// Of a YAML text read by dq's own reader.
+    yaml: Option<Box<YamlNotes>>,
     /// See [`NodeTable::mark_astray`].
     astray: bool,
     /// Behind a lock only so that a document is `Sync`. Who reads many
@@ -118,12 +195,20 @@ struct Lookups {
     by_container: HashMap<NodeId, Vec<NodeId>>,
 }
 
+/// The text of a YAML block scalar, behind the line of its header, is a text
+/// from its start on.
+pub(crate) const BLOCK_SCALAR: InlineBaseline = InlineBaseline {
+    byte_start: 0,
+    line: 1,
+    col: 1,
+};
+
 /// A container with fewer nodes is walked every time.
 const INDEXED_FROM: u32 = 64;
 
 /// An offset in a text no longer than [`NodeTable::MAX_LEN`]. That of a
 /// longer one is wrong, and [`NodeTable::checked`] lets no table with it out.
-fn offset(at: usize) -> u32 {
+pub(crate) fn offset(at: usize) -> u32 {
     u32::try_from(at).unwrap_or(u32::MAX)
 }
 
@@ -131,9 +216,11 @@ impl Clone for NodeTable {
     fn clone(&self) -> Self {
         Self {
             nodes: self.nodes.clone(),
+            syntax: self.syntax,
             texts: self.texts.clone(),
             lines: self.lines.clone(),
             baselines: self.baselines.clone(),
+            yaml: self.yaml.clone(),
             astray: self.astray,
             lookups: Mutex::default(),
         }
@@ -144,9 +231,11 @@ impl Clone for NodeTable {
 impl PartialEq for NodeTable {
     fn eq(&self, other: &Self) -> bool {
         self.nodes == other.nodes
+            && self.syntax == other.syntax
             && self.texts == other.texts
             && self.lines == other.lines
             && self.baselines == other.baselines
+            && self.yaml == other.yaml
             && self.astray == other.astray
     }
 }
@@ -283,16 +372,22 @@ impl NodeTable {
 
     /// Puts a key there, for the node that comes next.
     pub(crate) fn key(&mut self, text: &str) -> NodeId {
+        self.lines.push(Lines::default());
+        self.stored_key(text);
+        offset(self.nodes.len() - 1)
+    }
+
+    /// Puts a key there that the source does not have as it reads.
+    pub(crate) fn stored_key(&mut self, text: &str) {
         let start = offset(self.texts.len());
         self.texts.push_str(text);
-        self.lines.push(Lines::default());
         self.push(Node {
             start,
             end: offset(self.texts.len()),
             size: 1,
             kind: Kind::Key,
             flags: STORED,
-        })
+        });
     }
 
     /// Puts a key there that no pointer names.
@@ -328,20 +423,49 @@ impl NodeTable {
     /// Puts a node there whose text is the bytes `start..end` of the
     /// source, which tells its lines too.
     pub(crate) fn source_node(&mut self, kind: Kind, start: usize, end: usize, escaped: bool) {
+        self.flagged_node(kind, start, end, if escaped { ESCAPED } else { 0 });
+    }
+
+    /// [`source_node`](Self::source_node), with what `flags` say about it.
+    pub(crate) fn flagged_node(
+        &mut self,
+        kind: Kind,
+        start: usize,
+        end: usize,
+        flags: u8,
+    ) -> NodeId {
         self.push(Node {
             start: offset(start),
             end: offset(end),
             size: 1,
             kind,
-            flags: if escaped { ESCAPED } else { 0 },
-        });
+            flags,
+        })
+    }
+
+    /// Puts an array around all the nodes there are, to be
+    /// [`close`](Self::close)d behind those to come.
+    pub(crate) fn wrap(&mut self) {
+        let root = Node {
+            start: 0,
+            end: 0,
+            size: offset(self.nodes.len() + 1),
+            kind: Kind::Array,
+            flags: 0,
+        };
+        self.nodes.insert(0, root);
+    }
+
+    /// Adds what the reader of a YAML text noted.
+    pub(crate) fn with_yaml_notes(mut self, notes: YamlNotes) -> Self {
+        self.yaml = Some(Box::new(notes));
+        self
     }
 
     /// Puts a container of a source there, its text from `start` on, to be
     /// ended with [`close_source`](Self::close_source).
     pub(crate) fn open_source(&mut self, kind: Kind, start: usize) -> NodeId {
-        self.source_node(kind, start, start, false);
-        offset(self.nodes.len() - 1)
+        self.flagged_node(kind, start, start, 0)
     }
 
     /// Ends the container `id`, its text before byte `end`.
@@ -358,7 +482,59 @@ impl NodeTable {
         }
     }
 
+    /// The table of a source in `syntax`, with room for `nodes` nodes.
+    pub(crate) fn with_syntax(syntax: Syntax, nodes: usize) -> Self {
+        Self {
+            syntax,
+            ..Self::with_capacity(nodes)
+        }
+    }
+
+    /// Puts a node there that starts at the byte `start` of the source, or
+    /// has no position; a container is to be [`close`](Self::close)d behind
+    /// its last child.
+    pub(crate) fn open_at(&mut self, kind: Kind, start: Option<usize>) -> NodeId {
+        match start {
+            Some(start) => self.open_source(kind, start),
+            None => self.flagged_node(kind, 0, 0, UNPLACED),
+        }
+    }
+
+    /// Puts the nodes `ids` of `other`, a table of the same source, behind
+    /// those there are. What is below one of them has to be among them. The
+    /// texts of the keys `other` stores are not copied.
+    fn copy_from(&mut self, other: &Self, ids: Range<NodeId>) {
+        let to = self.len();
+        let first = other.baselines.partition_point(|(id, _)| *id < ids.start);
+        let within = other.baselines[first..]
+            .iter()
+            .take_while(|(id, _)| *id < ids.end);
+        self.baselines
+            .extend(within.map(|(id, baseline)| (id - ids.start + to, *baseline)));
+        let ids = ids.start as usize..ids.end as usize;
+        self.nodes.extend_from_slice(&other.nodes[ids]);
+    }
+
     // ---- reading ---------------------------------------------------------
+
+    /// How many nodes there are, keys too.
+    pub(crate) fn len(&self) -> NodeId {
+        offset(self.nodes.len())
+    }
+
+    pub(crate) fn syntax(&self) -> Syntax {
+        self.syntax
+    }
+
+    /// The keys among the nodes `ids`, which are members one after another,
+    /// but none of those inside a member.
+    pub(crate) fn keys_within(&self, ids: Range<NodeId>) -> impl Iterator<Item = NodeId> + '_ {
+        let first = (!ids.is_empty()).then_some(ids.start);
+        std::iter::successors(first, move |&key| {
+            let next = self.past(key + 1);
+            (next < ids.end).then_some(next)
+        })
+    }
 
     /// Whether no node is known.
     #[must_use]
@@ -366,12 +542,24 @@ impl NodeTable {
         self.nodes.is_empty()
     }
 
+    /// What the reader of a YAML text noted beside the nodes: none when it
+    /// was not dq's own, and then the table does not tell the values.
+    pub(crate) fn yaml_notes(&self) -> Option<&YamlNotes> {
+        self.yaml.as_deref()
+    }
+
+    /// See [`YamlNotes::has_respelled_keys`].
+    pub(crate) fn has_respelled_keys(&self) -> bool {
+        self.yaml_notes()
+            .is_some_and(|notes| notes.has_respelled_keys)
+    }
+
     pub(crate) fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id as usize]
     }
 
     /// The node behind `id` and all that is below it.
-    fn past(&self, id: NodeId) -> NodeId {
+    pub(crate) fn past(&self, id: NodeId) -> NodeId {
         id + self.nodes[id as usize].size
     }
 
@@ -388,6 +576,13 @@ impl NodeTable {
         })
     }
 
+    /// Says that the text of the node put there last is one of another format
+    /// that begins as `baseline` says.
+    pub(crate) fn add_baseline(&mut self, baseline: InlineBaseline) {
+        let id = self.len().saturating_sub(1);
+        self.baselines.push((id, baseline));
+    }
+
     /// The text of the key in front of the object member `value`, in the
     /// document `source`.
     pub(crate) fn key_of<'a>(&'a self, value: NodeId, source: &'a [u8]) -> Cow<'a, str> {
@@ -395,7 +590,16 @@ impl NodeTable {
         if key.flags & STORED != 0 {
             return Cow::Borrowed(&self.texts[key.range()]);
         }
-        crate::parsers::json_read::string_at(key, source)
+        self.string_at(key, source)
+    }
+
+    /// The text of the string or key `node`, which is in `source`.
+    pub(crate) fn string_at<'a>(&self, node: &Node, source: &'a [u8]) -> Cow<'a, str> {
+        match self.syntax {
+            Syntax::Json => make::string_at(node, source),
+            Syntax::Toml => toml_read::string_at(node, source),
+            Syntax::Hcl => Cow::Borrowed(make::literal_of(node, source)),
+        }
     }
 
     fn is_key(&self, value: NodeId, text: &str, source: &[u8]) -> bool {
@@ -403,8 +607,11 @@ impl NodeTable {
         if key.flags & NAMELESS != 0 {
             return false;
         }
-        if key.flags & (STORED | ESCAPED) != 0 {
+        if key.flags & (STORED | ESCAPED) != 0 || self.syntax != Syntax::Json {
             return self.key_of(value, source) == text;
+        }
+        if key.is_plain() {
+            return source[key.range()] == *text.as_bytes();
         }
         // Between its quotes.
         source[key.start as usize + 1..key.end as usize - 1] == *text.as_bytes()
@@ -525,13 +732,22 @@ impl NodeTable {
         })
     }
 
-    /// Where the node `id` stands. None for a container with something in
-    /// it, and for a node nobody placed.
-    pub(crate) fn span(&self, id: NodeId, source: &SourceBytes) -> Option<ValueSpan> {
+    /// Whether the node `id` has a place. None has a node nobody placed, nor,
+    /// but in HCL, a container with something in it.
+    fn has_place(&self, id: NodeId) -> bool {
         let node = self.node(id);
         let is_filled_source = self.lines.is_empty() && node.size > 1;
-        if node.flags & UNPLACED != 0 || is_filled_source {
+        node.flags & UNPLACED == 0 && (!is_filled_source || self.syntax == Syntax::Hcl)
+    }
+
+    /// Where the node `id` stands, when it [has a place](Self::has_place).
+    pub(crate) fn span(&self, id: NodeId, source: &SourceBytes) -> Option<ValueSpan> {
+        if !self.has_place(id) {
             return None;
+        }
+        let node = self.node(id);
+        if self.yaml.is_some() {
+            return Some(crate::parsers::yaml_spans::span_of_node(self, id, source));
         }
         let value_range = node.range();
         if let Some(lines) = self.lines.get(id as usize) {
@@ -539,13 +755,13 @@ impl NodeTable {
                 value_range,
                 line_range: lines.start as usize..lines.end as usize,
                 indent: lines.indent,
-                context: match (node.flags & FLOW != 0, node.flags & ITEM != 0) {
-                    (false, false) => SpanContext::BlockMapValue,
-                    (false, true) => SpanContext::BlockSeqItem,
-                    (true, false) => SpanContext::FlowMapValue,
-                    (true, true) => SpanContext::FlowSeqItem,
-                },
+                context: node.context(),
             });
+        }
+        match self.syntax {
+            Syntax::Json => {}
+            Syntax::Toml => return Some(self.toml_span(id, source)),
+            Syntax::Hcl => return Some(self.hcl_span(id, source)),
         }
         let line_range = source.lines().lines_of(source, &value_range);
         let blanks = source[line_range.clone()]
@@ -563,6 +779,55 @@ impl NodeTable {
         })
     }
 
+    /// [`Self::span`] in HCL: a position and nothing more. That of a heredoc
+    /// covers its content, which starts behind the indent taken off its first
+    /// line.
+    fn hcl_span(&self, id: NodeId, source: &SourceBytes) -> ValueSpan {
+        let value_range = self.node(id).range();
+        let baseline = self.baseline(id);
+        let start = match baseline {
+            Some(_) => source.lines().lines_of(source, &value_range).start,
+            None => value_range.start,
+        };
+        ValueSpan {
+            line_range: start..value_range.end,
+            value_range,
+            indent: baseline.map_or(0, |baseline| baseline.col - 1),
+            context: SpanContext::BlockMapValue,
+        }
+    }
+
+    /// [`Self::span`] of a scalar or an empty inline collection of TOML.
+    fn toml_span(&self, id: NodeId, source: &SourceBytes) -> ValueSpan {
+        let node = self.node(id);
+        let value_range = node.range();
+        let mut lines = source.lines().lines_of(source, &value_range);
+        if lines.start == 0 {
+            // Who removes the first line leaves the byte order mark there.
+            lines.start = bom_end(source).min(value_range.start);
+        }
+        let blanks = source[lines.start..value_range.start]
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'));
+        let in_flow = node.flags & FLOW != 0;
+        // The context of an empty collection is its own, and its lines are
+        // those of the entry it is the value of, so that the entry goes as a
+        // whole.
+        let context = match node.kind {
+            Kind::Array => SpanContext::FlowSeqItem,
+            Kind::Object => SpanContext::FlowMapValue,
+            _ if in_flow && self.is_item(id) => SpanContext::FlowSeqItem,
+            _ if in_flow => SpanContext::FlowMapValue,
+            _ => SpanContext::BlockMapValue,
+        };
+        ValueSpan {
+            indent: offset(blanks.count()),
+            line_range: if in_flow { value_range.clone() } else { lines },
+            context,
+            value_range,
+        }
+    }
+
     /// The nodes from `id` on that are in it and have a place, with it.
     pub(crate) fn spans_within<'a>(
         &'a self,
@@ -574,9 +839,23 @@ impl NodeTable {
         } else {
             id..self.past(id)
         };
+        source.lines().make(source);
         nodes
             .filter(|&id| self.node(id).kind != Kind::Key)
             .filter_map(|id| Some((id, self.span(id, source)?)))
+    }
+
+    /// The last node of `id` and all that is below it that is no empty
+    /// container; `None` when there is none.
+    pub(crate) fn last_within(&self, id: NodeId) -> Option<NodeId> {
+        (id..self.past(id))
+            .rev()
+            .find(|&id| !self.node(id).kind.is_container())
+    }
+
+    /// Where the text of the node `id` starts, when it has a place.
+    pub(crate) fn start(&self, id: NodeId) -> Option<usize> {
+        self.has_place(id).then(|| self.node(id).start as usize)
     }
 
     /// The pointer segment, escaped, of `child`, the child `at` of `id`.
@@ -592,6 +871,7 @@ impl NodeTable {
 
     /// The place of every node that has one, by its canonical pointer.
     pub(crate) fn by_pointer(&self, source: &SourceBytes) -> SpanMap {
+        source.lines().make(source);
         let mut spans = SpanMap::new();
         let mut open = vec![(0, String::new())];
         // A stack of what is left to do, the last child at the bottom.
@@ -624,6 +904,9 @@ impl NodeTable {
 
     /// Where a text of another format begins in the node `id`.
     pub(crate) fn baseline(&self, id: NodeId) -> Option<InlineBaseline> {
+        if self.node(id).kind == Kind::Block {
+            return Some(BLOCK_SCALAR);
+        }
         let at = self
             .baselines
             .binary_search_by_key(&id, |(node, _)| *node)

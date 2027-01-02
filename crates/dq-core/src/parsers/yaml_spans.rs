@@ -1,9 +1,12 @@
 //! Where the nodes of a YAML file stand, and the textual-edit renderers.
 //!
-//! The values come from `serde_norway` ([`crate::parsers::yaml`]). This module
-//! walks the same bytes a second time, through the low-level `saphyr-parser`
-//! event API, and fills the [`NodeTable`] with the byte ranges that
-//! `Document::set_at` and `Document::del_at` splice.
+//! A text that [`crate::parsers::yaml_read`] takes has its nodes from there,
+//! and [`span_of_node`] works out the place of one when it is asked for. Of
+//! every other text the values come from `serde_norway`
+//! ([`crate::parsers::yaml`]), and this module walks the same bytes a second
+//! time, through the low-level `saphyr-parser` event API, and fills the
+//! [`NodeTable`] with the byte ranges that `Document::set_at` and
+//! `Document::del_at` splice. Both give a node one and the same place.
 //!
 //! The architecture follows an early saphyr spike; the safe-writes section of
 //! `docs/decisions.md` has the rationale on why we splice raw bytes instead of round-tripping through an emitter.
@@ -37,12 +40,12 @@ use std::ops::Range;
 use saphyr_parser::{Event, Parser as YamlParser, ScalarStyle, Span};
 
 use crate::Result;
-use crate::document::nodes::{Kind, NodeId, NodeTable, Place};
+use crate::document::bom_end;
+use crate::document::nodes::{BLOCK_SCALAR, Kind, NodeId, NodeTable, Place, YamlNotes};
+use crate::document::source::SourceBytes;
 use crate::document::spans::{SpanContext, SpanMap, ValueSpan};
 use crate::document::{Document, FormatTag, Value};
 use crate::error::{Error, invalid_utf8_span};
-use crate::format::Format;
-use crate::ir::InlineBaseline;
 use crate::textual_edit::{InsertionRenderer, ScalarRenderer};
 
 use super::yaml_emit::{single_quotable, typed_by_another_schema};
@@ -90,8 +93,56 @@ pub fn parse_yaml_with_spans(bytes: &[u8]) -> Result<Document> {
 /// — the one thing its value cannot tell apart from a single document
 /// holding a sequence.
 fn read_with_nodes(bytes: &[u8]) -> Result<(Document, bool)> {
+    if let Some(nodes) = super::yaml_read::read(bytes) {
+        let stream = nodes.yaml_notes().is_some_and(|n| n.documents.len() > 1);
+        let doc = Document::lazy(bytes.to_vec(), nodes, FormatTag::Yaml);
+        return Ok((doc, stream));
+    }
+    read_by_libraries(bytes)
+}
+
+/// [`parse_yaml_with_spans`], or with `as_stream`
+/// [`parse_yaml_stream_with_spans`], of a text dq made by an edit. Its value
+/// is serde_norway's: dq writes no file that only its own reader reads as
+/// it should.
+///
+/// # Errors
+///
+/// Those of [`parse_yaml_with_spans`].
+pub(crate) fn read_back_with_spans(bytes: &[u8], as_stream: bool) -> Result<Document> {
+    let (mut doc, stream) = match super::yaml_read::read(bytes) {
+        Some(nodes) => {
+            let read = super::yaml::read_by_library(bytes)?;
+            let stream = read.is_multi();
+            let bytes = bytes.to_vec();
+            let doc = Document::with_nodes(read.into_value(), bytes, nodes, FormatTag::Yaml);
+            (doc, stream)
+        }
+        None => read_by_libraries(bytes)?,
+    };
+    if as_stream && stream {
+        doc.mark_stream();
+    }
+    Ok(doc)
+}
+
+/// [`read_with_nodes`], the value and the nodes from the libraries.
+fn read_by_libraries(bytes: &[u8]) -> Result<(Document, bool)> {
     NodeTable::check_len(bytes.len())?;
-    let read = crate::parsers::Yaml.parse(bytes)?;
+    let read = super::yaml::read_by_library(bytes)?;
+    let stream = read.is_multi();
+    // The two readers do not end a line at the same characters: U+2028 in a
+    // comment ends it for the one of the values alone, and what is behind it
+    // can be a document. To the walk an empty file has none.
+    let documents = read.values().map_or(1, <[Value]>::len);
+    let nodes = walked_nodes(bytes, documents)?;
+    let doc = Document::with_nodes(read.into_value(), bytes.to_vec(), nodes, FormatTag::Yaml);
+    Ok((doc, stream))
+}
+
+/// The nodes of `bytes`, which are `documents` documents to the reader of
+/// the values, as the walk over the events of saphyr-parser places them.
+pub(super) fn walked_nodes(bytes: &[u8], documents: usize) -> Result<NodeTable> {
     // The walk finds lines by their `\n`. A file whose lines all end in a
     // lone `\r` has none: its nodes come from the same bytes with each `\r`
     // a `\n` — the same length, so every offset holds, and the same lines to
@@ -108,11 +159,6 @@ fn read_with_nodes(bytes: &[u8]) -> Result<(Document, bool)> {
     };
     let built = walk(walked, false)?;
     tracing::trace!(parser_passes = built.parser_passes, "walked the YAML nodes");
-    let stream = read.is_multi();
-    // The two readers do not end a line at the same characters: U+2028 in a
-    // comment ends it for the one of the values alone, and what is behind it
-    // can be a document. To the walk an empty file has none.
-    let documents = read.values().map_or(1, <[Value]>::len);
     let mut nodes = built.nodes.checked()?;
     if documents != built.documents.max(1) {
         tracing::debug!(
@@ -122,8 +168,7 @@ fn read_with_nodes(bytes: &[u8]) -> Result<(Document, bool)> {
         );
         nodes.mark_astray();
     }
-    let doc = Document::with_nodes(read.into_value(), bytes.to_vec(), nodes, FormatTag::Yaml);
-    Ok((doc, stream))
+    Ok(nodes)
 }
 
 /// [`parse_yaml_with_spans`], except that a stream of more than one
@@ -183,7 +228,65 @@ pub(crate) struct DocumentExtent {
 /// document's empty node (`---` followed by nothing) is spanned at the
 /// *next* event — the next `---`, or the end of the source — and a
 /// non-empty container carries no span at all.
-pub(crate) fn document_extents(bytes: &[u8]) -> Option<Vec<DocumentExtent>> {
+pub(crate) fn document_extents(bytes: &[u8], nodes: &NodeTable) -> Option<Vec<DocumentExtent>> {
+    match nodes.yaml_notes() {
+        Some(notes) => Some(extents_of_nodes(bytes, nodes, notes)),
+        None => walked_extents(bytes),
+    }
+}
+
+/// [`document_extents`] of a text whose `nodes` are those of
+/// [`super::yaml_read`].
+fn extents_of_nodes(bytes: &[u8], nodes: &NodeTable, notes: &YamlNotes) -> Vec<DocumentExtent> {
+    let starts = notes.documents.iter().map(|start| start.at as usize);
+    let ends = starts.skip(1).chain([bytes.len()]);
+    // In a stream the documents are the items of the root.
+    let roots: Vec<NodeId> = match notes.documents.len() {
+        0 | 1 => vec![0],
+        _ => nodes.children(0).collect(),
+    };
+    let documents = notes.documents.iter().zip(ends).zip(roots);
+    documents
+        .map(|((document, end), root)| {
+            let at = document.at as usize;
+            let (body_start, needs_line_break, after_properties) = if document.explicit {
+                marker_line_body(bytes, at + 3)
+            } else {
+                (at, false, None)
+            };
+            let body = body_start..end.max(body_start);
+            let content = last_content(bytes, nodes, root);
+            DocumentExtent {
+                line_start: line_start_before(bytes, at),
+                needs_line_break,
+                content_end: content_end(bytes, &body, content.as_slice()),
+                body,
+                after_properties,
+            }
+        })
+        .collect()
+}
+
+/// Where the last scalar or key from `root` on is, as [`walked_extents`]
+/// notes it; `None` when there is none.
+fn last_content(bytes: &[u8], nodes: &NodeTable, root: NodeId) -> Option<Range<usize>> {
+    let last = nodes.last_within(root)?;
+    let node = nodes.node(last);
+    let range = node.range();
+    Some(match node.kind {
+        Kind::Block => {
+            let value = super::yaml_read::block_text(nodes, last, bytes);
+            block_scalar_content(bytes, range, &value)
+        }
+        Kind::String | Kind::Key if !node.is_plain() => {
+            range.start..skip_ws_to_eol(bytes, range.end)
+        }
+        _ => range,
+    })
+}
+
+/// [`document_extents`] as the events of saphyr-parser tell them.
+pub(super) fn walked_extents(bytes: &[u8]) -> Option<Vec<DocumentExtent>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let char_to_byte = CharToByte::of(text);
     let mut extents: Vec<DocumentExtent> = Vec::new();
@@ -558,7 +661,7 @@ fn walk(bytes: &[u8], collect_layout: bool) -> Result<Walked> {
     let body_starts =
         replay_block_scalar_body_starts(text, &char_to_byte, &prescan, &mut parser_passes);
 
-    let mut state = State::new(text, multi_doc, &char_to_byte, &body_starts);
+    let mut state = State::new(text.as_bytes(), multi_doc, &char_to_byte, &body_starts);
     if collect_layout {
         state.layout = Some(EditLayout::default());
     }
@@ -1046,8 +1149,6 @@ enum ContextStyle {
 }
 
 struct State<'src> {
-    /// The source text; `bytes` is the same buffer viewed as bytes.
-    text: &'src str,
     bytes: &'src [u8],
     /// Where the characters the parser counts begin.
     char_to_byte: &'src CharToByte<'src>,
@@ -1088,7 +1189,7 @@ struct State<'src> {
 
 impl<'src> State<'src> {
     fn new(
-        text: &'src str,
+        bytes: &'src [u8],
         multi_doc: bool,
         char_to_byte: &'src CharToByte<'src>,
         block_body_starts: &'src HashMap<usize, usize>,
@@ -1099,9 +1200,8 @@ impl<'src> State<'src> {
             nodes.open(Kind::Array);
         }
         Self {
-            text,
             nodes,
-            bytes: text.as_bytes(),
+            bytes,
             char_to_byte,
             multi_doc,
             doc_index: 0,
@@ -1132,8 +1232,7 @@ impl<'src> State<'src> {
         let index = *keys;
         let bytes = self.bytes;
         let tree = self.tree.get_or_insert_with(|| {
-            crate::parsers::Yaml
-                .parse(bytes)
+            super::yaml::read_by_library(bytes)
                 .ok()
                 .map(|doc| match doc.values() {
                     Some(values) => Value::Array(values.to_vec()),
@@ -1254,48 +1353,10 @@ impl<'src> State<'src> {
                 if in_flow {
                     return None;
                 }
-                let colon = skip_separation(bytes, key.end);
-                let indicator_end = (bytes.get(colon) == Some(&b':')).then_some(colon + 1);
-                // An explicit key (`? key`) begins at its `?`.
-                let mut start = key.start;
-                while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
-                    start -= 1;
-                }
-                let start = if start > 0 && bytes[start - 1] == b'?' {
-                    start - 1
-                } else {
-                    key.start
-                };
-                Some(EntryAnchor {
-                    line_start: line_start_at(bytes, key.start),
-                    owns_line: starts_line_after_bom(bytes, start),
-                    indicator_end,
-                    value_from: indicator_end.unwrap_or(key.end),
-                    start,
-                })
+                Some(key_entry(bytes, &key))
             }
             Frame::Sequence { .. } if in_flow => None,
-            Frame::Sequence { .. } => {
-                if starts_line(bytes, item_start) {
-                    let (line_start, dash) = dash_line_above(bytes, item_start)?;
-                    Some(EntryAnchor {
-                        line_start,
-                        owns_line: starts_line_after_bom(bytes, dash),
-                        indicator_end: Some(dash + 1),
-                        value_from: dash + 1,
-                        start: dash,
-                    })
-                } else {
-                    let dash = dash_before(bytes, item_start);
-                    Some(EntryAnchor {
-                        line_start: line_start_at(bytes, item_start),
-                        owns_line: dash.is_some_and(|dash| starts_line_after_bom(bytes, dash)),
-                        indicator_end: dash.map(|dash| dash + 1),
-                        value_from: dash.map_or(item_start, |dash| dash + 1),
-                        start: dash.unwrap_or(item_start),
-                    })
-                }
-            }
+            Frame::Sequence { .. } => item_entry(bytes, item_start),
         }
     }
 
@@ -1313,7 +1374,17 @@ impl<'src> State<'src> {
     fn open_container(&mut self, span: Span, n_properties: usize, mapping: bool) {
         let event_start = self.char_to_byte.byte_at(span.start.index());
         let start_byte = self.legacy_container_start(span, n_properties);
-        let style = detect_container_style(self.bytes, start_byte);
+        // The start of a block collection is an empty span, which may be at a
+        // bracket all the same: that of a list right under its key is behind
+        // the `-`, at the first item (`k:\n- [a]\n- b`).
+        let has_bracket = match n_properties {
+            0 => span.end.index() > span.start.index(),
+            _ => skip_node_properties(self.bytes, event_start, n_properties).1 == start_byte,
+        };
+        let style = match self.bytes.get(start_byte) {
+            Some(b'{' | b'[') if has_bracket => ContextStyle::Flow,
+            _ => ContextStyle::Block,
+        };
         let indentless = !mapping
             && style == ContextStyle::Block
             && matches!(
@@ -1441,7 +1512,7 @@ impl<'src> State<'src> {
                     self.note_entry(&pointer, entry);
                     self.note_anchor(anchor, span, Some(pointer.clone()));
                     let (mut value_range, col) = if n_properties == 0 {
-                        (span_to_range(span, self.char_to_byte), span.start.col())
+                        (span_to_range(span, self.char_to_byte), self.column_of(span))
                     } else {
                         let is_empty_node = style == ScalarStyle::Plain && value.is_empty();
                         self.legacy_scalar_span(span, style, is_empty_node, n_properties, ordinal)
@@ -1521,7 +1592,7 @@ impl<'src> State<'src> {
                     };
                     self.note_flow_entry(&pointer, flow_entry_start, value_range.end);
                     let line_range =
-                        self.compute_line_range(&line_basis, context, style, entry, node_end);
+                        line_range_of(self.bytes, &line_basis, context, style, entry, node_end);
                     let indent = u32::try_from(col).unwrap_or(u32::MAX);
                     self.note_child_end(line_range.end);
                     let is_block = matches!(style, ScalarStyle::Literal | ScalarStyle::Folded);
@@ -1537,11 +1608,7 @@ impl<'src> State<'src> {
                             }),
                             // Its text, behind the header's line, is a text
                             // from its start on.
-                            baseline: is_block.then_some(InlineBaseline {
-                                byte_start: 0,
-                                line: 1,
-                                col: 1,
-                            }),
+                            baseline: is_block.then_some(BLOCK_SCALAR),
                         },
                     );
                     self.complete_value();
@@ -1570,7 +1637,8 @@ impl<'src> State<'src> {
                     self.note_flow_entry(&pointer, flow_entry_start, range.end);
                     self.note_alias(anchor, range.start, Some(pointer.clone()));
                     let context = self.value_context();
-                    let line_range = self.compute_line_range(
+                    let line_range = line_range_of(
+                        self.bytes,
                         &range,
                         context,
                         ScalarStyle::Plain,
@@ -1741,7 +1809,17 @@ impl<'src> State<'src> {
         }
     }
 
-    /// Byte range and 0-based character column of a scalar that carries
+    /// How many bytes of its line are in front of `span`, by what the parser
+    /// counted: a long line is not gone through for every value on it.
+    fn column_of(&self, span: Span) -> usize {
+        let (index, column) = (span.start.index(), span.start.col());
+        let line_start = self.char_to_byte.byte_at(index.saturating_sub(column));
+        // A byte order mark is no column to the parser.
+        let is_first_line = line_start == bom_end(self.bytes);
+        self.char_to_byte.byte_at(index) - if is_first_line { 0 } else { line_start }
+    }
+
+    /// Byte range and 0-based byte column of a scalar that carries
     /// `n_properties` (> 0) node properties, in the saphyr-parser 0.0.6 shape.
     /// See the "saphyr-parser 0.0.6 span compatibility" section below.
     fn legacy_scalar_span(
@@ -1767,7 +1845,7 @@ impl<'src> State<'src> {
         } else {
             content_start..end
         };
-        let col = char_column(self.text, range.start);
+        let col = line_offset(self.bytes, range.start);
         (range, col)
     }
 
@@ -1871,13 +1949,13 @@ impl<'src> State<'src> {
                 b'-' if followed_by_blank => {
                     // `BlockEntry` is empty, at the end of what it skips.
                     let end = skip_ws_to_eol(bytes, pos + 1);
-                    return (end..end, char_column(self.text, end));
+                    return (end..end, line_offset(self.bytes, end));
                 }
                 b'?' if followed_by_blank => skip_yaml_whitespace(bytes, pos + 1),
                 _ => pos,
             },
         };
-        (pos..end, char_column(self.text, pos))
+        (pos..end, line_offset(self.bytes, pos))
     }
 
     /// Byte column of the innermost block indentation level the 0.0.6
@@ -2114,15 +2192,14 @@ impl<'src> State<'src> {
         self.nodes.close(node);
         if is_empty {
             let value_range = start_byte.min(self.bytes.len())..end_byte.min(self.bytes.len());
-            let line_range = self.compute_line_range(
+            let line_range = line_range_of(
+                self.bytes,
                 &value_range,
                 context,
                 ScalarStyle::Plain,
                 None,
                 self.char_to_byte.byte_at(end.end.index()),
             );
-            // `indent` is the column of the container's opening byte,
-            // which mirrors the parser convention for scalar `indent`.
             let indent = u32::try_from(start_to_col(self.bytes, start_byte)).unwrap_or(u32::MAX);
             self.nodes.place(
                 node,
@@ -2163,89 +2240,161 @@ impl<'src> State<'src> {
             | None => SpanContext::BlockMapValue,
         }
     }
+}
 
-    /// Compute the line range for a value span — the bytes `del_at` removes
-    /// and the line insertions go after. Block contexts span the full
-    /// physical line(s) of the entry; flow contexts have no logical line so
-    /// the line range is the value range, up to `node_end`: with the comment
-    /// behind a quoted scalar or an empty collection, which goes with it.
-    ///
-    /// `entry` is where the entry holding the value begins
-    /// ([`State::entry_anchor`]). A value can start on a later line than its
-    /// key or `-` — always for a block scalar, whose content follows the
-    /// `|` / `>` line, and for any node written on the next line — so the
-    /// range starts on the entry's line, not the value's.
-    ///
-    /// An empty `value_range` — an empty node, with or without properties,
-    /// or a block scalar with no content lines — sits on the token after
-    /// the node, often the next entry's line. Its entry ends with the line
-    /// of the last thing the node does have (its properties, its `|` / `>`
-    /// header): [`empty_node_end`] scans for them from the entry's
-    /// indicator up to `node_end`, where the parser's event span ends.
-    fn compute_line_range(
-        &self,
-        value_range: &Range<usize>,
-        context: SpanContext,
-        scalar_style: ScalarStyle,
-        entry: Option<EntryAnchor>,
-        node_end: usize,
-    ) -> Range<usize> {
-        // For flow contexts a single value is part of `{a: 1, b: 2}` on one
-        // line — there is no "delete this physical line" semantics. Staying
-        // with the value keeps `del_at` from accidentally deleting an entire
-        // flow container.
-        if matches!(
-            context,
-            SpanContext::FlowMapValue | SpanContext::FlowSeqItem
-        ) {
-            let end = if value_range.is_empty() {
-                value_range.end
-            } else {
-                node_end.max(value_range.end)
-            };
-            return value_range.start..end;
-        }
-
-        let bytes = self.bytes;
-        if value_range.is_empty()
-            && let Some(anchor) = entry
-        {
-            let end = empty_node_end(bytes, anchor.value_from, node_end);
-            return anchor.line_start..line_end_after(bytes, end);
-        }
-        let value_line_start = line_start_at(bytes, value_range.start);
-        let start = match entry {
-            Some(anchor) if !value_range.is_empty() => anchor.line_start.min(value_line_start),
-            _ => value_line_start,
-        };
-        if matches!(scalar_style, ScalarStyle::Literal | ScalarStyle::Folded)
-            && let Some(end) = block_scalar_line_end(bytes, value_range)
-        {
-            return start..end;
-        }
-        start..line_end_after(bytes, value_range.end)
+/// Where the entry of a mapping whose key is at `key` begins.
+fn key_entry(bytes: &[u8], key: &Range<usize>) -> EntryAnchor {
+    let colon = skip_separation(bytes, key.end);
+    let indicator_end = (bytes.get(colon) == Some(&b':')).then_some(colon + 1);
+    // An explicit key (`? key`) begins at its `?`.
+    let mut start = key.start;
+    while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+        start -= 1;
+    }
+    let start = if start > 0 && bytes[start - 1] == b'?' {
+        start - 1
+    } else {
+        key.start
+    };
+    EntryAnchor {
+        line_start: line_start_at(bytes, key.start),
+        owns_line: starts_line_after_bom(bytes, start),
+        indicator_end,
+        value_from: indicator_end.unwrap_or(key.end),
+        start,
     }
 }
 
-/// Detect block-vs-flow container style by inspecting the byte at the
-/// container's reported start position. Saphyr-parser 0.0.6 does not expose
-/// this on the event itself, but the byte at the start of the container is
-/// reliably `{` for flow mappings and `[` for flow sequences (block ones
-/// start on either a key character or `-`).
+/// Where the item of a block sequence begins whose node starts at
+/// `item_start`. `None` when its `-` is not found above it.
+fn item_entry(bytes: &[u8], item_start: usize) -> Option<EntryAnchor> {
+    if starts_line(bytes, item_start) {
+        let (line_start, dash) = dash_line_above(bytes, item_start)?;
+        return Some(EntryAnchor {
+            line_start,
+            owns_line: starts_line_after_bom(bytes, dash),
+            indicator_end: Some(dash + 1),
+            value_from: dash + 1,
+            start: dash,
+        });
+    }
+    let dash = dash_before(bytes, item_start);
+    Some(EntryAnchor {
+        line_start: line_start_at(bytes, item_start),
+        owns_line: dash.is_some_and(|dash| starts_line_after_bom(bytes, dash)),
+        indicator_end: dash.map(|dash| dash + 1),
+        value_from: dash.map_or(item_start, |dash| dash + 1),
+        start: dash.unwrap_or(item_start),
+    })
+}
+
+/// Where the node `id` of `nodes` stands in `source`, worked out from the
+/// node alone: `nodes` is the table of [`super::yaml_read`], and the place
+/// the one [`walk`] gives the node.
+pub(crate) fn span_of_node(nodes: &NodeTable, id: NodeId, source: &SourceBytes) -> ValueSpan {
+    let node = nodes.node(id);
+    let value_range = node.range();
+    let context = node.context();
+    let in_flow = matches!(
+        context,
+        SpanContext::FlowMapValue | SpanContext::FlowSeqItem
+    );
+    let key = id.checked_sub(1).map(|before| nodes.node(before));
+    let entry = match key {
+        _ if in_flow || node.kind.is_container() => None,
+        _ if context == SpanContext::BlockSeqItem => item_entry(source, value_range.start),
+        Some(key) if key.kind == Kind::Key => Some(key_entry(source, &key.range())),
+        _ => None,
+    };
+    let (basis, node_end) = match node.kind {
+        Kind::Null => (value_range.start..value_range.start, value_range.start),
+        Kind::Plain | Kind::Block => (value_range.clone(), value_range.end),
+        Kind::String if node.is_plain() => (value_range.clone(), value_range.end),
+        _ => (value_range.clone(), skip_ws_to_eol(source, value_range.end)),
+    };
+    let entry_is_missing = entry.is_none();
+    let style = match node.kind {
+        Kind::Block => ScalarStyle::Literal,
+        _ => ScalarStyle::Plain,
+    };
+    let line_range = line_range_of(source, &basis, context, style, entry, node_end);
+    let column = source.lines().column(source, value_range.start);
+    let indent = match node.kind {
+        // The root of an empty document stands nowhere.
+        Kind::Null if entry_is_missing => 0,
+        kind => column + u32::from(kind.is_container()),
+    };
+    ValueSpan {
+        line_range,
+        indent,
+        context,
+        value_range,
+    }
+}
+
+/// The line range for a value span — the bytes `del_at` removes
+/// and the line insertions go after. Block contexts span the full
+/// physical line(s) of the entry; flow contexts have no logical line so
+/// the line range is the value range, up to `node_end`: with the comment
+/// behind a quoted scalar or an empty collection, which goes with it.
 ///
-/// `start` is a **byte** offset — callers must translate the marker's
-/// character index through [`CharToByte`] before invoking this.
-fn detect_container_style(bytes: &[u8], start: usize) -> ContextStyle {
-    match bytes.get(start) {
-        Some(b'{' | b'[') => ContextStyle::Flow,
-        _ => ContextStyle::Block,
+/// `entry` is where the entry holding the value begins
+/// ([`key_entry`], [`item_entry`]). A value can start on a later line than its
+/// key or `-` — always for a block scalar, whose content follows the
+/// `|` / `>` line, and for any node written on the next line — so the
+/// range starts on the entry's line, not the value's.
+///
+/// An empty `value_range` — an empty node, with or without properties,
+/// or a block scalar with no content lines — sits on the token after
+/// the node, often the next entry's line. Its entry ends with the line
+/// of the last thing the node does have (its properties, its `|` / `>`
+/// header): [`empty_node_end`] scans for them from the entry's
+/// indicator up to `node_end`, where the parser's event span ends.
+fn line_range_of(
+    bytes: &[u8],
+    value_range: &Range<usize>,
+    context: SpanContext,
+    scalar_style: ScalarStyle,
+    entry: Option<EntryAnchor>,
+    node_end: usize,
+) -> Range<usize> {
+    // For flow contexts a single value is part of `{a: 1, b: 2}` on one
+    // line — there is no "delete this physical line" semantics. Staying
+    // with the value keeps `del_at` from accidentally deleting an entire
+    // flow container.
+    if matches!(
+        context,
+        SpanContext::FlowMapValue | SpanContext::FlowSeqItem
+    ) {
+        let end = if value_range.is_empty() {
+            value_range.end
+        } else {
+            node_end.max(value_range.end)
+        };
+        return value_range.start..end;
     }
+
+    if value_range.is_empty()
+        && let Some(anchor) = entry
+    {
+        let end = empty_node_end(bytes, anchor.value_from, node_end);
+        return anchor.line_start..line_end_after(bytes, end);
+    }
+    let value_line_start = line_start_at(bytes, value_range.start);
+    let start = match entry {
+        Some(anchor) if !value_range.is_empty() => anchor.line_start.min(value_line_start),
+        _ => value_line_start,
+    };
+    if matches!(scalar_style, ScalarStyle::Literal | ScalarStyle::Folded)
+        && let Some(end) = block_scalar_line_end(bytes, value_range)
+    {
+        return start..end;
+    }
+    start..line_end_after(bytes, value_range.end)
 }
 
-/// Compute the 1-indexed column of a byte offset by counting characters
-/// from the previous `\n`. Used as the `indent` field of an empty-container
-/// span — matches the convention saphyr-parser reports for scalar `indent`
-/// (1-indexed column).
+/// The 1-based byte column of a byte offset, the `indent` of the span of an
+/// empty container.
 fn start_to_col(bytes: &[u8], byte_idx: usize) -> usize {
     let cap = bytes.len();
     let mut line_start = byte_idx.min(cap);
@@ -2611,22 +2760,6 @@ fn line_offset(bytes: &[u8], pos: usize) -> usize {
         .rposition(|&b| matches!(b, b'\n' | b'\r'))
         .map_or(0, |i| i + 1);
     pos - line_start
-}
-
-/// 0-based character column of byte `pos`, counted the way saphyr-parser
-/// counts `Marker::col()`: a byte-order mark opening the stream is not a
-/// column.
-fn char_column(text: &str, pos: usize) -> usize {
-    let pos = pos.min(text.len());
-    let mut line_start = text.as_bytes()[..pos]
-        .iter()
-        .rposition(|&b| matches!(b, b'\n' | b'\r'))
-        .map_or(0, |i| i + 1);
-    if line_start == 0 && text.starts_with('\u{feff}') {
-        line_start = '\u{feff}'.len_utf8();
-    }
-    text.get(line_start..pos)
-        .map_or(0, |line| line.chars().count())
 }
 
 // ---------------------------------------------------------------------------
@@ -3158,8 +3291,16 @@ fn needs_flow_quoting(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::InlineBaseline;
     use crate::Map;
     use crate::Pointer;
+
+    /// The extents of the documents of `bytes`, by dq's own reader when it
+    /// takes them.
+    fn extents_of(bytes: &[u8]) -> Option<Vec<DocumentExtent>> {
+        let nodes = crate::parsers::yaml_read::read(bytes).unwrap_or_default();
+        document_extents(bytes, &nodes)
+    }
 
     #[test]
     fn a_quoted_scalar_ends_past_its_closing_quote() {
@@ -4053,7 +4194,7 @@ mod tests {
     #[test]
     fn document_extents_locate_marker_lines_and_bodies() {
         let bytes = b"# h\na: 1\n--- # c\nb: 2\n--- {c: 3}\n...\n";
-        let extents = document_extents(bytes).expect("parses");
+        let extents = extents_of(bytes).expect("parses");
         let body = |extent: &DocumentExtent| &bytes[extent.body.clone()];
         assert_eq!(extents.len(), 3);
         assert_eq!(
@@ -4108,7 +4249,7 @@ mod tests {
             ),
         ];
         for (bytes, contents) in cases {
-            let extents = document_extents(bytes).expect("parses");
+            let extents = extents_of(bytes).expect("parses");
             let found: Vec<&[u8]> = extents
                 .iter()
                 .map(|extent| &bytes[extent.body.start..extent.content_end])
@@ -4121,7 +4262,7 @@ mod tests {
     fn document_extents_find_node_properties_on_the_marker_line() {
         let bytes =
             b"--- !!map\na: 1\n--- &x # c\nb: 2\n--- !t &y {c: 3}\n--- # c\nd: 4\n--- {e: 5}\n";
-        let extents = document_extents(bytes).expect("parses");
+        let extents = extents_of(bytes).expect("parses");
         let kept: Vec<Option<(&[u8], bool)>> = extents
             .iter()
             .map(|extent| {

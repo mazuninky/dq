@@ -19,3 +19,34 @@ tests:
       Body.
     expected:
       violations: []
+  - name: a heading of code alone passes
+    input: |
+      # Title
+
+      ## `dq get`
+    expected:
+      violations: []
+  - name: a heading of an image with alt passes
+    input: |
+      # Title
+
+      ## ![logo](logo.svg)
+    expected:
+      violations: []
+  - name: a heading of a link around code passes
+    input: |
+      # Title
+
+      ## [`dq`](https://example.com)
+    expected:
+      violations: []
+  - name: a heading of an image without alt fires
+    input: |
+      # Title
+
+      ## ![](logo.svg)
+    expected:
+      violations:
+        - rule: markdown.no-empty-headings
+          message_contains: "H2"
+          line: 3

@@ -6,11 +6,11 @@
 //! document's [`NodeTable`]; a value that came out of a transformation has
 //! none ([`OwnedIr`]).
 
+use crate::document::make::FromNodes;
 use crate::document::nodes::{NodeId, NodeTable};
 use crate::document::source::SourceBytes;
 use crate::document::spans::ValueSpan;
 use crate::document::{Document, FormatTag, Value};
-use crate::parsers::json_read::FromJson;
 use crate::pointer::Pointer;
 
 /// Position of a node's content relative to the start of its parent multiline
@@ -66,6 +66,9 @@ enum Content<'a> {
     Value(&'a Value),
     /// A whole document, which makes its value when it is asked for.
     Document(&'a Document),
+    /// A document of a stream: the stream, its index in it and, when the
+    /// nodes are known, its own one.
+    OfStream(&'a Document, usize, Option<NodeId>),
 }
 
 /// Where the nodes of a value stand.
@@ -101,24 +104,30 @@ impl<'a> Ir<'a> {
         }
     }
 
-    /// Borrow the underlying [`Value`] tree. That of a JSON document is made
-    /// by the first call, for all that borrow the document.
+    /// Borrow the underlying [`Value`] tree. That of a JSON document, and of
+    /// most YAML and TOML ones, is made by the first call, for all that borrow
+    /// the document.
     #[must_use]
     pub fn value(&self) -> &'a Value {
         match self.content {
             Content::Value(value) => value,
             Content::Document(document) => document.value(),
+            Content::OfStream(stream, index, _) => stream
+                .values()
+                .and_then(|documents| documents.get(index))
+                .unwrap_or(&Value::Null),
         }
     }
 
     /// The value as a `T`, made from the text at once. `None` when there is
     /// a [`Value`] already, which is then what to convert: in every format
-    /// but JSON, and once [`Self::value`] was called.
+    /// but JSON, YAML and TOML, and once [`Self::value`] was called.
     #[must_use]
-    pub fn read_as<T: FromJson>(&self) -> Option<T> {
+    pub fn read_as<T: FromNodes>(&self) -> Option<T> {
         match self.content {
             Content::Value(_) => None,
             Content::Document(document) => document.read_as(),
+            Content::OfStream(stream, _, root) => stream.read_document_as(root?),
         }
     }
 
@@ -210,8 +219,8 @@ impl<'a> Ir<'a> {
     /// first one.
     #[must_use]
     pub fn line_col_for(&self, pointer: &Pointer) -> Option<(u32, u32)> {
-        let span = self.span_for(pointer)?;
-        self.line_col_at(span.value_range.start)
+        let (source, id) = self.node(pointer)?;
+        self.line_col_at(source.nodes.start(id)?)
     }
 
     /// The `(line, col)` a diagnostic falls back to when nothing about it
@@ -308,7 +317,8 @@ impl<'a> StreamDocument<'a> {
     }
 }
 
-/// One [`StreamDocument`] for each of the `documents` of a stream.
+/// One [`StreamDocument`] for each of the `len` documents of `stream`, whose
+/// nodes stand in `source`.
 ///
 /// `bounds`, when known, is each document's byte range in the source — from
 /// the start of its `---` line (its first line, for an implicit document)
@@ -318,26 +328,35 @@ impl<'a> StreamDocument<'a> {
 /// event — the next `---`, or the end of the file — so such a document
 /// starts at its own `---` line instead.
 ///
-/// Nothing has a position when the `nodes` are of other documents
-/// ([`NodeTable::mark_astray`]).
+/// Nothing has a position without a `source`.
 pub(crate) fn split_stream<'a>(
-    documents: &'a [Value],
-    format: FormatTag,
-    bytes: &'a SourceBytes,
-    nodes: &'a NodeTable,
+    stream: &'a Document,
+    len: usize,
+    source: Option<Source<'a>>,
     bounds: Option<&[std::ops::Range<usize>]>,
 ) -> Vec<StreamDocument<'a>> {
-    let mut roots = (!nodes.is_empty() && !nodes.is_astray())
-        .then(|| nodes.children(0))
+    let mut roots = source
+        .filter(|source| !source.nodes.is_empty())
+        .map(|source| {
+            source
+                .nodes
+                .children(0)
+                .map(move |root| Source { root, ..source })
+        })
         .into_iter()
         .flatten();
-    documents
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let mut ir = Ir::new(value, format);
-            if let Some(root) = roots.next() {
-                ir.source = Some(Source { bytes, nodes, root });
+    (0..len)
+        .map(|index| {
+            let source = roots.next();
+            let mut ir = Ir {
+                content: Content::OfStream(stream, index, source.map(|source| source.root)),
+                format: stream.format(),
+                source,
+                origin: None,
+            };
+            if let Some(Source { bytes, nodes, root }) = source {
+                // Not that of the first node: in a flow list a pair has the
+                // whole line for its lines, the items before it do not.
                 ir.origin = nodes
                     .spans_within(root, bytes)
                     .map(|(_, span)| span.line_range.start)
@@ -421,7 +440,8 @@ mod tests {
         assert_eq!(&read, ir.value());
         assert_eq!(ir.read_as::<Value>(), None, "the value is there now");
 
-        let yaml = parse_yaml_with_spans(b"a: 1\n").expect("parses");
+        // The value of a YAML text with an anchor the libraries made.
+        let yaml = parse_yaml_with_spans(b"a: &x 1\n").expect("parses");
         assert_eq!(yaml.as_ir().read_as::<Value>(), None);
     }
 
@@ -477,5 +497,23 @@ mod tests {
         let ir = doc.stream_documents().expect("is a stream")[1].as_ir();
         assert_eq!(ir.line_col_for(&pointer("/b")), None);
         assert_eq!(ir.origin_line_col(), (3, 1));
+    }
+
+    /// A pair in a flow list has the whole line for its lines, the items in
+    /// front of it only themselves.
+    #[test]
+    fn a_document_begins_at_the_line_of_its_first_value_also_in_a_flow_list() {
+        for (first, origin) in [
+            ("---\nk: [a, b: 1]\n", (2, 1)),
+            ("---\n- [a, b: 1]\n", (2, 1)),
+            ("---\n  [a, [c, b: 1]]\n", (2, 1)),
+            ("---\nk: [a,\n  b: 1]\n", (2, 5)),
+            ("---\nk: [a, b]\n", (2, 5)),
+        ] {
+            let text = format!("{first}---\nx: 1\n");
+            let doc = parse_yaml_stream_with_spans(text.as_bytes()).expect("parses");
+            let documents = doc.stream_documents().expect("is a stream");
+            assert_eq!(documents[0].as_ir().origin_line_col(), origin, "{text:?}");
+        }
     }
 }

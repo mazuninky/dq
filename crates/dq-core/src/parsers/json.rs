@@ -23,7 +23,7 @@ use crate::Map;
 use crate::Result;
 use crate::WriteOptions;
 use crate::document::spans::SpanContext;
-use crate::document::{Document, Value};
+use crate::document::{Document, FormatTag, Value};
 use crate::error::Error;
 use crate::format::Format;
 use crate::parsers::json_read::read;
@@ -45,12 +45,12 @@ impl Format for Json {
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
         let nodes = read(bytes)?;
-        Ok(Document::json(bytes.to_vec(), nodes))
+        Ok(Document::lazy(bytes.to_vec(), nodes, FormatTag::Json))
     }
 
     fn parse_owned(&self, bytes: Vec<u8>) -> Result<Document> {
         let nodes = read(&bytes)?;
-        Ok(Document::json(bytes, nodes))
+        Ok(Document::lazy(bytes, nodes, FormatTag::Json))
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -471,7 +471,6 @@ mod tests {
 
     use super::*;
     use crate::Pointer;
-    use crate::document::FormatTag;
 
     fn parse(s: &str) -> Document {
         Json.parse(s.as_bytes()).unwrap()

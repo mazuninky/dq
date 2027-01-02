@@ -168,6 +168,12 @@ impl Map {
         self.pairs().get(at).map(|(key, value)| (key, value))
     }
 
+    /// The member at position `at`, its value to change.
+    pub fn get_index_mut(&mut self, at: usize) -> Option<(&String, &mut Value)> {
+        let (key, value) = self.pairs_mut().get_mut(at)?;
+        Some((key, value))
+    }
+
     /// Puts `value` under `key`: in the place of the value that is there,
     /// which is given back, or behind the other members.
     pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
@@ -388,6 +394,18 @@ mod tests {
     #[test]
     fn a_value_of_a_tree_takes_32_bytes() {
         assert_eq!(size_of::<Value>(), 32);
+    }
+
+    #[test]
+    fn a_value_is_changed_by_its_position() {
+        for n in [3, 40] {
+            let mut map = numbered(n);
+            let (key, value) = map.get_index_mut(2).expect("it is there");
+            assert_eq!(key, "k2");
+            *value = Value::Null;
+            assert_eq!(map.get("k2"), Some(&Value::Null));
+            assert!(map.get_index_mut(n as usize).is_none());
+        }
     }
 
     #[test]

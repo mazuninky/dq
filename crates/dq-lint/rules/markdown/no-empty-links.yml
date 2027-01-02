@@ -2,7 +2,8 @@ id: markdown.no-empty-links
 description: |
   Every link should have non-empty inline text. Empty link text
   collapses to the URL in many renderers and is unreadable for
-  screen-reader users.
+  screen-reader users. Code is text, and so is the alternative
+  text of an image in the link.
 severity: error
 match:
   format: markdown
@@ -10,7 +11,8 @@ check:
   jq: |
     def nodes: objects | (.frontmatter | .. | objects), recurse(.children[]? | objects);
     def kids: .children? | arrays | .[] | objects;
-    def text: [recurse(kids) | select(.type == "text") | .value | strings] | join("");
+    # What a link shows: words, code, and the alternative text of images.
+    def text: [recurse(kids) | if .type == "image" then .alt elif .type == "text" or .type == "code" then .value else empty end | strings] | join("");
     def is_empty_link: .type == "link" and (text | test("^\\s*$"));
     # Most files have none, and one walk over the nodes says so.
     select(any(nodes; is_empty_link))

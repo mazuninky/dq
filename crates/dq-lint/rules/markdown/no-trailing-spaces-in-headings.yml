@@ -9,7 +9,8 @@ match:
 check:
   jq: |
     def kids: .children? | arrays | .[] | objects;
-    def text: [recurse(kids) | select(.type == "text") | .value | strings] | join("");
+    # What a heading shows: words, code, and the alternative text of images.
+    def text: [recurse(kids) | if .type == "image" then .alt elif .type == "text" or .type == "code" then .value else empty end | strings] | join("");
     kids
     | select(.type == "heading")
     | . as $h

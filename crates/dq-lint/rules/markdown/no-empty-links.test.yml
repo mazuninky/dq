@@ -23,3 +23,65 @@ tests:
       violations:
         - rule: markdown.no-empty-links
           message_contains: "https://example.com"
+  - name: a link around code passes
+    input: |
+      See [`dq get`](https://example.com).
+    expected:
+      violations: []
+  - name: code in emphasis in a link passes
+    input: |
+      See [*`dq`*](https://example.com).
+    expected:
+      violations: []
+  - name: a badge is a link with the alt text of its image
+    input: |
+      [![build status](badge.svg)](https://example.com)
+    expected:
+      violations: []
+  - name: a badge in a table cell passes
+    input: |
+      | Badge |
+      | --- |
+      | [![build status](badge.svg)](https://example.com) |
+    expected:
+      violations: []
+  - name: a link around code in a table cell passes
+    input: |
+      | Command |
+      | --- |
+      | [`dq`](https://example.com) |
+    expected:
+      violations: []
+  - name: a word beside an image with a blank alt passes
+    input: |
+      [![ ](badge.svg) build](https://example.com)
+    expected:
+      violations: []
+  - name: an image without alt is no text
+    input: |
+      [![](badge.svg)](https://example.com)
+    expected:
+      violations:
+        - rule: markdown.no-empty-links
+          message_contains: "https://example.com"
+  - name: an image with a blank alt is no text
+    input: |
+      [![ ](badge.svg)](https://example.com)
+    expected:
+      violations:
+        - rule: markdown.no-empty-links
+          message_contains: "https://example.com"
+  - name: code of one blank is no text
+    input: |
+      See [` `](https://example.com).
+    expected:
+      violations:
+        - rule: markdown.no-empty-links
+          message_contains: "https://example.com"
+  - name: HTML alone is no text
+    input: |
+      See [<br>](https://example.com).
+    expected:
+      violations:
+        - rule: markdown.no-empty-links
+          message_contains: "https://example.com"

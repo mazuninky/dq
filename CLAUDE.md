@@ -7,7 +7,7 @@
 ```
 crates/
   dq-cli/        clap CLI, subcommand handlers, output renderers
-  dq-core/       parsers, IR, textual-edit (saphyr) writers, formats
+  dq-core/       parsers, IR, textual-edit writers, formats
   dq-exec/       lint runtime: rule loader, evaluator, JSON Schema + composite checks, fixer, fixture runner
   dq-lint/       the embedded @std rule library (rule YAML, fixtures, schema sidecars)
   dq-transform/  embedded jq engine (jaq) for query, set --jq, rules
