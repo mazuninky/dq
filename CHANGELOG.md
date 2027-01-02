@@ -8,6 +8,8 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+## [2026.53.5] - 2027-01-02
+
 ### Changed
 
 - dq needs less time and, for all but tiny files, less memory. Measured on an M4 Pro
