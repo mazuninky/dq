@@ -25,6 +25,9 @@ mod opening;
 mod outcome;
 #[path = "lint_repository/override_rules.rs"]
 mod override_rules;
+#[path = "lint_repository/parallel.rs"]
+mod parallel;
+mod parallel_corpus;
 #[path = "lint_repository/repo.rs"]
 mod repo;
 #[path = "lint_repository/reports.rs"]

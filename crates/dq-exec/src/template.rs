@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn non_finite_and_big_numbers_render_as_dq_writes_them() {
-        let doc = dq_core::Value::Map(indexmap::IndexMap::from([
+        let doc = dq_core::Value::Map(dq_core::Map::from([
             ("x".to_owned(), dq_core::Value::Float(f64::NAN)),
             (
                 "y".to_owned(),

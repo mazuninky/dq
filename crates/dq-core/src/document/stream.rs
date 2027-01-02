@@ -67,7 +67,7 @@ impl Document {
                 reason: "not a write-aware YAML document".to_owned(),
             });
         }
-        let expected = vec![self.value.clone()];
+        let expected = vec![self.value().clone()];
         self.reemit_yaml_document(None, expected, value)
     }
 
@@ -288,7 +288,7 @@ impl Document {
         }
         let mut expected = match self.values() {
             Some(documents) => documents.to_vec(),
-            None => vec![self.value.clone()],
+            None => vec![self.value().clone()],
         };
         if index > expected.len() {
             return Err(Error::Path {
@@ -558,7 +558,7 @@ mod tests {
     }
 
     fn map(key: &str, value: &str) -> Value {
-        let mut map = indexmap::IndexMap::new();
+        let mut map = crate::Map::new();
         map.insert(key.to_owned(), Value::String(value.to_owned()));
         Value::Map(map)
     }

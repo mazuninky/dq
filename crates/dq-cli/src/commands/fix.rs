@@ -19,8 +19,8 @@
 //!   byte-for-byte. The handler then writes `doc.original_bytes()` to
 //!   disk directly.
 //! - **`fix.jq` (legacy, deprecated)**: whole-document jq transform
-//!   replaces the document tree, dropping `original_bytes` and the
-//!   span map. The handler re-emits via `Format::write_with_options`,
+//!   replaces the document tree, dropping `original_bytes` and
+//!   where its nodes stand. The handler re-emits via `Format::write_with_options`,
 //!   same comment-loss trade-off as `dq set --jq`.
 //!
 //! `FixOutcome::legacy_jq_applied` distinguishes the two paths: when
@@ -270,7 +270,8 @@ impl<'a> FileOp for FixFileOp<'a> {
         // value-only `Document`).
         let format = pick_format(path, self.input_format)?;
         let (original_bytes, original) = read_for_edit(path)?;
-        let mut document = parse_for_lint(path, format, &original_bytes, TemplateMode::Guard)?;
+        let mut document =
+            parse_for_lint(path, format, (&original_bytes).into(), TemplateMode::Guard)?;
         // A multi-document stream is fixed one document at a time, and
         // written back with every document; `--doc N` fixes document N
         // alone.

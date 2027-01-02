@@ -199,7 +199,6 @@ fn load(yaml: &str) -> RuleSet {
 fn findings(set: RuleSet, input: &serde_json::Value) -> Vec<Diagnostic> {
     let ir = dq_core::OwnedIr::new(
         dq_core::Value::from_serde_json(input),
-        dq_core::ProvenanceMap::new(),
         dq_core::FormatTag::Yaml,
     );
     Evaluator::new(vec![set])

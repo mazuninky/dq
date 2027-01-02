@@ -58,7 +58,7 @@ impl Kind {
             Self::Number => Value::Int(1),
             Self::Null => Value::Null,
             Self::Array => Value::Array(Vec::new()),
-            Self::Map => Value::Map(indexmap::IndexMap::new()),
+            Self::Map => Value::Map(dq_core::Map::new()),
         }
     }
 
@@ -287,7 +287,7 @@ fn sweep_case(evaluator: &Evaluator, case: &Case, sweep: &mut Sweep) {
                 continue;
             }
             *node = kind.value();
-            let mutated_ir = Ir::new(&mutated, ir.provenance(), ir.format());
+            let mutated_ir = Ir::new(&mutated, ir.format());
             let evaluation = evaluator.evaluate(&case.path, &mutated_ir, &case.format);
             sweep.documents += 1;
             for error in evaluation.rule_errors {

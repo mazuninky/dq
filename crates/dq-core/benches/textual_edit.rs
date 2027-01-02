@@ -9,7 +9,7 @@
 //! Each variant clones the parsed [`Document`] at the start of every
 //! iteration so the timed region measures **one** `set_at` call against
 //! a fresh source buffer — without that, the second iteration would
-//! see a re-emitted buffer whose span map has been regenerated and the
+//! see a re-emitted buffer whose spans have been read anew and the
 //! numbers would drift.
 
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -61,7 +61,7 @@ fn parse_toml(src: &[u8]) -> Document {
 
 fn bench_textual_edit(c: &mut Criterion) {
     // Build the prototype docs once; per-iter we `.clone()` so each
-    // iteration starts from the same span map state.
+    // iteration starts from the same spans.
     let yaml_doc = parse_yaml(K8S_YAML.as_bytes());
     let toml_doc = parse_toml(TOML_SRC.as_bytes());
 

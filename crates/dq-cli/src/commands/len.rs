@@ -14,7 +14,7 @@ use std::io::Write;
 
 use dq_core::{Pointer, Value};
 
-use super::io_helpers::{load_document_with_path, select_document};
+use super::io_helpers::{View, load_document_with_path};
 use crate::cli::{Cli, LenArgs};
 use crate::error::WrongType;
 use crate::output::Reporter;
@@ -39,10 +39,10 @@ pub fn run(
 ) -> anyhow::Result<()> {
     cli.ensure_no_write_flags()?;
     let (_fmt, doc) = load_document_with_path(&args.file, input_format, cli.template_mode())?;
-    let view = select_document(&doc, doc_arg, &args.file)?;
+    let view = View::of(&doc, doc_arg, &args.file)?;
     let pointer = Pointer::parse(&args.pointer).map_err(anyhow::Error::new)?;
-    let value = pointer.resolve(view.as_ref()).map_err(anyhow::Error::new)?;
-    let len: i64 = match value {
+    let value = view.outline_at(&pointer).map_err(anyhow::Error::new)?;
+    let len: i64 = match value.as_ref() {
         Value::Array(items) => items.len() as i64,
         Value::Map(map) => map.len() as i64,
         Value::String(s) => s.chars().count() as i64,

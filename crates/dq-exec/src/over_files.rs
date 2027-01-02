@@ -46,15 +46,18 @@ use dq_core::Value;
 use dq_transform::{JqEngine, JqError};
 use indexmap::IndexMap;
 
+use dq_core::Map;
+
 use crate::diagnostic::Diagnostic;
 use crate::error::{ExecError, Result};
 use crate::evaluator::{
     CompiledCheck, CompiledRule, JqCache, RuleError, RuleErrorStage, RuleReach, compile_or_cached,
-    is_truthy, pointer_position, run_on_document,
+    is_truthy, pointer_position,
 };
 use crate::exceptions::{ExceptionRun, ExceptionUse, SuppressedFinding};
 use crate::file_globs::FileGlobs;
 use crate::rule::{CollectSource, RuleMatch};
+use crate::rule_input::RuleInput;
 use crate::template;
 
 // ---------------------------------------------------------------------------
@@ -163,16 +166,18 @@ impl CompiledSource {
     fn read(
         &self,
         number: usize,
-        document: &Value,
+        document: &RuleInput<'_>,
     ) -> std::result::Result<Option<Vec<Value>>, (RuleErrorStage, JqError)> {
         if let Some(filter) = &self.filter {
-            let out = run_on_document(filter, document)
+            let out = document
+                .run(filter)
                 .map_err(|err| (RuleErrorStage::CollectFilter { number }, err))?;
             if !out.first().is_some_and(is_truthy) {
                 return Ok(None);
             }
         }
-        run_on_document(&self.jq, document)
+        document
+            .run(&self.jq)
             .map(Some)
             .map_err(|err| (RuleErrorStage::CollectJq { number }, err))
     }
@@ -421,7 +426,8 @@ impl FileFacts<'_> {
     /// The expressions that raised come back; their rules do not run, also
     /// when the caller goes on without them.
     #[must_use = "a rule that raised does not run, and the run must not pass"]
-    pub fn add_document(&mut self, ir: &dq_core::Ir<'_>) -> Vec<RuleError> {
+    pub fn add_document(&mut self, input: &RuleInput<'_>) -> Vec<RuleError> {
+        let ir = input.ir();
         self.set_text(ir.bytes());
         let mut errors = Vec::new();
         for (rule, gathered) in self.rules.iter().zip(&mut self.gathered) {
@@ -431,7 +437,7 @@ impl FileFacts<'_> {
                 if gathered.reach < RuleReach::NoDocument {
                     continue;
                 }
-                let reach = match source.read(index + 1, ir.value()) {
+                let reach = match source.read(index + 1, input) {
                     Ok(Some(values)) => {
                         gathered.facts.extend(values.into_iter().map(|value| {
                             let (line, col) = source
@@ -770,7 +776,7 @@ impl CollectRule<'_> {
     /// The input of `check.jq`: for each source the array of its facts.
     fn input(&self, slot: usize, files: &mut [(String, RunFile)]) -> (Value, FactLines) {
         let mut lines = FactLines::new();
-        let mut input = IndexMap::new();
+        let mut input = Map::new();
         for (index, source) in self.check.sources.iter().enumerate() {
             let mut items = Vec::new();
             for (at, (key, file)) in files.iter_mut().enumerate() {
@@ -778,7 +784,7 @@ impl CollectRule<'_> {
                     if let Some(width) = fact.width {
                         lines.insert((at, fact.line), width);
                     }
-                    items.push(Value::Map(IndexMap::from([
+                    items.push(Value::Map(Map::from([
                         ("file".to_owned(), Value::String(key.clone())),
                         ("dir".to_owned(), Value::String(dir_of(key).to_owned())),
                         ("line".to_owned(), Value::Int(fact.line.into())),
@@ -806,7 +812,11 @@ impl CollectRule<'_> {
         files: &[(String, RunFile)],
         lines: &FactLines,
     ) -> std::result::Result<Vec<(usize, u32, u32, Value)>, String> {
-        let out = run_on_document(&self.check.engine, input).map_err(|err| err.to_string())?;
+        let out = self
+            .check
+            .engine
+            .run_value(input)
+            .map_err(|err| err.to_string())?;
         out.into_iter()
             .map(|violation| {
                 let (at, line, col) = place_of(&violation, files, lines)?;
@@ -824,9 +834,7 @@ impl CollectRule<'_> {
             file: Some(file.name.clone()),
             line,
             col,
-            span: None,
             references: rule.references.clone(),
-            fix: None,
         }
     }
 
@@ -944,10 +952,10 @@ mod tests {
                 Ok(doc) => match doc.stream_documents() {
                     Some(parts) => {
                         for part in parts {
-                            errors.extend(file.add_document(&part.as_ir()));
+                            errors.extend(file.add_document(&RuleInput::new(part.as_ir())));
                         }
                     }
-                    None => errors.extend(file.add_document(&doc.as_ir())),
+                    None => errors.extend(file.add_document(&RuleInput::new(doc.as_ir()))),
                 },
                 Err(_) => file.mark_unparsed(),
             }
@@ -1342,7 +1350,7 @@ mod tests {
         assert!(doc.as_ir().bytes().is_empty(), "the reader keeps the text");
         let mut facts = evaluator.run_facts();
         let mut file = facts.file(Utf8Path::new(".gitignore"), "ignore-list");
-        assert_eq!(file.add_document(&doc.as_ir()), []);
+        assert_eq!(file.add_document(&RuleInput::new(doc.as_ir())), []);
         facts.add(file);
         assert_eq!(found(&facts.evaluate()[0]), [".gitignore:7:1 a"]);
     }

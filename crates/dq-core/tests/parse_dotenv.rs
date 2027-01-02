@@ -6,7 +6,6 @@
 //! and the writer's quoting policy.
 
 use dq_core::{Document, Format, Value};
-use indexmap::IndexMap;
 use pretty_assertions::assert_eq;
 
 fn dotenv() -> &'static dyn Format {
@@ -100,7 +99,7 @@ fn parse_skips_comments_and_blank_lines() {
 fn write_quotes_value_containing_whitespace_and_uses_double_quotes() {
     // Per design D4: values needing quotes use `"…"`, never `'…'`. Round-
     // trip is "value bytes preserve, but the rendered line is canonical".
-    let mut map = IndexMap::new();
+    let mut map = dq_core::Map::new();
     map.insert("M".to_string(), Value::String("a b".into()));
     let doc = Document::value_only(Value::Map(map), dq_core::FormatTag::DotEnv);
     let mut buf: Vec<u8> = Vec::new();

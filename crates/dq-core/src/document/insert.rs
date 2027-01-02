@@ -51,7 +51,7 @@ impl Document {
             });
         };
         let parent = Pointer::new(parent.to_vec());
-        let len = match parent.resolve(&self.value)? {
+        let len = match parent.resolve(self.value())? {
             Value::Array(items) => items.len(),
             other => {
                 return Err(Error::Path {
@@ -121,7 +121,7 @@ impl Document {
             other => other,
         };
         let parent_canonical = parent.as_canonical();
-        let len = match parent.resolve(&self.value) {
+        let len = match parent.resolve(self.value()) {
             Ok(Value::Array(items)) => items.len(),
             _ => return Err(cannot()),
         };
@@ -219,22 +219,27 @@ impl Document {
         // The edit alone first; in YAML with aliases, also under every
         // alias of an anchored node at or above the array, which shares
         // the new item — as `set_at` expects it.
-        let reads_back = |aliases: Option<&LayoutCache>| {
-            self.expected_after_edit(parent, aliases, &insert)
-                .is_some_and(|tree| first_difference(&tree, &fresh.value, "").is_none())
+        let reads_back = |doc: &mut Self, aliases: Option<&LayoutCache>| {
+            let tree = doc.take_value();
+            let fits = doc
+                .expected_after_edit(tree, parent, aliases, &insert)
+                .is_some_and(|tree| first_difference(&tree, fresh.value(), "").is_none());
+            if !fits {
+                doc.reread_value();
+            }
+            fits
         };
         let layout = LayoutCache::new();
-        let fits = reads_back(None)
+        let fits = reads_back(self, None)
             || (self.format == FormatTag::Yaml
                 && self.original_bytes.contains(&b'*')
-                && reads_back(Some(&layout)));
+                && reads_back(self, Some(&layout)));
         if !fits {
             return Err(());
         }
         self.original_bytes = bytes.into();
         self.value = fresh.value;
-        self.spans = fresh.spans;
-        self.provenance = fresh.provenance;
+        self.nodes = fresh.nodes;
         Ok(())
     }
 
@@ -292,20 +297,13 @@ impl Document {
         len: usize,
     ) -> Option<(usize, String)> {
         let bytes = &self.original_bytes;
-        let containers = crate::parsers::json::json_container_ranges(bytes).ok()?;
-        let brackets = match containers.get(parent) {
-            Some(range) => range.clone(),
-            None => self.spans.get(parent)?.value_range.clone(),
-        };
-        let items = (0..len)
-            .map(|k| {
-                let item = format!("{parent}/{k}");
-                containers
-                    .get(&item)
-                    .cloned()
-                    .or_else(|| Some(self.spans.get(&item)?.value_range.clone()))
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let array = self.nodes.find_canonical(parent, bytes)?;
+        let range = |id| self.nodes.node(id).range();
+        let items: Vec<_> = self.nodes.children(array).map(range).collect();
+        if items.len() != len {
+            return None;
+        }
+        let brackets = range(array);
         flow_item_insertion(bytes, brackets, &items, index)
     }
 
@@ -318,10 +316,9 @@ impl Document {
         let brackets = match inline.get(parent) {
             Some((range, _)) => Some(range.clone()),
             None => self
-                .spans
-                .get(parent)
+                .span_of(parent)
                 .filter(|_| len == 0)
-                .map(|span| span.value_range.clone()),
+                .map(|span| span.value_range),
         };
         if let Some(brackets) = brackets {
             let items = (0..len)
@@ -330,7 +327,7 @@ impl Document {
                     inline
                         .get(&item)
                         .map(|(range, _)| range.clone())
-                        .or_else(|| Some(self.spans.get(&item)?.value_range.clone()))
+                        .or_else(|| Some(self.span_of(&item)?.value_range))
                 })
                 .collect::<Option<Vec<_>>>();
             return TomlInsertion::Item(
@@ -583,7 +580,7 @@ mod tests {
 
     #[test]
     fn inserts_a_table_into_a_toml_array_of_tables() {
-        let mut table = indexmap::IndexMap::new();
+        let mut table = crate::Map::new();
         table.insert("y".to_owned(), Value::Int(2));
         let got = inserted("toml", "[[t]]\nx = 1\n", "/t/0", Value::Map(table)).unwrap();
         assert_eq!(got, "[[t]]\ny = 2\n[[t]]\nx = 1\n");

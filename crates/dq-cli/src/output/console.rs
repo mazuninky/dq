@@ -14,7 +14,9 @@
 use std::borrow::Cow;
 use std::io::Write;
 
-use super::{Reporter, diagnostic_path};
+use dq_exec::{Diagnostic, Severity};
+
+use super::{Findings, Reporter};
 
 /// Console reporter.
 ///
@@ -91,27 +93,28 @@ impl ConsoleReporter {
     /// `finding` as `PATH:LINE:COL: SEVERITY: MESSAGE [RULE]`, from the
     /// severity on when it is about no file. One line whatever its texts hold,
     /// for `grep` and for a CI that reads the log.
-    fn write_finding(self, finding: &serde_json::Value, w: &mut dyn Write) -> std::io::Result<()> {
-        let text = |key: &str| escape_control(finding[key].as_str().unwrap_or_default());
-        if let Some(path) = diagnostic_path(finding) {
-            let (line, col) = (&finding["line"], &finding["col"]);
+    fn write_finding(self, finding: &Diagnostic, w: &mut dyn Write) -> std::io::Result<()> {
+        let path = finding.file.as_ref().map(|path| path.as_str());
+        if let Some(path) = path.filter(|path| !path.is_empty()) {
+            let (line, col) = (finding.line, finding.col);
             write!(w, "{}:{line}:{col}: ", escape_control(path))?;
         }
-        let severity = text("severity");
-        match severity_color(&severity).filter(|_| self.use_color) {
-            Some(color) => write!(w, "{color}{severity}\x1b[0m")?,
-            None => w.write_all(severity.as_bytes())?,
+        let severity = finding.severity.as_str();
+        if self.use_color {
+            write!(w, "{}{severity}\x1b[0m", severity_color(finding.severity))?;
+        } else {
+            w.write_all(severity.as_bytes())?;
         }
-        writeln!(w, ": {} [{}]", text("message"), text("rule_id"))
+        let message = escape_control(&finding.message);
+        writeln!(w, ": {message} [{}]", escape_control(&finding.rule_id))
     }
 }
 
-fn severity_color(severity: &str) -> Option<&'static str> {
+fn severity_color(severity: Severity) -> &'static str {
     match severity {
-        "error" => Some("\x1b[31m"),
-        "warn" => Some("\x1b[33m"),
-        "info" => Some("\x1b[36m"),
-        _ => None,
+        Severity::Error => "\x1b[31m",
+        Severity::Warn => "\x1b[33m",
+        Severity::Info => "\x1b[36m",
     }
 }
 
@@ -123,19 +126,12 @@ impl Reporter for ConsoleReporter {
 
     /// A line per finding (`references` are left to the data formats), and one
     /// that says so when there is none.
-    fn report_findings(
-        &self,
-        envelope: &serde_json::Value,
-        nothing_checked: bool,
-        w: &mut dyn Write,
-    ) -> anyhow::Result<()> {
-        let findings = envelope["diagnostics"].as_array();
-        let findings = findings.map(Vec::as_slice).unwrap_or_default();
-        for finding in findings {
+    fn report_findings(&self, findings: Findings, w: &mut dyn Write) -> anyhow::Result<()> {
+        for finding in &findings.diagnostics {
             self.write_finding(finding, w)?;
         }
-        if findings.is_empty() {
-            let none = if nothing_checked {
+        if findings.diagnostics.is_empty() {
+            let none = if findings.nothing_checked {
                 "nothing checked"
             } else {
                 "no findings"
@@ -340,51 +336,66 @@ fn flow_string(s: &str) -> String {
 mod tests {
     use super::*;
 
-    fn findings(list: serde_json::Value, nothing_checked: bool, use_color: bool) -> String {
-        let envelope = serde_json::json!({ "diagnostics": list });
+    fn finding(file: Option<&str>, message: &str, severity: Severity, rule: &str) -> Diagnostic {
+        Diagnostic {
+            rule_id: rule.to_owned(),
+            severity,
+            message: message.to_owned(),
+            file: file.map(Into::into),
+            line: 12,
+            col: 5,
+            references: vec!["https://a".to_owned()],
+        }
+    }
+
+    fn findings(diagnostics: Vec<Diagnostic>, nothing_checked: bool, use_color: bool) -> String {
+        let findings = Findings {
+            diagnostics,
+            nothing_checked,
+            ..Findings::default()
+        };
         let mut out = Vec::new();
         ConsoleReporter::new(use_color)
-            .report_findings(&envelope, nothing_checked, &mut out)
+            .report_findings(findings, &mut out)
             .expect("report");
         String::from_utf8(out).expect("utf-8")
     }
 
     #[test]
     fn a_finding_is_a_line() {
-        let list = serde_json::json!([
-            { "path": "jobs/api.hcl", "line": 12, "col": 5, "message": "port 443 needs a reason",
-              "severity": "error", "rule_id": "org.no-low-ports", "references": ["https://a"] },
-            { "line": 1, "col": 1, "message": "no file", "severity": "warn", "rule_id": "b" },
-        ]);
+        let (api, text) = (Some("jobs/api.hcl"), "port 443 needs a reason");
+        let list = vec![
+            finding(api, text, Severity::Error, "org.no-low-ports"),
+            finding(None, "no file", Severity::Warn, "b"),
+            finding(Some(""), "a path of no letters", Severity::Info, "c"),
+        ];
         assert_eq!(
             findings(list.clone(), false, false),
             "jobs/api.hcl:12:5: error: port 443 needs a reason [org.no-low-ports]\n\
-             warn: no file [b]\n"
+             warn: no file [b]\ninfo: a path of no letters [c]\n"
         );
         assert_eq!(
             findings(list, false, true),
             "jobs/api.hcl:12:5: \x1b[31merror\x1b[0m: port 443 needs a reason \
-             [org.no-low-ports]\n\x1b[33mwarn\x1b[0m: no file [b]\n"
+             [org.no-low-ports]\n\x1b[33mwarn\x1b[0m: no file [b]\n\
+             \x1b[36minfo\x1b[0m: a path of no letters [c]\n"
         );
     }
 
     #[test]
     fn a_finding_stays_on_its_line_whatever_it_holds() {
-        let list = serde_json::json!([
-            { "path": "a\nb", "line": 1, "col": 2, "message": "x\r\ny\u{2028}\u{61c}\u{1b}[2Kz",
-              "severity": "info", "rule_id": "r\n1" },
-        ]);
+        let message = "x\r\ny\u{2028}\u{61c}\u{1b}[2Kz";
+        let list = vec![finding(Some("a\nb"), message, Severity::Info, "r\n1")];
         assert_eq!(
             findings(list, false, false),
-            "a\\x0ab:1:2: info: x\\x0d\\x0ay\\u2028\\u061c\\x1b[2Kz [r\\x0a1]\n"
+            "a\\x0ab:12:5: info: x\\x0d\\x0ay\\u2028\\u061c\\x1b[2Kz [r\\x0a1]\n"
         );
     }
 
     #[test]
     fn no_finding_is_said_in_words() {
-        let none = serde_json::json!([]);
-        assert_eq!(findings(none.clone(), false, true), "no findings\n");
-        assert_eq!(findings(none, true, true), "nothing checked\n");
+        assert_eq!(findings(Vec::new(), false, true), "no findings\n");
+        assert_eq!(findings(Vec::new(), true, true), "nothing checked\n");
     }
 
     #[test]
@@ -400,7 +411,7 @@ mod tests {
 
     #[test]
     fn report_value_spells_non_finite_floats_the_yaml_way() {
-        let mut map = indexmap::IndexMap::new();
+        let mut map = dq_core::Map::new();
         map.insert("t".to_owned(), dq_core::Value::BigFloat("+inf".to_owned()));
         map.insert("y".to_owned(), dq_core::Value::BigFloat(".NaN".to_owned()));
         let value = dq_core::Value::Array(vec![

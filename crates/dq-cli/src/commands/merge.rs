@@ -274,15 +274,9 @@ mod tests {
     #[test]
     fn merge_null_removes_existing_key() {
         // RFC 7396 §1: null in the patch removes the addressed key. We only
-        // exercise the *remove* arm here because adding a brand-new sibling
-        // key would require mkdir-p, which the M2 textual-edit substrate
-        // does not yet support — `Document::set_at` returns
-        // `Path { kind: MissingKey }` for any pointer not already in
-        // `SpanMap`. The spec's "null removes one key, sets a sibling" case
-        // is covered end-to-end at the engine level in
-        // `dq-core::transform::merge::tests::apply_merge_null_removes_existing_key`;
-        // CLI coverage of the new-key-creation arm lands once the
-        // textual-edit pipeline gains mkdir-p (M3 §later or M4).
+        // exercise the *remove* arm here; the mixed case is covered at the
+        // engine level in
+        // `dq-core::transform::merge::tests::apply_merge_null_removes_existing_key`.
         let src = "metadata:\n  annotations:\n    old: \"x\"\n    keep: \"y\"\n";
         let tmp = write_yaml(src);
         let path = temp_path(&tmp);

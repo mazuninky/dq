@@ -12,12 +12,13 @@ use camino::Utf8Path;
 use dq_transform::{JqEngine, JqError};
 use globset::GlobMatcher;
 
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, Severity};
 use crate::error::{ExecError, Result};
 use crate::evaluator::{
     CompiledRule, JqCache, RuleError, RuleErrorStage, compile_or_cached, is_truthy,
 };
 use crate::file_globs::{compile_glob, without_current_dir};
+use crate::finding_limit::{Finding, FindingLimit, MORE};
 use crate::rule::{Rule, RuleException};
 
 /// A finding an `except` entry of its rule covers.
@@ -113,11 +114,15 @@ fn in_where_of(err: ExecError, number: usize) -> ExecError {
     }
 }
 
-/// The `except` entries of one rule on one document.
+/// One top-level rule on one document: its `except` entries, and how many more
+/// findings it may have. They are for the rules nested in it too.
 pub(crate) struct ExceptionRun<'r> {
     rule: &'r CompiledRule,
     uses: Vec<ExceptionUse>,
     partial: bool,
+    /// What counts the findings in the file, those before this document
+    /// included; `None` for no limit.
+    limit: Option<&'r mut FindingLimit>,
 }
 
 impl<'r> ExceptionRun<'r> {
@@ -139,6 +144,31 @@ impl<'r> ExceptionRun<'r> {
             rule,
             uses,
             partial: false,
+            limit: None,
+        }
+    }
+
+    /// Show no more findings than `limit` has room for.
+    pub(crate) fn with_limit(mut self, limit: Option<&'r mut FindingLimit>) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Count a finding of `severity`, which no entry covers.
+    pub(crate) fn count(&mut self, severity: Severity) -> Finding {
+        match &mut self.limit {
+            Some(limit) => limit.count(severity),
+            None => Finding::Shown,
+        }
+    }
+
+    /// What to report for a [`Finding::More`]: [`MORE`], of the rule, at the
+    /// place of the finding it is the first to leave out.
+    pub(crate) fn more_from(&self, left_out: Diagnostic) -> Diagnostic {
+        Diagnostic {
+            rule_id: self.rule.rule.id.clone(),
+            message: MORE.to_owned(),
+            ..left_out
         }
     }
 
@@ -221,7 +251,10 @@ mod tests {
 
     fn evaluate(evaluator: &Evaluator, path: &str, yaml: &str) -> Evaluation {
         let doc = dq_core::parse_yaml_with_spans(yaml.as_bytes()).expect("yaml");
-        evaluator.evaluate_reporting(Utf8Path::new(path), &doc.as_ir(), "yaml")
+        let input = crate::RuleInput::new(doc.as_ir());
+        evaluator
+            .file(Utf8Path::new(path), "yaml", false)
+            .document(&input)
     }
 
     /// `message` of each diagnostic, and `message: reason` of each suppressed.
@@ -318,7 +351,12 @@ mod tests {
     fn a_document_of_no_file_meets_no_entry_with_a_path() {
         let eval = evaluator("[{path: '**', reason: path}, {where: '.n == 1', reason: value}]");
         let doc = dq_core::parse_yaml_with_spans(ITEMS.as_bytes()).expect("yaml");
-        let evaluation = eval.evaluate_unnamed(Utf8Path::new("f.yaml"), &doc.as_ir(), "yaml");
+        let evaluation = eval.evaluate_case(
+            Utf8Path::new("f.yaml"),
+            None,
+            &crate::RuleInput::new(doc.as_ir()),
+            "yaml",
+        );
         assert_eq!(
             found(&evaluation),
             (vec!["a", "b"], vec!["1: value".to_owned()])

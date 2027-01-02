@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
-use indexmap::IndexMap;
+use crate::Map;
 use saphyr_parser::{Event, Parser as YamlParser, ScalarStyle, Span, StrInput, Tag};
 use serde_norway::Value as YamlValue;
 
@@ -813,7 +813,7 @@ impl<'t> Walk<'t> {
 
     /// The map of `entries`, failing on a key that repeats an earlier one.
     fn mapping(&mut self, entries: Vec<Entry>, path: &Path<'_>) -> Step<Value> {
-        let mut out: IndexMap<String, Value> = IndexMap::with_capacity(entries.len());
+        let mut out: Map = Map::with_capacity(entries.len());
         // How each key is named in a message: a number as written
         // (`0.10`, not the `0.1` it reads as), any other as `out` holds it.
         let mut names: Vec<(KeyKind, Option<String>)> = Vec::with_capacity(entries.len());

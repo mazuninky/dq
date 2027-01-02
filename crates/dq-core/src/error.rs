@@ -77,9 +77,10 @@ pub enum Error {
     Parse {
         /// File path, if known. `None` when reading from stdin.
         file: Option<Utf8PathBuf>,
-        /// 1-based line; 0 for an error that has no place in the file — a
-        /// jq expression that does not compile, whose `col` and `span` are
-        /// offsets in the expression. [`Error::place`] tells them apart.
+        /// 1-based line; 0 for an error that has no place in the file — the
+        /// file as a whole is too large, or a jq expression does not compile,
+        /// whose `col` and `span` are offsets in the expression.
+        /// [`Error::place`] tells them apart.
         line: u32,
         /// 1-based column, in bytes; a leading byte order mark is not
         /// counted.
@@ -394,6 +395,19 @@ impl Error {
             col,
             span: start..end,
             snippet: String::from_utf8_lossy(&bytes[text]).into_owned(),
+            message: message.into(),
+        }
+    }
+
+    /// An [`Error::Parse`] about a source as a whole, with no file and no
+    /// [`Error::place`].
+    pub(crate) fn parse_without_place(message: impl Into<String>) -> Self {
+        Self::Parse {
+            file: None,
+            line: 0,
+            col: 0,
+            span: 0..0,
+            snippet: String::new(),
             message: message.into(),
         }
     }

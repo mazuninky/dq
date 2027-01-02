@@ -9,10 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Sibling crate: dq-core provides the IR types (`Ir`, `OwnedIr`, `FormatTag`,
-# `ProvenanceMap`, `Provenance`, `SyntheticReason`) and the `Value`/`Pointer`
-# domain types the IR-aware variants of the value adapter (`ir_to_val`,
-# `val_to_owned_ir`) operate on. These are always-on types in dq-core, so the
+# Sibling crate: dq-core provides the IR types (`Ir`, `OwnedIr`,
+# `FormatTag`) and the `Document`/`Value`/`Pointer` domain types the
+# IR-aware variants of the value adapter (`ir_to_val`, `val_to_owned_ir`)
+# operate on. These are always-on types in dq-core, so the
 # dependency is unconditional rather than gated behind `embedded-jq`.
 dq-core = { path = "../dq-core" }
 

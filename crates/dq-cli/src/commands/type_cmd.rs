@@ -9,7 +9,7 @@ use std::io::Write;
 
 use dq_core::Pointer;
 
-use super::io_helpers::{load_document_with_path, select_document};
+use super::io_helpers::{View, load_document_with_path};
 use crate::cli::{Cli, TypeArgs};
 use crate::output::Reporter;
 
@@ -31,9 +31,9 @@ pub fn run(
 ) -> anyhow::Result<()> {
     cli.ensure_no_write_flags()?;
     let (_fmt, doc) = load_document_with_path(&args.file, input_format, cli.template_mode())?;
-    let view = select_document(&doc, doc_arg, &args.file)?;
+    let view = View::of(&doc, doc_arg, &args.file)?;
     let pointer = Pointer::parse(&args.pointer).map_err(anyhow::Error::new)?;
-    let value = pointer.resolve(view.as_ref()).map_err(anyhow::Error::new)?;
+    let value = view.outline_at(&pointer).map_err(anyhow::Error::new)?;
     let json = serde_json::Value::String(value.type_name().to_owned());
     reporter.report(&json, out)?;
     Ok(())

@@ -52,7 +52,7 @@ Dependencies point downwards only:
 
 | Crate | Role |
 |---|---|
-| `dq-core` | The data layer. `Document` and `Value`, the `Format` trait and every parser and writer, JSON Pointer, the span map and textual-edit machinery, the IR with provenance, `EditScript`, RFC 6902 / 7396 / diff engines, atomic writes, the template guard. No dependency on any other dq crate. |
+| `dq-core` | The data layer. `Document` and `Value`, the `Format` trait and every parser and writer, JSON Pointer, the node table and textual-edit machinery, the IR, `EditScript`, RFC 6902 / 7396 / diff engines, atomic writes, the template guard. No dependency on any other dq crate. |
 | `dq-transform` | The embedded jq engine (jaq) and the value adapters between dq values and jq values, behind the default `embedded-jq` feature. |
 | `dq-exec` | The lint runtime: rule schema, rule loading, the evaluator (format/glob/filter match, check, diagnostics), JSON Schema and composite checks, the fixer, the fixture test runner. |
 | `dq-lint` | The `@std` rule library as data: rule YAML, fixtures and schema sidecars embedded with `include_str!`. No runtime code of note. |
@@ -66,14 +66,14 @@ workspace).
 
 1. **Detect and parse.** The CLI picks a `Format` (by `-F`, extension or file
    name) and parses the bytes into a `Document`: a `Value` tree with source
-   key order and exact numbers. YAML, JSON and TOML parse in a write-aware
-   mode that also records a span map — pointer → byte range — over the
-   original bytes; YAML streams keep every document.
+   key order and exact numbers, and a flat table that says where each node
+   stands in the bytes. For JSON the table comes first and the tree is made
+   only when something asks for it. YAML streams keep every document.
 2. **Read.** Read commands navigate the `Value` with a pointer, JSONPath or a
    jq program and hand the result to a reporter.
 3. **Write — two paths.**
    - *Textual edit* (`set`, `del`, `patch`, `merge`, rule `fix.ops`, plugin
-     fixes): splice only the bytes of the changed node using the span map,
+     fixes): splice only the bytes of the changed node using its position,
      then re-read the result to prove it reads back as exactly the requested
      change. This is how comments survive. YAML, JSON and TOML only.
    - *Re-emit* (`convert`, `fmt`, `set --jq`, rule `fix.jq`): write the whole
@@ -82,9 +82,9 @@ workspace).
 
    Either way the file is replaced atomically (temp file in the same
    directory, then rename).
-4. **Lint.** The document's `Ir` view (value + provenance + source bytes) goes
+4. **Lint.** The document's `Ir` view (value and positions) goes
    to the evaluator, which runs every matching rule and maps findings back to
-   `line:col` through provenance. Fixes come back as edit scripts or whole
+   `line:col` through the node table. Fixes come back as edit scripts or whole
    values and go through the write paths above.
 
 ## The binary's conventions
@@ -101,7 +101,8 @@ Kept on purpose; see [reference/cli.md](reference/cli.md#how-the-binary-is-built
 - Paths are `camino::Utf8PathBuf`; colour is decided once and passed down as a
   parameter.
 - Release builds use `lto`, one codegen unit and `strip`, for a small single
-  binary.
+  binary. Its allocator is mimalloc: a parsed document is many small
+  allocations. The library crates choose none.
 
 ## Extending dq
 

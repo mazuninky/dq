@@ -107,19 +107,17 @@ fn rule_catalog(err: &dq_core::Error) -> serde_json::Value {
 /// JSON-output tests still observe them.
 fn render_parse_error_diagnostics(err: &dq_core::Error, file: &Utf8Path) -> serde_json::Value {
     let mut diagnostic = if let dq_core::Error::Parse {
-        line,
-        col,
-        snippet,
-        message,
-        ..
+        snippet, message, ..
     } = err
     {
+        // An error about the whole file stands on its first line.
+        let (line, col) = err.place().unwrap_or((1, 1));
         serde_json::json!({
             "kind": "parse",
             "file": file.as_str(),
             "path": file.as_str(),
-            "line": *line,
-            "col": *col,
+            "line": line,
+            "col": col,
             "severity": "error",
             "message": message,
             "snippet": snippet,

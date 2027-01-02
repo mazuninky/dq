@@ -8,12 +8,8 @@
 //! engine is the second producer and re-uses the field names verbatim so
 //! the two producers stay in sync.
 
-use std::ops::Range;
-
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
-
-use crate::rule::RuleFix;
 
 /// Severity classification for a [`Diagnostic`].
 ///
@@ -44,6 +40,12 @@ impl Severity {
             Self::Info => "info",
         }
     }
+
+    /// Whether it is more severe than `other`.
+    pub(crate) fn is_worse_than(self, other: Self) -> bool {
+        // The variants are declared from the most severe on.
+        (self as u8) < (other as u8)
+    }
 }
 
 /// One violation report emitted by an evaluator run.
@@ -71,14 +73,8 @@ pub struct Diagnostic {
     pub line: u32,
     /// 1-based column. Same non-clamping policy as `line`.
     pub col: u32,
-    /// Byte range of the offending construct, when the parser tracks it.
-    pub span: Option<Range<usize>>,
     /// External references for `dq explain` (URLs, RFC numbers, etc.).
     pub references: Vec<String>,
-    /// Optional fix payload — the rule's typed [`RuleFix`] when present.
-    /// `dq fix` consumes this through [`crate::Fixer`]; the lint reporters
-    /// do not currently render it (see `dq fix` for autofix execution).
-    pub fix: Option<RuleFix>,
 }
 
 impl Diagnostic {
@@ -151,9 +147,7 @@ mod tests {
             file: Some(Utf8PathBuf::from("deploy.yaml")),
             line: 12,
             col: 7,
-            span: Some(0..32),
             references: vec!["https://kubernetes.io/docs/concepts/containers/images/".to_owned()],
-            fix: None,
         }
     }
 

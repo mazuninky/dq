@@ -56,7 +56,7 @@ pub fn run(
     reporter: &dyn Reporter,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    cli.ensure_no_write_flags()?;
+    cli.ensure_no_write_flags_except_parallel()?;
     let selection = match &args.changed {
         Some(base) => Selection::Changed(base),
         None if args.staged => Selection::Staged,

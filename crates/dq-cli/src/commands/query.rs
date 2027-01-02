@@ -22,10 +22,12 @@
 //!    in JSON / JSONL output.
 
 use std::io::Write;
+use std::mem::ManuallyDrop;
 
 use camino::Utf8Path;
+use dq_transform::JqInput;
 
-use super::io_helpers::{load_document_with_path, select_document};
+use super::io_helpers::{View, load_document_with_path};
 use crate::cli::{Cli, QueryArgs};
 use crate::output::Reporter;
 
@@ -56,7 +58,7 @@ pub fn run(
     cli.ensure_no_write_flags()?;
 
     let (_fmt, doc) = load_document_with_path(&args.file, input_format, cli.template_mode())?;
-    let view = select_document(&doc, doc_arg, &args.file)?;
+    let view = View::of(&doc, doc_arg, &args.file)?;
     // Compile errors → dq_core::Error::Parse → exit 3 (PARSE_ERROR).
     let engine = dq_transform::JqEngine::compile(&args.expression)
         .map_err(|e| anyhow::Error::new(jq_compile_to_parse(e, &args.file, &args.expression)))?;
@@ -65,9 +67,16 @@ pub fn run(
     // (GENERIC). The file parsed and the expression compiled — only the
     // evaluation against this specific input failed, which doesn't fit any
     // of the structured exit-code categories.
-    let outputs = engine
-        .run_value(&view)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let outputs = match view {
+        View::Whole(doc) => {
+            // Freeing a large one takes a tenth of the run, and the process
+            // ends with this command.
+            let input = ManuallyDrop::new(JqInput::of(&doc.as_ir()));
+            engine.run_input(&input)
+        }
+        View::Part(value) => engine.run_value(&value),
+    }
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     reporter.report_results(outputs, out)?;
     Ok(())

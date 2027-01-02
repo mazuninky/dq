@@ -47,7 +47,7 @@ pub fn run(
     reporter: &dyn Reporter,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    cli.ensure_no_write_flags()?;
+    cli.ensure_no_write_flags_except_parallel()?;
 
     if args.rule.is_none() && args.inline.is_none() {
         return Err(anyhow::Error::new(InvalidInput::new(

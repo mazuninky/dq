@@ -1,13 +1,13 @@
 //! Document model: the in-memory shape parsers produce and writers consume.
 //!
-//! In M1 the model carried only a `Value` tree (key order via `IndexMap`,
+//! In M1 the model carried only a `Value` tree (key order via [`Map`],
 //! big-int / big-float as textual literals). M2 extends it with the metadata
 //! that the textual-edit write path needs:
 //!
 //! - `original_bytes` — the unchanged source bytes parsers receive. Write
 //!   operations splice into this buffer; read operations never touch it.
-//! - `spans` — a [`SpanMap`] mapping canonical RFC 6901 pointers to the
-//!   byte ranges and surrounding context required to render a replacement.
+//! - `nodes` — the [`NodeTable`]: for every node the byte range and the
+//!   surrounding context required to render a replacement.
 //! - `format` — a [`FormatTag`] so the renderer factory can pick the right
 //!   per-format `ScalarRenderer` / `InsertionRenderer` without holding a
 //!   `&dyn Format`.
@@ -22,28 +22,33 @@
 //! (single only) and [`Document::values`] (multi only).
 
 mod insert;
+pub(crate) mod nodes;
 mod number;
 mod read_back;
 pub(crate) mod source;
 pub mod spans;
 mod stream;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 
-use indexmap::IndexMap;
+use crate::Map;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 
 use crate::Result;
 use crate::error::{Error, PathErrorKind};
-use crate::ir::{Ir, Provenance, ProvenanceMap};
+use crate::ir::{Ir, Source};
+use crate::parsers::json_read::{self, FromJson};
 use crate::pointer::{Pointer, Segment};
 use crate::textual_edit::{insertion_renderer_for_format, renderer_for_format};
+use nodes::{NodeId, NodeTable};
 use source::SourceBytes;
 
 pub(crate) use number::{DecimalParts, float_literal_value, may_exceed_f64};
 pub use number::{plain_float, shortest_float};
-pub use spans::{SpanContext, SpanMap, SpanRecomputeDelta, ValueSpan, apply_delta};
+pub use spans::{SpanContext, SpanMap, ValueSpan};
 
 /// A single value node within a parsed document.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,7 +70,7 @@ pub enum Value {
     /// Sequence of values.
     Array(Vec<Value>),
     /// Mapping from string key to value, preserving insertion order.
-    Map(IndexMap<String, Value>),
+    Map(Map),
 }
 
 /// Stable format tag carried by every [`Document`].
@@ -213,11 +218,16 @@ pub enum FrontmatterKind {
 /// [`Document::single`] / [`Document::multi`] / [`Document::value_only`] to
 /// build instances; pattern-matching on internals is intentionally not part
 /// of the public API.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Document {
-    value: Value,
+    /// The tree; shared with the copy an edit keeps to go back to, as
+    /// `nodes` is. That of JSON is made from `nodes` when it is first asked
+    /// for ([`Document::tree`]): who reads one value makes no other.
+    value: OnceLock<Arc<Value>>,
     original_bytes: SourceBytes,
-    spans: SpanMap,
+    /// Where the nodes of the tree stand in the bytes; empty for a format
+    /// whose reader records no positions (see [`Document::as_ir`]).
+    nodes: Arc<NodeTable>,
     format: FormatTag,
     multi_doc: bool,
     /// Body bytes carried alongside a parsed frontmatter header (Markdown).
@@ -227,29 +237,9 @@ pub struct Document {
     /// `Format::write` can re-serialise through the right writer and then
     /// concatenate the body bytes verbatim.
     frontmatter_payload: Option<FrontmatterPayload>,
-    /// Provenance side-channel paired with `spans`.
-    ///
-    /// One [`Provenance::Original`] entry per pointer in `spans`, sharing
-    /// the same canonical RFC 6901 keys. Empty for read-only formats whose
-    /// parsers do not record byte ranges (jsonl, ini, dotenv, csv, tsv,
-    /// ignore-list, markdown body) — see [`Document::as_ir`] for how
-    /// this surfaces to callers. The read-only Markdown and Dockerfile
-    /// parsers supply theirs through
-    /// [`Document::with_value_bytes_and_provenance`] with no `spans`; the
-    /// HCL parser, through [`Document::with_provenance`], with none either.
-    ///
-    /// Eagerly built in the [`Document::with_spans`] constructor (Phase 1
-    /// `add-ir-foundation`): the cost is one ordered iteration over an
-    /// already-allocated [`SpanMap`], paid at parse time, so the public
-    /// [`Document::as_ir`] view is strictly zero-copy at call time. The
-    /// alternative — lazy [`std::sync::OnceLock`] materialisation — would
-    /// have required hand-rolled `Clone` / `PartialEq` impls for
-    /// `Document` to ignore the cache; the eager path keeps the existing
-    /// derives intact for a fixed parse-time hashmap iteration.
-    provenance: ProvenanceMap,
     /// Whether a write-aware parser built this document, so the textual
     /// edits apply to it. Not the same as having bytes: an empty YAML file
-    /// parsed write-aware has neither bytes nor spans.
+    /// parsed write-aware has no bytes.
     write_aware: bool,
     /// What the reader of a format with no textual edits saw of the file
     /// beyond its value tree, for its writer to write back: see [`Layout`].
@@ -276,13 +266,13 @@ struct RewriteState {
 #[derive(Debug, Clone, PartialEq)]
 struct PendingRewrite {
     /// The tree before them.
-    value: Value,
+    value: Arc<Value>,
     /// The layout before them.
     layout: Layout,
     /// Where the values of that tree are in the bytes, which stay as they
     /// are until the edits are written. The document has none meanwhile:
     /// a pointer into the edited tree may name another value.
-    provenance: ProvenanceMap,
+    nodes: Arc<NodeTable>,
     /// Whether one of them replaced or removed an HCL expression: the file
     /// is then written even when the tree reads as it did.
     replaces_expression: bool,
@@ -722,7 +712,7 @@ impl Value {
     /// `arbitrary_precision` feature keeps the original literal verbatim) so
     /// 22-digit integers survive as [`Value::BigInt`] and round-trip
     /// byte-for-byte. Object key insertion order is preserved via
-    /// [`indexmap::IndexMap`].
+    /// [`Map`].
     #[must_use]
     pub fn from_serde_json(v: &serde_json::Value) -> Self {
         match v {
@@ -734,7 +724,7 @@ impl Value {
                 Self::Array(items.iter().map(Self::from_serde_json).collect())
             }
             serde_json::Value::Object(map) => {
-                let mut out = IndexMap::with_capacity(map.len());
+                let mut out = Map::with_capacity(map.len());
                 for (k, child) in map {
                     out.insert(k.clone(), Self::from_serde_json(child));
                 }
@@ -758,23 +748,31 @@ fn serde_json_number_to_value(n: &serde_json::Number) -> Value {
 impl Document {
     /// Build a single-document, read-only `Document` carrying just a [`Value`].
     ///
-    /// `original_bytes` is empty and `spans` is empty — write operations
-    /// will return [`Error::WriteUnavailable`] until the document is
-    /// re-parsed via a write-aware parser. This constructor is the M1
-    /// shape: read-pat parsers (`Json`, `Yaml`, `Toml`, `Jsonl`) all use it.
+    /// Write operations will return [`Error::WriteUnavailable`] until the
+    /// document is re-parsed via a write-aware parser.
     #[must_use]
     pub fn value_only(value: Value, format: FormatTag) -> Self {
         Self {
-            value,
+            value: Arc::new(value).into(),
             original_bytes: SourceBytes::default(),
-            spans: SpanMap::new(),
+            nodes: Arc::default(),
             format,
             multi_doc: false,
             frontmatter_payload: None,
-            provenance: ProvenanceMap::new(),
             write_aware: false,
             layout: Layout::None,
             rewrite: RewriteState::default(),
+        }
+    }
+
+    /// The tree of this document without its source, so a writer that would
+    /// copy the source writes the tree. Shared, not copied.
+    #[must_use]
+    pub fn without_source(&self) -> Self {
+        Self {
+            value: Arc::clone(self.tree()).into(),
+            multi_doc: self.multi_doc,
+            ..Self::value_only(Value::Null, self.format)
         }
     }
 
@@ -789,117 +787,31 @@ impl Document {
     #[must_use]
     pub fn multi_value_only(values: Vec<Value>, format: FormatTag) -> Self {
         Self {
-            value: Value::Array(values),
-            original_bytes: SourceBytes::default(),
-            spans: SpanMap::new(),
-            format,
             multi_doc: true,
-            frontmatter_payload: None,
-            provenance: ProvenanceMap::new(),
-            write_aware: false,
-            layout: Layout::None,
-            rewrite: RewriteState::default(),
+            ..Self::value_only(Value::Array(values), format)
         }
     }
 
-    /// Build a write-aware `Document` carrying spans and the original source.
-    ///
-    /// Used by Section 3+ parsers once the saphyr-parser-based YAML span
-    /// builder, the JSON span builder, and the TOML `toml_edit` adapter
-    /// land. `original_bytes` is the byte slice the parser received, copied
-    /// in. `spans` maps canonical pointer strings to [`ValueSpan`]s.
+    /// The JSON document in `original_bytes`, whose nodes are `nodes`.
+    pub(crate) fn json(original_bytes: Vec<u8>, nodes: NodeTable) -> Self {
+        Self {
+            value: OnceLock::new(),
+            ..Self::with_nodes(Value::Null, original_bytes, nodes, FormatTag::Json)
+        }
+    }
+
+    /// A document that can be edited: `value`, read from `original_bytes`,
+    /// where its nodes stand as `nodes` says.
     #[must_use]
-    pub fn with_spans(
+    pub fn with_nodes(
         value: Value,
         original_bytes: Vec<u8>,
-        spans: SpanMap,
+        nodes: NodeTable,
         format: FormatTag,
     ) -> Self {
-        let provenance = provenance_from_spans(&spans);
         Self {
-            value,
-            original_bytes: original_bytes.into(),
-            spans,
-            format,
-            multi_doc: false,
-            frontmatter_payload: None,
-            provenance,
             write_aware: true,
-            layout: Layout::None,
-            rewrite: RewriteState::default(),
-        }
-    }
-
-    /// Build a `Document` from an explicit provenance map alongside the value
-    /// tree, source bytes, and spans.
-    ///
-    /// This is the constructor parsers use when they need to populate
-    /// fields on `Provenance::Original` that the default
-    /// [`Document::with_spans`] path does not surface — most importantly
-    /// `inline_offset` for YAML block scalars and markdown fenced code
-    /// blocks (Phase 2 of `add-validation-and-extended-formats`). Callers
-    /// are expected to derive `provenance` from `spans` (one entry per
-    /// canonical pointer) and then enrich the entries that need
-    /// inline-offset metadata.
-    ///
-    /// `spans` and `provenance` SHOULD share the same key set — the IR
-    /// `as_ir()` path looks them up by the same canonical string and a
-    /// divergence would surface as inconsistent `span_for` /
-    /// `inline_offset_for` results. Tests in `tests/ir_yaml_provenance.rs`
-    /// pin the cross-channel agreement.
-    #[must_use]
-    pub fn with_spans_and_provenance(
-        value: Value,
-        original_bytes: Vec<u8>,
-        spans: SpanMap,
-        format: FormatTag,
-        provenance: ProvenanceMap,
-    ) -> Self {
-        Self {
-            value,
-            original_bytes: original_bytes.into(),
-            spans,
-            format,
-            multi_doc: false,
-            frontmatter_payload: None,
-            provenance,
-            write_aware: true,
-            layout: Layout::None,
-            rewrite: RewriteState::default(),
-        }
-    }
-
-    /// Build a read-only `Document` whose provenance map is supplied
-    /// externally, without a span map.
-    ///
-    /// Used by parsers that record `Provenance::Original` entries (with
-    /// `span: None` and an `inline_offset`) but cannot produce a write-pat
-    /// `SpanMap` for their format — the markdown parser (Phase 2 of
-    /// `add-validation-and-extended-formats`) is the first such caller.
-    /// The resulting document still has `original_bytes` populated for
-    /// round-trip detection in `Format::write`.
-    ///
-    /// The Dockerfile parser records `span: Some(_)` entries here: the
-    /// spans let [`crate::ir::Ir::line_col_for`] place a diagnostic, and with no
-    /// `SpanMap` and `write_aware` false the document stays read-only.
-    #[must_use]
-    pub fn with_value_bytes_and_provenance(
-        value: Value,
-        original_bytes: Vec<u8>,
-        format: FormatTag,
-        provenance: ProvenanceMap,
-    ) -> Self {
-        Self {
-            value,
-            original_bytes: original_bytes.into(),
-            spans: SpanMap::new(),
-            format,
-            multi_doc: false,
-            frontmatter_payload: None,
-            provenance,
-            write_aware: false,
-            layout: Layout::None,
-            rewrite: RewriteState::default(),
+            ..Self::value_only(value, format).with_source(original_bytes, nodes)
         }
     }
 
@@ -909,21 +821,13 @@ impl Document {
     #[must_use]
     pub fn frontmatter(value: Value, body: Vec<u8>, kind: FrontmatterKind) -> Self {
         Self {
-            value,
-            original_bytes: SourceBytes::default(),
-            spans: SpanMap::new(),
-            format: FormatTag::Frontmatter,
-            multi_doc: false,
             frontmatter_payload: Some(FrontmatterPayload {
                 kind,
                 body,
                 bom: false,
                 header: true,
             }),
-            provenance: ProvenanceMap::new(),
-            write_aware: false,
-            layout: Layout::None,
-            rewrite: RewriteState::default(),
+            ..Self::value_only(value, FormatTag::Frontmatter)
         }
     }
 
@@ -934,7 +838,7 @@ impl Document {
     /// between the two.
     #[must_use]
     pub fn frontmatter_absent(body: Vec<u8>, bom: bool) -> Self {
-        let mut doc = Self::frontmatter(Value::Map(IndexMap::new()), body, FrontmatterKind::Yaml);
+        let mut doc = Self::frontmatter(Value::Map(Map::new()), body, FrontmatterKind::Yaml);
         if let Some(payload) = doc.frontmatter_payload.as_mut() {
             payload.header = false;
             payload.bom = bom;
@@ -987,14 +891,73 @@ impl Document {
     /// [`Document::values`] or [`Document::is_multi`].
     #[must_use]
     pub fn value(&self) -> &Value {
-        &self.value
+        self.tree()
+    }
+
+    fn tree(&self) -> &Arc<Value> {
+        self.value.get_or_init(|| {
+            Arc::new(json_read::value_of(
+                &self.nodes,
+                json_read::ROOT,
+                &self.original_bytes,
+            ))
+        })
+    }
+
+    /// The value at `pointer`. Of a JSON document nothing else is made.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Path`] when `pointer` names nothing.
+    pub fn value_at(&self, pointer: &Pointer) -> Result<Cow<'_, Value>> {
+        self.resolve(pointer, json_read::value_of)
+    }
+
+    /// The value at `pointer`, in which a container may hold `null` for
+    /// each of its members: enough to tell its type, its keys and how many
+    /// they are.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Path`] when `pointer` names nothing.
+    pub fn outline_at(&self, pointer: &Pointer) -> Result<Cow<'_, Value>> {
+        self.resolve(pointer, json_read::outline_of)
+    }
+
+    fn resolve(
+        &self,
+        pointer: &Pointer,
+        make: impl Fn(&NodeTable, NodeId, &[u8]) -> Value,
+    ) -> Result<Cow<'_, Value>> {
+        if self.value.get().is_none()
+            && let Some(id) = self
+                .nodes
+                .find(json_read::ROOT, pointer, &self.original_bytes)
+        {
+            return Ok(Cow::Owned(make(&self.nodes, id, &self.original_bytes)));
+        }
+        pointer.resolve(self.value()).map(Cow::Borrowed)
+    }
+
+    /// See [`Ir::read_as`].
+    pub(crate) fn read_as<T: FromJson>(&self) -> Option<T> {
+        if self.value.get().is_some() {
+            return None;
+        }
+        Some(json_read::value_of(
+            &self.nodes,
+            json_read::ROOT,
+            &self.original_bytes,
+        ))
     }
 
     /// Borrow the underlying value mutably. Used by the write path when
     /// applying `set_at` / `del_at` to keep the in-memory tree consistent
     /// with `original_bytes`.
     pub fn value_mut(&mut self) -> &mut Value {
-        &mut self.value
+        self.tree();
+        let tree = self.value.get_mut().expect("the tree was just made");
+        Arc::make_mut(tree)
     }
 
     /// Returns true when this document represents a multi-document stream.
@@ -1012,14 +975,14 @@ impl Document {
         if !self.multi_doc {
             return None;
         }
-        match &self.value {
+        match self.value() {
             Value::Array(items) => Some(items.as_slice()),
             _ => None,
         }
     }
 
     /// Each document of a multi-document stream as a document of its own,
-    /// with its provenance rebased onto the document's root — see
+    /// whose pointers start at the document's root — see
     /// [`crate::StreamDocument`]. `None` when this is not a stream
     /// (`!is_multi()`), so a single document that holds a sequence is never
     /// split into its items.
@@ -1042,9 +1005,9 @@ impl Document {
         });
         Some(crate::ir::split_stream(
             documents,
-            &self.provenance,
             self.format,
             &self.original_bytes,
+            &self.nodes,
             bounds.as_deref(),
         ))
     }
@@ -1056,7 +1019,7 @@ impl Document {
     /// from a single document holding a sequence. The textual edits read
     /// neither, so they behave the same either way.
     pub(crate) fn mark_stream(&mut self) {
-        self.multi_doc = matches!(self.value, Value::Array(_));
+        self.multi_doc = matches!(self.value(), Value::Array(_));
     }
 
     /// Whether a write-aware parser built this document, so
@@ -1074,22 +1037,35 @@ impl Document {
         &self.original_bytes
     }
 
-    /// Borrow the span map (test/inspection helper — production callers go
-    /// through `set_at` / `del_at`).
+    /// Where every node that has a place of its own stands — a scalar, an
+    /// empty container — by its canonical pointer. Empty for a document that
+    /// gets no textual edits. Built anew each time; to look a pointer up,
+    /// [`Document::span_at`].
     #[must_use]
-    pub fn spans(&self) -> &SpanMap {
-        &self.spans
+    pub fn spans(&self) -> SpanMap {
+        if self.write_aware {
+            self.nodes.by_pointer(&self.original_bytes)
+        } else {
+            SpanMap::new()
+        }
     }
 
-    /// Look up the span for `pointer`'s canonical RFC 6901 form.
-    ///
-    /// Returns `None` for read-only documents and for pointers whose target
-    /// the parser did not record. Callers must not assume every existing
-    /// node has a span — only the leaf scalars produced by Section 3
-    /// parsers do, and only on documents built via `with_spans`.
+    /// Where the node at `pointer` stands. `None` for a pointer that names
+    /// nothing, a container that is not empty, and in a document that gets
+    /// no textual edits: where a value is for a reader, [`Document::as_ir`]
+    /// tells.
     #[must_use]
-    pub fn span_at(&self, pointer: &Pointer) -> Option<&ValueSpan> {
-        self.spans.get(&pointer.as_canonical())
+    pub fn span_at(&self, pointer: &Pointer) -> Option<ValueSpan> {
+        let id = (self.write_aware && !self.nodes.is_astray())
+            .then(|| self.nodes.find(0, pointer, &self.original_bytes))??;
+        self.nodes.span(id, &self.original_bytes)
+    }
+
+    /// [`Document::span_at`], by the canonical pointer.
+    fn span_of(&self, canonical: &str) -> Option<ValueSpan> {
+        let bytes = &self.original_bytes;
+        let id = self.nodes.find_canonical(canonical, bytes)?;
+        self.nodes.span(id, bytes)
     }
 
     /// Format tag used to dispatch the write-path renderer factory.
@@ -1135,61 +1111,31 @@ impl Document {
 
     /// Keep `bytes`, the file this document was read from, as its bytes:
     /// a rewrite edit that changes nothing ([`Document::edits_by_rewrite`])
-    /// leaves them as they are.
-    pub(crate) fn with_source_bytes(mut self, bytes: &[u8]) -> Self {
-        self.original_bytes = bytes.to_vec().into();
+    /// leaves them as they are. `nodes` places the values of the tree in
+    /// them, for diagnostics alone: the document gets no textual edits.
+    pub(crate) fn with_source(mut self, bytes: Vec<u8>, nodes: NodeTable) -> Self {
+        self.original_bytes = bytes.into();
+        self.nodes = Arc::new(nodes);
         self
     }
 
-    /// Place the values of the tree in the bytes, for diagnostics alone:
-    /// with no span map the document gets no textual edits.
-    pub(crate) fn with_provenance(mut self, provenance: ProvenanceMap) -> Self {
-        self.provenance = provenance;
-        self
-    }
-
-    /// Borrow this `Document` as an [`Ir<'_>`] — the read-only IR view used
-    /// by the lint pipeline (Phase 2+ of `add-ir-foundation`) to resolve
-    /// per-pointer provenance and source spans.
+    /// This document as an [`Ir`], the view the lint pipeline works on: the
+    /// value, the format, and for a pointer where its node stands. It
+    /// borrows all of that, and reads what an edit left.
     ///
-    /// # Zero-copy contract
-    ///
-    /// This call neither clones the [`Value`] tree nor the underlying
-    /// [`SpanMap`]. The returned [`Ir<'_>`] borrows three already-allocated
-    /// fields:
-    ///
-    /// - `&self.value` — the parsed value tree.
-    /// - `&self.provenance` — the [`ProvenanceMap`] eagerly derived in
-    ///   [`Document::with_spans`] from the parser-supplied span map.
-    ///   Mutated alongside `spans` inside [`Document::set_at`] /
-    ///   [`Document::del_at`] so the IR view stays consistent across
-    ///   writes.
-    /// - `self.format` — a `Copy` [`FormatTag`].
-    ///
-    /// # Empty provenance
-    ///
-    /// Documents produced by parsers that record no positions (jsonl, ini,
-    /// dotenv, csv, tsv, ignore-list, frontmatter body, markdown body)
-    /// carry an empty [`ProvenanceMap`] — the parsers route through
-    /// [`Document::value_only`] / [`Document::multi_value_only`] /
-    /// [`Document::frontmatter`], none of which emit provenance entries.
-    /// `as_ir().provenance_for(p)` returns `None` for every pointer in
-    /// such documents, while `as_ir().format()` still surfaces the
-    /// concrete tag — callers can therefore distinguish "no provenance
-    /// available for this format" from "this format does not exist".
-    ///
-    /// An HCL document has no span map but a provenance entry, with a
-    /// position, for every node but the root and the node under an empty
-    /// key. A rewrite edit ([`Document::edits_by_rewrite`]) replaces them
-    /// with those of the text it writes.
+    /// A document of a format whose reader records no positions (JSON
+    /// Lines, INI, dotenv, CSV, TSV, ignore lists, XML, frontmatter) has
+    /// none. In HCL every node but the root has one. A rewrite edit
+    /// ([`Document::edits_by_rewrite`]) replaces them with those of the
+    /// text it writes.
     #[must_use]
     pub fn as_ir(&self) -> Ir<'_> {
-        Ir::with_source(
-            &self.value,
-            &self.provenance,
-            self.format,
-            &self.original_bytes,
-        )
+        let source = (!self.nodes.is_astray()).then_some(Source {
+            bytes: &self.original_bytes,
+            nodes: &self.nodes,
+            root: 0,
+        });
+        Ir::of_document(self, source)
     }
 
     /// Access the frontmatter payload, if this `Document` was produced by the
@@ -1207,7 +1153,7 @@ impl Document {
         if self.multi_doc {
             "array"
         } else {
-            self.value.type_name()
+            self.value().type_name()
         }
     }
 
@@ -1252,7 +1198,7 @@ impl Document {
     /// before the edit with `value` at `pointer` — and, in YAML, at every
     /// alias of an anchored node at or above `pointer`, which shares the
     /// edit. Otherwise the document is left as it was and the edit fails.
-    /// On success the value tree, spans and provenance are the fresh
+    /// On success the value tree and the table of nodes are the fresh
     /// parse's. A document written whole is held to the same, as its format
     /// reads any tree back (an INI value as its text, an HCL list of one
     /// block as the body): see `Document::write_pending`. A JSON Lines root
@@ -1291,7 +1237,7 @@ impl Document {
                 {
                     return doc.reemit_stream_document(index, value);
                 }
-                if pointer.is_root() && (!doc.spans.contains_key("") || doc.value == Value::Null) {
+                if pointer.is_root() && (doc.span_of("").is_none() || *doc.value() == Value::Null) {
                     if doc.multi_doc {
                         return Err(Error::Path {
                             pointer: String::new(),
@@ -1306,7 +1252,7 @@ impl Document {
                 // alone, a bare `---`: the document becomes a mapping
                 // holding it, written whole.
                 if let Some((index, rest)) = doc.empty_document_path(pointer) {
-                    let mut fresh = Value::Map(IndexMap::new());
+                    let mut fresh = Value::Map(Map::new());
                     if set_value_at(&mut fresh, &rest, value.clone()).is_ok() {
                         return match index {
                             Some(index) => doc.reemit_stream_document(index, fresh),
@@ -1315,7 +1261,7 @@ impl Document {
                     }
                 }
             }
-            let before = doc.clone();
+            let before = doc.before_edit();
             let layout = LayoutCache::new();
             let result = doc.set_at_unchecked(pointer, value.clone(), &layout);
             doc.check_edit(before, result, "set", pointer, &layout, |tree, at| {
@@ -1342,7 +1288,7 @@ impl Document {
         {
             return edit(self);
         }
-        let before = self.clone();
+        let before = self.before_edit();
         let swap = |bytes: &mut Vec<u8>, from: u8, to: u8| {
             bytes
                 .iter_mut()
@@ -1350,24 +1296,15 @@ impl Document {
                 .for_each(|b| *b = to);
         };
         swap(&mut self.original_bytes, b'\r', b'\n');
-        // The spans of the `\n` form: a line range ends past a `\n`. The
-        // YAML reader builds a lone-`\r` file's spans so already.
-        if self.format == FormatTag::Json
-            && let Some(Ok(fresh)) = parse_again(self.format, &self.original_bytes)
-        {
-            self.spans = fresh.spans;
-            self.provenance = fresh.provenance;
-        }
         if let Err(err) = edit(self) {
             *self = before;
             return Err(err);
         }
         swap(&mut self.original_bytes, b'\n', b'\r');
         match parse_again(self.format, &self.original_bytes) {
-            Some(Ok(fresh)) if first_difference(&self.value, &fresh.value, "").is_none() => {
+            Some(Ok(fresh)) if first_difference(self.value(), fresh.value(), "").is_none() => {
                 self.value = fresh.value;
-                self.spans = fresh.spans;
-                self.provenance = fresh.provenance;
+                self.nodes = fresh.nodes;
                 Ok(())
             }
             _ => {
@@ -1440,9 +1377,9 @@ impl Document {
             Ok(out) => self.write_pending().map(|()| out),
             Err(err) => {
                 if let Some(pending) = self.rewrite.pending.take() {
-                    self.value = pending.value;
+                    self.value = pending.value.into();
                     self.layout = pending.layout;
-                    self.provenance = pending.provenance;
+                    self.nodes = pending.nodes;
                 }
                 Err(err)
             }
@@ -1471,7 +1408,7 @@ impl Document {
             return Err(self.no_textual_edits("write it"));
         }
         let layout = self.layout_after_edit(action, pointer)?;
-        let mut tree = self.value.clone();
+        let mut tree = self.value().clone();
         edit(&mut tree)?;
         // The JSON Lines writer would write any other root as one line,
         // which reads back as a list of one record.
@@ -1486,11 +1423,12 @@ impl Document {
             });
         }
         let replaces_expression = layout.drops_expressions_of(&self.layout);
+        let before = Arc::clone(self.tree());
         let pending = self.rewrite.pending.get_or_insert_with(|| {
             Box::new(PendingRewrite {
-                value: self.value.clone(),
+                value: before,
                 layout: self.layout.clone(),
-                provenance: std::mem::take(&mut self.provenance),
+                nodes: std::mem::take(&mut self.nodes),
                 replaces_expression: false,
                 action,
                 pointer: pointer.clone(),
@@ -1499,7 +1437,7 @@ impl Document {
         pending.replaces_expression |= replaces_expression;
         pending.action = action;
         pending.pointer = pointer.clone();
-        self.value = tree;
+        self.value = Arc::new(tree).into();
         self.layout = layout;
         if self.rewrite.batching {
             return Ok(());
@@ -1540,7 +1478,7 @@ impl Document {
         let PendingRewrite {
             value: before,
             layout: before_layout,
-            provenance: before_provenance,
+            nodes: before_nodes,
             replaces_expression,
             action,
             pointer,
@@ -1551,17 +1489,16 @@ impl Document {
         let keep = !self.original_bytes.is_empty() && !replaces_expression;
         let name = self.format.name();
         let written = match crate::format::by_tag(self.format) {
-            _ if keep && self.value.same_data(&before) => Ok(None),
+            _ if keep && self.value().same_data(&before) => Ok(None),
             None => Err(self.no_textual_edits("write it")),
             Some(format) => {
-                let doc = Document::value_only(
-                    std::mem::replace(&mut self.value, Value::Null),
-                    self.format,
-                )
-                .with_layout(std::mem::take(&mut self.layout));
+                let doc = Document {
+                    value: self.value.clone(),
+                    layout: std::mem::take(&mut self.layout),
+                    ..Document::value_only(Value::Null, self.format)
+                };
                 let mut bytes = Vec::new();
                 let written = format.write(&doc, &mut bytes);
-                self.value = doc.value;
                 self.layout = doc.layout;
                 let rejected = |reason: String| Error::EditRejected {
                     action,
@@ -1583,7 +1520,7 @@ impl Document {
                         let form = |value: &Value| {
                             read_back::read_back_form(self.format, &self.layout, value)
                         };
-                        match first_difference(&form(&self.value), &form(&fresh.value), "") {
+                        match first_difference(&form(self.value()), &form(fresh.value()), "") {
                             None => Ok(Some((fresh, bytes))),
                             Some(at) => Err(rejected(format!(
                                 "the {name} dq would write reads back as another value at '{at}'"
@@ -1593,17 +1530,17 @@ impl Document {
             }
         };
         match written {
-            Ok(Some((fresh, bytes))) if !(keep && fresh.value.same_data(&before)) => {
+            Ok(Some((fresh, bytes))) if !(keep && fresh.value().same_data(&before)) => {
                 self.value = fresh.value;
                 self.layout = fresh.layout;
-                self.provenance = fresh.provenance;
+                self.nodes = fresh.nodes;
                 self.original_bytes = bytes.into();
                 Ok(())
             }
             outcome => {
-                self.value = before;
+                self.value = before.into();
                 self.layout = before_layout;
-                self.provenance = before_provenance;
+                self.nodes = before_nodes;
                 outcome.map(|_| ())
             }
         }
@@ -1630,13 +1567,17 @@ impl Document {
             Layout::Csv(layout) if pointer.is_root() => return Ok(Layout::Csv(layout.rebuilt())),
             Layout::Hcl(layout) => layout,
             Layout::Xml(layout) => {
-                return Ok(Layout::Xml(layout.after_edit(action, pointer, &self.value)));
+                return Ok(Layout::Xml(layout.after_edit(
+                    action,
+                    pointer,
+                    self.value(),
+                )));
             }
             _ => return Ok(self.layout.clone()),
         };
         let segments = pointer.segments();
         let parent_len = match segments.split_last() {
-            Some((_, parent)) => match Pointer::new(parent.to_vec()).resolve(&self.value) {
+            Some((_, parent)) => match Pointer::new(parent.to_vec()).resolve(self.value()) {
                 Ok(Value::Array(items)) => Some(items.len()),
                 _ => None,
             },
@@ -1697,7 +1638,7 @@ impl Document {
         };
         let document = match index {
             Some(index) => self.values()?.get(index)?,
-            None => &self.value,
+            None => self.value(),
         };
         if !matches!(rest.first(), Some(Segment::Key(_))) || *document != Value::Null {
             return None;
@@ -1865,8 +1806,8 @@ impl Document {
             return Err(self.no_textual_edits("set a value in it"));
         };
         // Read-only parsers go through `value_only` / `multi_value_only`;
-        // neither bytes nor spans tell, since an empty YAML file parsed
-        // write-aware has none of either.
+        // the bytes do not tell, since an empty YAML file parsed write-aware
+        // has none.
         if !self.write_aware {
             return Err(Error::WriteUnavailable {
                 reason: format!(
@@ -1895,18 +1836,18 @@ impl Document {
         }
         if pointer.is_root()
             && (self.format == FormatTag::Toml
-                || (self.format == FormatTag::Json && !self.spans.contains_key("")))
+                || (self.format == FormatTag::Json && self.span_of("").is_none()))
         {
             return self.replace_root_text(value, renderer);
         }
         if self.format == FormatTag::Yaml
-            && match pointer.resolve(&self.value) {
+            && match pointer.resolve(self.value()) {
                 // `key: !!str` reads as "".
                 Ok(Value::Null) => true,
                 Ok(Value::String(s)) => s.is_empty(),
                 _ => false,
             }
-            && let Some(span) = self.spans.get(&canonical).cloned()
+            && let Some(span) = self.span_of(&canonical)
             && let Some(at) = self
                 .edit_layout(layout)
                 .and_then(|layout| layout.empty_values.get(&canonical).cloned())
@@ -1918,11 +1859,11 @@ impl Document {
             let flow_prefix = self
                 .edit_layout(layout)
                 .and_then(|layout| layout.flow_value_prefixes.get(&canonical).copied());
-            let (mut replacement, mut value_offset) = if let Some(prefix) = flow_prefix {
+            let mut replacement = if let Some(prefix) = flow_prefix {
                 // `{n}` / `{n: }`: the value, with the `:` or blank it needs.
                 let mut out = prefix.to_vec();
                 out.extend_from_slice(&rendered);
-                (out, prefix.len())
+                out
             } else {
                 empty_node_replacement(&self.original_bytes[at.clone()], &rendered, &tags)
             };
@@ -1946,117 +1887,56 @@ impl Document {
                 ));
                 line.extend_from_slice(b":");
                 let line = with_line_ending_at(&self.original_bytes, at.start, line);
-                value_offset += line.len();
-                line.into_iter()
-                    .rev()
-                    .for_each(|b| replacement.insert(0, b));
+                replacement.splice(0..0, line);
             }
-            self.original_bytes
-                .splice(at.clone(), replacement.iter().copied());
-            apply_delta(
-                &mut self.spans,
-                SpanRecomputeDelta {
-                    at: at.start,
-                    old_len: at.len(),
-                    new_len: replacement.len(),
-                },
-            );
-            set_value_at(&mut self.value, pointer, value)?;
-            let start = at.start + value_offset;
-            self.spans.insert(
-                canonical,
-                ValueSpan {
-                    value_range: start..start + rendered.len(),
-                    ..span
-                },
-            );
-            self.provenance = provenance_from_spans(&self.spans);
+            self.original_bytes.splice(at, replacement);
             return Ok(());
         }
-        if let Some(span) = self.spans.get(&canonical).cloned() {
+        if let Some(span) = self.span_of(&canonical) {
             // Replace-in-span path: render the new value using the same
-            // syntactic context as the original, splice into the source
-            // buffer, then shift every span to the right of the edit.
+            // syntactic context as the original and splice it into the
+            // source buffer.
             //
             // A `|` / `>` block scalar is rewritten whole as an inline
             // scalar, header included: a block scalar can only hold a
             // string, and its value depends on its header's chomping.
             let block_scalar = (self.format == FormatTag::Yaml
-                && matches!(pointer.resolve(&self.value), Ok(Value::String(_))))
+                && matches!(pointer.resolve(self.value()), Ok(Value::String(_))))
             .then(|| crate::parsers::yaml_spans::block_scalar_extent(&self.original_bytes, &span))
             .flatten();
-            let (mut replaced, mut rendered, value_len) = match block_scalar {
+            let (mut replaced, mut rendered) = match block_scalar {
                 Some((extent, keep)) => {
                     let mut rendered = renderer.render_replacement(&value, span.context, &[]);
-                    let value_len = rendered.len();
                     rendered.extend_from_slice(&self.original_bytes[keep]);
-                    (extent, rendered, value_len)
+                    (extent, rendered)
                 }
                 None => {
                     let original_slice = &self.original_bytes[span.value_range.clone()];
                     let rendered =
                         renderer.render_replacement(&value, span.context, original_slice);
-                    let value_len = rendered.len();
-                    (span.value_range.clone(), rendered, value_len)
+                    (span.value_range, rendered)
                 }
             };
             // A core-schema tag fixes the type of what follows it
             // (`!!int`, `!!binary`): the new value is written untagged,
             // typed by what it is. dq's tree carries no tags; local tags
             // (`!Ref`) and anchors stay.
-            let mut value_start = replaced.start;
             if self.format == FormatTag::Yaml {
                 let tags = CoreTags::at(&self.original_bytes, replaced.start);
                 let props_start = yaml_properties_start(&self.original_bytes, replaced.start);
                 let props = &self.original_bytes[props_start..replaced.start];
                 if tags.any_in(props) {
                     let mut kept = kept_properties(props, &tags);
-                    value_start = props_start + kept.len();
                     kept.append(&mut rendered);
                     rendered = kept;
                     replaced.start = props_start;
                 }
             }
-            let delta = SpanRecomputeDelta {
-                at: replaced.start,
-                old_len: replaced.end - replaced.start,
-                new_len: rendered.len(),
-            };
-            // `splice` requires an owned iterator; cloning into a Vec keeps
-            // the operation straightforward and the cost is negligible for
-            // human-scale documents.
-            self.original_bytes
-                .splice(replaced.clone(), rendered.iter().copied());
-            apply_delta(&mut self.spans, delta);
-            // Update the also-stored `Value` tree so subsequent reads via
-            // `value()` reflect the write. Failures here are propagated as
-            // the original `Error::Path` — the textual buffer was already
-            // patched, but the in-memory tree was not, which is a bug
-            // worth surfacing rather than silently masking.
-            set_value_at(&mut self.value, pointer, value)?;
-            // Patch span metadata in place: keep `at` and `line_range.start`
-            // anchored to the original byte position, but extend the end to
-            // the new length.
-            let new_end = value_start + value_len;
-            if let Some(updated) = self.spans.get_mut(&canonical) {
-                updated.value_range = value_start..new_end;
-                // For single-line scalars `line_range` typically equals
-                // `value_range` plus the trailing newline. Conservatively
-                // extend by the same delta so the line range stays anchored.
-                let line_shift = (rendered.len() as isize) - (delta.old_len as isize);
-                let line_end = signed_extend(span.line_range.end, line_shift);
-                updated.line_range = span.line_range.start..line_end;
-            }
-            // Re-sync the provenance side-channel with the post-edit spans
-            // so `Document::as_ir().span_for(p)` keeps matching
-            // `Document::span_at(p)` after the write. Cost is one ordered
-            // iteration over the updated `SpanMap`, dwarfed by the byte
-            // splice and span-recompute that already ran above.
-            self.provenance = provenance_from_spans(&self.spans);
+            self.original_bytes.splice(replaced, rendered);
             Ok(())
         } else if !pointer.is_root()
             && matches!(
-                pointer.resolve(&self.value),
+                pointer.resolve(self.value()),
                 Ok(Value::Map(_) | Value::Array(_))
             )
         {
@@ -2093,13 +1973,13 @@ impl Document {
         layout: &LayoutCache,
     ) -> Result<()> {
         let segs = pointer.segments();
-        let existing = existing_prefix_len(&self.value, pointer);
+        let existing = existing_prefix_len(self.value(), pointer);
         if existing + 1 >= segs.len() {
             return self.try_single_level_mkdir_p(pointer, canonical, value, layout, None);
         }
         let missing_key = |doc: &Self| Error::Path {
             pointer: canonical.to_owned(),
-            matched_prefix: longest_existing_value_prefix(&doc.value, pointer),
+            matched_prefix: longest_existing_value_prefix(doc.value(), pointer),
             kind: PathErrorKind::MissingKey,
             did_you_mean: Vec::new(),
         };
@@ -2111,10 +1991,10 @@ impl Document {
                 _ => None,
             })
             .collect();
-        let (Some(keys), Ok(Value::Map(_))) = (keys, parent.resolve(&self.value)) else {
+        let (Some(keys), Ok(Value::Map(_))) = (keys, parent.resolve(self.value())) else {
             return Err(missing_key(self));
         };
-        let mut nested = Value::Map(IndexMap::new());
+        let mut nested = Value::Map(Map::new());
         set_value_at(
             &mut nested,
             &Pointer::new(segs[existing + 1..].to_vec()),
@@ -2123,7 +2003,7 @@ impl Document {
         let first = Pointer::new(segs[..=existing].to_vec());
         let result = if self.format == FormatTag::Toml {
             match self.toml_header_mkdir_p(&parent, &keys, &value) {
-                Some(inserted) => inserted.and_then(|()| self.adopt_reparse("set", canonical)),
+                Some(inserted) => inserted,
                 None => {
                     let (leaf, chain) = keys.split_last().expect("two keys or more");
                     let dotted = TomlDottedRenderer {
@@ -2260,11 +2140,6 @@ impl Document {
     ///    empty container), the new key is rendered inline and spliced
     ///    between the parent's `{` and `}` (or `[` and `]`) via
     ///    [`format_specific_empty_parent_splice`].
-    /// 4. Refresh `original_bytes`, shift spans through `apply_delta`,
-    ///    record a best-effort span for the new leaf, drop the
-    ///    now-non-empty parent's container span, and rebuild the
-    ///    provenance side-channel.
-    ///
     /// # Errors
     ///
     /// `renderer` stands in for the format's [`InsertionRenderer`] (the
@@ -2289,7 +2164,7 @@ impl Document {
         // already handle.
         let missing_key = || Error::Path {
             pointer: canonical.to_owned(),
-            matched_prefix: longest_existing_value_prefix(&self.value, pointer),
+            matched_prefix: longest_existing_value_prefix(self.value(), pointer),
             kind: PathErrorKind::MissingKey,
             did_you_mean: Vec::new(),
         };
@@ -2314,7 +2189,7 @@ impl Document {
         }
         let (last_seg, parent_segs) = segs.split_last().expect("segs non-empty");
         let parent_ptr = Pointer::new(parent_segs.to_vec());
-        let parent_value = match parent_ptr.resolve(&self.value) {
+        let parent_value = match parent_ptr.resolve(self.value()) {
             Ok(v) => v,
             Err(_) => return Err(missing_key()),
         };
@@ -2334,7 +2209,7 @@ impl Document {
         };
 
         // Guard against duplicate-key edge case: if the value tree already
-        // contains the key, the SpanMap should too — we shouldn't have
+        // contains the key, the table of nodes should too — we shouldn't have
         // reached the mkdir-p branch. Returning MissingKey here is
         // conservative; in practice this branch is unreachable.
         if parent_map.contains_key(&new_key) {
@@ -2344,16 +2219,14 @@ impl Document {
         // Pick a splice anchor. Two acceptable shapes:
         //
         // 1. Sibling-anchored: parent has at least one direct child whose
-        //    scalar span was recorded by the parser. Splice next to it.
+        //    place the parser recorded. Splice next to it.
         // 2. Empty-parent: parent is an empty map whose `{}` body the
         //    parser recorded as a container span. Splice between the
         //    `{` and `}`. This branch was added to close RFC 7396 §2 —
         //    merging `{}` with `{"a":1}` must yield `{"a":1}`.
         //
         // The two branches diverge enough that we route through different
-        // helpers, but they share the renderer dispatch and the post-splice
-        // span recompute so the contract is identical from the caller's
-        // perspective.
+        // helpers, but they share the renderer dispatch.
         let parent_canonical = parent_ptr.as_canonical();
         let sibling_prefix = if parent_canonical.is_empty() {
             "/".to_owned()
@@ -2381,13 +2254,8 @@ impl Document {
                         .and_then(|tables| tables.header_line_ends.get(&parent_canonical).copied())
                 };
                 if let Some(at) = at {
-                    return self.toml_table_insertion(
-                        pointer,
-                        &new_key,
-                        value,
-                        insertion_renderer,
-                        at,
-                    );
+                    self.toml_table_insertion(&new_key, &value, insertion_renderer, at);
+                    return Ok(());
                 }
                 if parent_canonical.is_empty() {
                     return Err(Error::EditRejected {
@@ -2405,21 +2273,22 @@ impl Document {
                     insertion_renderer,
                 ) {
                     self.original_bytes.splice(at..at, inserted);
-                    return self.adopt_reparse("set", canonical);
+                    return Ok(());
                 }
             }
             let parent_is_empty_map = parent_map.is_empty();
             let fallback_err = missing_key();
-            return self.try_empty_parent_mkdir_p(
-                pointer,
-                canonical,
-                &parent_canonical,
-                parent_is_empty_map,
-                new_key,
-                value,
-                insertion_renderer,
-                fallback_err,
-            );
+            if !parent_is_empty_map
+                || !self.try_empty_parent_mkdir_p(
+                    &parent_canonical,
+                    &new_key,
+                    &value,
+                    insertion_renderer,
+                )
+            {
+                return Err(fallback_err);
+            }
+            return Ok(());
         };
 
         // Render the new key/value pair via the format's InsertionRenderer.
@@ -2438,20 +2307,22 @@ impl Document {
         };
         let parent_children_indent = sibling_key_column(&self.original_bytes, key_line);
         if self.format == FormatTag::Yaml {
-            if self.spans.contains_key(&sibling_key) {
-                self.strip_yaml_chomping_before_eof_append(&sibling_key, &mut sibling_span);
+            if self.span_of(&sibling_key).is_some() {
+                self.strip_yaml_chomping_before_eof_append(&mut sibling_span);
             } else if sibling_span.line_range.end == self.original_bytes.len() {
                 // A collection ending the document: its last scalar may be
                 // a block scalar without a final line break.
-                let prefix = format!("{sibling_key}/");
-                if let Some((last_key, mut last_span)) = self
-                    .spans
-                    .iter()
-                    .filter(|(key, _)| key.starts_with(&prefix))
-                    .max_by_key(|(_, span)| span.value_range.end)
-                    .map(|(key, span)| (key.clone(), span.clone()))
-                {
-                    self.strip_yaml_chomping_before_eof_append(&last_key, &mut last_span);
+                let bytes = &self.original_bytes;
+                let last = self
+                    .nodes
+                    .find_canonical(&sibling_key, bytes)
+                    .and_then(|id| {
+                        self.nodes
+                            .spans_within(id, bytes)
+                            .max_by_key(|(_, span)| span.value_range.end)
+                    });
+                if let Some((_, mut last_span)) = last {
+                    self.strip_yaml_chomping_before_eof_append(&mut last_span);
                     sibling_span.line_range.end = self.original_bytes.len();
                 }
             }
@@ -2493,66 +2364,13 @@ impl Document {
         };
         let splice_bytes = with_line_ending_at(&self.original_bytes, splice_at, splice_bytes);
 
-        // Render the value through the scalar renderer so we can locate
-        // its exact byte range inside the spliced bytes. Splicing the
-        // whole fragment as the new pointer's `value_range` would break
-        // idempotency: a follow-up `set_at(pointer, new_value)` would route
-        // through the in-span replace path and the scalar renderer would
-        // overwrite the syntax (commas, key, `:` separator) instead of just
-        // the value bytes. The scalar renderer here is the SAME renderer
-        // already wired for in-span replacements, so it produces the exact
-        // byte sequence that ends the spliced region.
-        let Some(scalar_renderer) = renderer_for_format(self.format) else {
-            return Err(Error::WriteUnavailable {
-                reason: format!(
-                    "scalar renderer missing for format {}; insertion renderer is registered but scalar renderer is not",
-                    self.format.name()
-                ),
-            });
-        };
-        let scalar_bytes =
-            scalar_renderer.render_replacement(&value, sibling_span.context, &[] as &[u8]);
-        let value_offset_in_splice = locate_value_in_fragment(&splice_bytes, &scalar_bytes);
-
-        // Splice into original_bytes, shift downstream spans, record a
-        // span for the new leaf, and refresh provenance.
-        let inserted_len = splice_bytes.len();
-        let delta = SpanRecomputeDelta {
-            at: splice_at,
-            old_len: 0,
-            new_len: inserted_len,
-        };
         self.original_bytes
-            .splice(splice_at..splice_at, splice_bytes.iter().copied());
-        apply_delta(&mut self.spans, delta);
-
-        // Record the new leaf's span. Use the precise scalar byte range
-        // (so a follow-up `set_at` routes through the in-span replace path
-        // and only touches those bytes). `line_range` is the whole spliced
-        // region, matching the parser convention that `line_range` covers
-        // the full physical line — and the splice IS the new leaf's full
-        // line (or sub-line for JSON appended to an existing line).
-        let value_abs_start = splice_at + value_offset_in_splice;
-        let value_abs_end = value_abs_start + scalar_bytes.len();
-        let new_span = ValueSpan {
-            value_range: value_abs_start..value_abs_end,
-            line_range: splice_at..(splice_at + inserted_len),
-            indent: parent_children_indent,
-            context: sibling_span.context,
-        };
-        self.spans.insert(canonical.to_owned(), new_span);
-
-        // Mutate the in-memory value tree so subsequent reads via `value()`
-        // reflect the write (mirrors the in-span replace path).
-        set_value_at(&mut self.value, pointer, value)?;
-
-        // Re-sync the provenance side-channel.
-        self.provenance = provenance_from_spans(&self.spans);
+            .splice(splice_at..splice_at, splice_bytes);
         Ok(())
     }
 
     /// Read the bytes as they are now — after a first step of a two-step
-    /// edit — so the next step sees their spans and layout.
+    /// edit — so the next step sees its tree and its nodes.
     ///
     /// # Errors
     ///
@@ -2561,8 +2379,7 @@ impl Document {
         match parse_again(self.format, &self.original_bytes) {
             Some(Ok(fresh)) => {
                 self.value = fresh.value;
-                self.spans = fresh.spans;
-                self.provenance = fresh.provenance;
+                self.nodes = fresh.nodes;
                 Ok(())
             }
             Some(Err(err)) => {
@@ -2582,15 +2399,11 @@ impl Document {
         }
     }
 
-    /// `set` of `value` where a non-empty collection is, which the span
-    /// map records no span for: a flow collection — a JSON value, a TOML
+    /// `set` of `value` where a non-empty collection is, which has no span: a flow collection — a JSON value, a TOML
     /// inline table or array, a YAML `{…}` / `[…]` — is replaced between
     /// its brackets; a YAML block collection loses its children, leaving
     /// an empty node that the value then goes into; a TOML `[table]` or
     /// dotted table is deleted and the key written anew.
-    ///
-    /// The spans are left as they were: the read-back check that follows
-    /// parses the bytes again.
     ///
     /// # Errors
     ///
@@ -2610,11 +2423,10 @@ impl Document {
         };
         let segments = pointer.segments();
         let parent = Pointer::new(segments[..segments.len().saturating_sub(1)].to_vec());
-        let in_map = matches!(parent.resolve(&self.value), Ok(Value::Map(_)));
+        let in_map = matches!(parent.resolve(self.value()), Ok(Value::Map(_)));
         let brackets = match self.format {
-            FormatTag::Json => crate::parsers::json::json_container_ranges(&self.original_bytes)
-                .ok()
-                .and_then(|mut ranges| ranges.remove(canonical))
+            FormatTag::Json => self
+                .json_range(canonical)
                 .map(|range| (range, SpanContext::BlockMapValue, Vec::new())),
             FormatTag::Toml => crate::parsers::toml::toml_inline_collections(&self.original_bytes)
                 .and_then(|mut ranges| ranges.remove(canonical))
@@ -2714,7 +2526,7 @@ impl Document {
                         self.original_bytes.splice(from..to, kept.iter().copied());
                     }
                     self.adopt_reparse("set", canonical)?;
-                    if !matches!(pointer.resolve(&self.value), Ok(Value::Null)) {
+                    if !matches!(pointer.resolve(self.value()), Ok(Value::Null)) {
                         return Err(rejected());
                     }
                     return self.set_at_unchecked(pointer, value, &LayoutCache::new());
@@ -2725,7 +2537,7 @@ impl Document {
         if let Some((range, context, mut replacement)) = brackets {
             replacement.extend(renderer.render_replacement(&value, context, &[]));
             self.original_bytes.splice(range, replacement);
-            return set_value_at(&mut self.value, pointer, value);
+            return Ok(());
         }
         if self.format == FormatTag::Toml {
             let tables =
@@ -2750,7 +2562,7 @@ impl Document {
             }
             let emptied = !self.original_bytes.contains(&b'\n');
             self.adopt_reparse("set", canonical)?;
-            if pointer.resolve(&self.value).is_ok() {
+            if pointer.resolve(self.value()).is_ok() {
                 return Err(rejected());
             }
             if let Some(mut line) = dotted {
@@ -2759,7 +2571,7 @@ impl Document {
                 line.push(b'\n');
                 let line = with_line_break(line_break, line);
                 self.original_bytes.splice(first..first, line);
-                return self.adopt_reparse("set", canonical);
+                return Ok(());
             }
             // A parent only the removed sections made (`[a.b]` alone makes
             // `a`) is gone with them: write the value at the first missing
@@ -2767,11 +2579,11 @@ impl Document {
             let mut at = parent;
             let mut value = value;
             let mut key = segments.last().cloned();
-            while !at.is_root() && at.resolve(&self.value).is_err() {
+            while !at.is_root() && at.resolve(self.value()).is_err() {
                 let Some(Segment::Key(name)) = key.take() else {
                     return Err(rejected());
                 };
-                value = Value::Map(IndexMap::from([(name, value)]));
+                value = Value::Map(Map::from([(name, value)]));
                 key = at.pop_segment();
             }
             let mut target = at;
@@ -2802,78 +2614,39 @@ impl Document {
     /// Insert `key = value` at `at` into a TOML table that has no key of
     /// its own to follow — the root, before its first table header or at
     /// the end of a file without one; a `[table]` right under its header.
-    /// The read-back check settles the spans.
     fn toml_table_insertion(
         &mut self,
-        pointer: &Pointer,
         new_key: &str,
-        value: Value,
+        value: &Value,
         insertion_renderer: &dyn crate::textual_edit::InsertionRenderer,
         at: usize,
-    ) -> Result<()> {
+    ) {
         let mut inserted = Vec::new();
         if at > bom_end(&self.original_bytes) && self.original_bytes[at - 1] != b'\n' {
             inserted.push(b'\n');
         }
         inserted.extend(insertion_renderer.render_insertion(
             new_key,
-            &value,
+            value,
             1,
             SpanContext::BlockMapValue,
         ));
         let inserted = with_line_ending_at(&self.original_bytes, at, inserted);
-        let delta = SpanRecomputeDelta {
-            at,
-            old_len: 0,
-            new_len: inserted.len(),
-        };
         self.original_bytes.splice(at..at, inserted);
-        apply_delta(&mut self.spans, delta);
-        self.spans.shift_remove("");
-        set_value_at(&mut self.value, pointer, value)
     }
 
-    /// Empty-parent splice: insert `value` at `pointer` when the parent
-    /// container is empty (`{}` / `[]`) and has a recorded container span
-    /// in `self.spans`.
-    ///
-    /// The parsers (JSON, YAML, TOML) record a [`ValueSpan`] at the empty
-    /// container's own pointer specifically so this path can fire. The
-    /// recorded span's `value_range` covers the literal `{}` / `[]`
-    /// (or in YAML's block-empty form `parent:` followed by no children),
-    /// and we splice the new key-value pair inside the delimiters via
-    /// [`format_specific_empty_parent_splice`].
-    ///
-    /// `parent_is_empty_map` is the in-memory tree's view (`parent_map.is_empty()`)
-    /// passed in by the caller — we trust that over the SpanMap for the
-    /// emptiness decision because the SpanMap could in theory still carry
-    /// a stale empty-container entry after an out-of-tree mutation.
-    ///
-    /// Returns `Err(missing_key())` when:
-    /// - the parent is not actually empty in the in-memory tree, OR
-    /// - the parent's container span is missing from `self.spans`
-    ///   (read-only format, or parser that doesn't record empty
-    ///   containers).
-    #[allow(clippy::too_many_arguments)]
+    /// Insert `new_key` with `value` into the empty object at
+    /// `parent_canonical`: inside its `{}`, or where YAML has nothing for
+    /// it. `false` when its place is not recorded.
     fn try_empty_parent_mkdir_p(
         &mut self,
-        pointer: &Pointer,
-        canonical: &str,
         parent_canonical: &str,
-        parent_is_empty_map: bool,
-        new_key: String,
-        value: Value,
+        new_key: &str,
+        value: &Value,
         insertion_renderer: &dyn crate::textual_edit::InsertionRenderer,
-        fallback_err: Error,
-    ) -> Result<()> {
-        if !parent_is_empty_map {
-            return Err(fallback_err);
-        }
-        // The parser must have recorded a container span for this empty
-        // parent. If it didn't (read-only format, or a multi-level missing
-        // chain where the parent itself doesn't exist), fall through.
-        let Some(parent_span) = self.spans.get(parent_canonical).cloned() else {
-            return Err(fallback_err);
+    ) -> bool {
+        let Some(parent_span) = self.span_of(parent_canonical) else {
+            return false;
         };
 
         // Render the new key/value pair. The insertion-renderer trait
@@ -2898,7 +2671,6 @@ impl Document {
             FormatTag::Yaml => parent_span.indent.saturating_add(2),
             _ => parent_span.indent,
         };
-        let children_indent = parent_span.indent.saturating_add(2);
         // A YAML entry inside `{}` is written on one line.
         let context = match self.format {
             FormatTag::Yaml
@@ -2910,15 +2682,13 @@ impl Document {
             _ => parent_span.context,
         };
         let fragment =
-            insertion_renderer.render_insertion(&new_key, &value, renderer_indent, context);
+            insertion_renderer.render_insertion(new_key, value, renderer_indent, context);
 
         // In a JSON container written on one line the new entry is written
         // on that line too; the root `{}` is that container itself.
         let one_line = self.format == FormatTag::Json
             && match parent_canonical.rfind('/') {
-                Some(cut) => crate::parsers::json::json_container_ranges(&self.original_bytes)
-                    .ok()
-                    .and_then(|ranges| ranges.get(&parent_canonical[..cut]).cloned()),
+                Some(cut) => self.json_range(&parent_canonical[..cut]),
                 None => Some(parent_span.value_range.clone()),
             }
             .and_then(|range| self.original_bytes.get(range))
@@ -2932,67 +2702,17 @@ impl Document {
         );
         let splice_bytes = with_line_ending_at(&self.original_bytes, splice_at, splice_bytes);
 
-        // Resolve the scalar renderer so we can locate the value bytes
-        // inside the spliced fragment — mirrors the sibling-anchored path
-        // so a follow-up `set_at(pointer, ...)` routes through the
-        // in-span replace path.
-        let Some(scalar_renderer) = renderer_for_format(self.format) else {
-            return Err(Error::WriteUnavailable {
-                reason: format!(
-                    "scalar renderer missing for format {}; insertion renderer is registered but scalar renderer is not",
-                    self.format.name()
-                ),
-            });
-        };
-        let scalar_bytes =
-            scalar_renderer.render_replacement(&value, parent_span.context, &[] as &[u8]);
-        let value_offset_in_splice = locate_value_in_fragment(&splice_bytes, &scalar_bytes);
-
-        let inserted_len = splice_bytes.len();
-        let delta = SpanRecomputeDelta {
-            at: splice_at,
-            old_len: 0,
-            new_len: inserted_len,
-        };
         self.original_bytes
-            .splice(splice_at..splice_at, splice_bytes.iter().copied());
-        apply_delta(&mut self.spans, delta);
-
-        // The parent's container span is now stale (it covered the
-        // `{}` body; after the splice the body is non-empty and the
-        // recorded range no longer carries the `..key: value..` content).
-        // Drop it so subsequent reads through `span_at(parent_ptr)` don't
-        // hand out a span that points at bytes that have shifted under
-        // them. The in-memory tree update below restores the parent's
-        // entry as a Map.
-        self.spans.shift_remove(parent_canonical);
-
-        // Record the new leaf's span — same shape as the sibling-anchored
-        // path so idempotency holds.
-        let value_abs_start = splice_at + value_offset_in_splice;
-        let value_abs_end = value_abs_start + scalar_bytes.len();
-        let new_span = ValueSpan {
-            value_range: value_abs_start..value_abs_end,
-            line_range: splice_at..(splice_at + inserted_len),
-            indent: children_indent,
-            context: parent_span.context,
-        };
-        self.spans.insert(canonical.to_owned(), new_span);
-
-        set_value_at(&mut self.value, pointer, value)?;
-        self.provenance = provenance_from_spans(&self.spans);
-        Ok(())
+            .splice(splice_at..splice_at, splice_bytes);
+        true
     }
 
-    /// Find the rightmost direct-child span under `sibling_prefix`
-    /// (e.g. `"/spec/"` to look at `/spec`'s direct children), ranked by
-    /// descending `value_range.end`. Returns `None` when no direct child
-    /// has a recorded span.
-    ///
-    /// Direct children only: keys like `/spec/nested/deep` are skipped so
-    /// the splice anchors against an actual sibling at the parent's depth
-    /// rather than a deeply nested grand-child whose `value_range` could
-    /// be inside an entirely different container.
+    /// The bytes of the JSON value at `canonical`.
+    fn json_range(&self, canonical: &str) -> Option<std::ops::Range<usize>> {
+        let id = self.nodes.find_canonical(canonical, &self.original_bytes)?;
+        Some(self.nodes.node(id).range())
+    }
+
     /// How a new entry goes next to `sibling` when they share a flow
     /// collection — or a JSON value, which is all flow — rather than a
     /// block, where it takes a line of its own. `None` for a block sibling.
@@ -3049,14 +2769,24 @@ impl Document {
         sibling_prefix: &str,
         layout: Option<&crate::parsers::yaml_spans::EditLayout>,
     ) -> Option<(String, ValueSpan)> {
+        let parent = sibling_prefix.strip_suffix('/').unwrap_or_default();
         let direct = |pointer: &str| {
             pointer
                 .strip_prefix(sibling_prefix)
                 .is_some_and(|tail| !tail.contains('/'))
         };
+        // The direct child with a span that ends last.
         let scalar = || {
-            self.rightmost_direct_sibling(sibling_prefix)
-                .map(|(key, span)| (key.to_owned(), span.clone()))
+            let bytes = &self.original_bytes;
+            let parent_id = self.nodes.find_canonical(parent, bytes)?;
+            let children = self.nodes.children(parent_id).enumerate();
+            children
+                .filter_map(|(at, id)| Some((at, id, self.nodes.span(id, bytes)?)))
+                .max_by_key(|(.., span)| span.value_range.end)
+                .map(|(at, id, span)| {
+                    let segment = self.nodes.segment(parent_id, at, id, bytes);
+                    (format!("{parent}/{segment}"), span)
+                })
         };
         match self.format {
             FormatTag::Yaml => {
@@ -3069,8 +2799,8 @@ impl Document {
                     .filter(|(pointer, _)| direct(pointer))
                     .max_by_key(|(_, entry)| entry.at);
                 if let Some((pointer, entry)) = last_entry {
-                    if let Some(span) = self.spans.get(pointer) {
-                        return Some((pointer.clone(), span.clone()));
+                    if let Some(span) = self.span_of(pointer) {
+                        return Some((pointer.clone(), span));
                     }
                     let collection = layout.containers.get(pointer)?;
                     let line_start = line_start(&self.original_bytes, entry.at);
@@ -3097,13 +2827,20 @@ impl Document {
                 last_by_start(scalar(), flow, SpanContext::FlowMapValue)
             }
             FormatTag::Json => {
-                let ranges = crate::parsers::json::json_container_ranges(&self.original_bytes)
-                    .unwrap_or_default();
-                let collection = ranges
-                    .into_iter()
-                    .filter(|(pointer, _)| direct(pointer))
-                    .max_by_key(|(_, value)| value.start);
-                last_by_start(scalar(), collection, SpanContext::BlockMapValue)
+                let bytes = &self.original_bytes;
+                let parent_id = self.nodes.find_canonical(parent, bytes)?;
+                let (at, id) = self.nodes.children(parent_id).enumerate().last()?;
+                let value = self.nodes.node(id).range();
+                let segment = self.nodes.segment(parent_id, at, id, bytes);
+                Some((
+                    format!("{parent}/{segment}"),
+                    ValueSpan {
+                        line_range: value.clone(),
+                        value_range: value,
+                        indent: 1,
+                        context: SpanContext::BlockMapValue,
+                    },
+                ))
             }
             FormatTag::Toml => {
                 let collection =
@@ -3124,32 +2861,12 @@ impl Document {
         }
     }
 
-    fn rightmost_direct_sibling(&self, sibling_prefix: &str) -> Option<(&str, &ValueSpan)> {
-        self.spans
-            .iter()
-            .filter(|(k, _)| k.starts_with(sibling_prefix))
-            .filter(|(k, _)| {
-                // Exclude grand-children: a direct sibling's pointer string
-                // has no further `/` after stripping the parent prefix.
-                // An empty tail is the empty key `""`.
-                let tail = &k.as_str()[sibling_prefix.len()..];
-                !tail.contains('/')
-            })
-            .max_by_key(|(_, span)| span.value_range.end)
-            .map(|(k, span)| (k.as_str(), span))
-    }
-
     /// Before a YAML insertion after `sibling` at the end of a document that
     /// lacks a final line break: when the sibling is a `|` / `>` block
     /// scalar running to the end, switch its header to strip chomping so the
     /// line break the insertion adds does not become part of its value.
-    /// Updates `sibling` (and its entry in `self.spans`) to the shifted
-    /// bytes.
-    fn strip_yaml_chomping_before_eof_append(
-        &mut self,
-        sibling_key: &str,
-        sibling: &mut ValueSpan,
-    ) {
+    /// Moves `sibling` with its bytes.
+    fn strip_yaml_chomping_before_eof_append(&mut self, sibling: &mut ValueSpan) {
         let Some((at, old_len, replacement)) =
             crate::parsers::yaml_spans::strip_chomping_before_eof_append(
                 &self.original_bytes,
@@ -3160,26 +2877,18 @@ impl Document {
         };
         self.original_bytes
             .splice(at..at + old_len, replacement.iter().copied());
-        apply_delta(
-            &mut self.spans,
-            SpanRecomputeDelta {
-                at,
-                old_len,
-                new_len: replacement.len(),
-            },
-        );
-        // `apply_delta` moved the whole span, but its entry still starts on
-        // the key's line, before the header.
-        if let Some(span) = self.spans.get_mut(sibling_key) {
-            span.line_range.start = sibling.line_range.start;
-            *sibling = span.clone();
+        // The content is behind its header; the entry still starts on the
+        // key's line, before it.
+        if sibling.value_range.start >= at + old_len {
+            let moved = |offset: usize| offset - old_len + replacement.len();
+            sibling.value_range = moved(sibling.value_range.start)..moved(sibling.value_range.end);
+            sibling.line_range.end = moved(sibling.line_range.end);
         }
     }
 
-    /// Remove the value at `pointer`, splicing out its physical line(s) and
-    /// dropping every span beneath it.
+    /// Remove the value at `pointer`, splicing out its physical line(s).
     ///
-    /// YAML adds three cases the span map alone cannot serve, all from one
+    /// YAML adds three cases the spans alone cannot serve, all from one
     /// re-parse of the current bytes ([`crate::parsers::yaml_spans::edit_layout`]):
     ///
     /// - a collection value outside flow collections is removed with its
@@ -3218,11 +2927,39 @@ impl Document {
             if let Some(index) = doc.stream_document_index(pointer) {
                 return doc.remove_stream_document(index);
             }
-            let before = doc.clone();
+            let before = doc.before_edit();
             let layout = LayoutCache::new();
             let result = doc.del_at_unchecked(pointer, &layout);
             doc.check_edit(before, result, "delete", pointer, &layout, delete_value_at)
         })
+    }
+
+    /// The tree alone, without a copy.
+    #[must_use]
+    pub fn into_value(mut self) -> Value {
+        self.take_value()
+    }
+
+    /// A copy to go back to, sharing the tree with this one: once the bytes
+    /// change, the nodes no longer tell it.
+    fn before_edit(&self) -> Self {
+        self.tree();
+        self.clone()
+    }
+
+    /// The tree, which goes: a document that is to be used again reads it
+    /// back ([`Document::reread_value`]).
+    fn take_value(&mut self) -> Value {
+        let taken = Arc::clone(self.tree());
+        self.value = Arc::new(Value::Null).into();
+        Arc::unwrap_or_clone(taken)
+    }
+
+    /// Make the tree anew from the bytes of this textually edited document.
+    fn reread_value(&mut self) {
+        if let Some(Ok(fresh)) = parse_again(self.format, &self.original_bytes) {
+            self.value = fresh.value;
+        }
     }
 
     /// Finish an edit of `pointer` whose unchecked step returned `result`:
@@ -3231,7 +2968,7 @@ impl Document {
     /// alias sharing the edited node. Any failure restores `before`.
     fn check_edit(
         &mut self,
-        before: Self,
+        mut before: Self,
         result: Result<()>,
         action: &'static str,
         pointer: &Pointer,
@@ -3273,28 +3010,29 @@ impl Document {
         };
         let reason = match reparsed {
             Ok(fresh) => {
+                // So `before` alone has its tree, and no copy of it is made
+                // for the edit to apply to.
+                self.value = fresh.value;
+                self.nodes = fresh.nodes;
+                let difference = |before: &mut Self, aliases: Option<&LayoutCache>| {
+                    let tree = before.take_value();
+                    before
+                        .expected_after_edit(tree, pointer, aliases, &apply)
+                        .map(|tree| first_difference(&tree, self.value(), ""))
+                };
                 // The edit alone first: only when that does not read back
                 // does the YAML alias layout, a parse of its own, get
                 // worked out to expect the edit under the aliases too.
-                let compare = |aliases: Option<&LayoutCache>| {
-                    before
-                        .expected_after_edit(pointer, aliases, &apply)
-                        .map(|tree| first_difference(&tree, &fresh.value, ""))
-                };
-                let mut difference = compare(None);
-                if difference != Some(None)
-                    && before.format == FormatTag::Yaml
-                    && before.original_bytes.contains(&b'*')
-                {
-                    difference = compare(Some(layout));
-                }
-                match difference {
-                    Some(None) => {
-                        self.value = fresh.value;
-                        self.spans = fresh.spans;
-                        self.provenance = fresh.provenance;
-                        return Ok(());
+                let mut found = difference(&mut before, None);
+                if found != Some(None) {
+                    before.reread_value();
+                    if before.format == FormatTag::Yaml && before.original_bytes.contains(&b'*') {
+                        found = difference(&mut before, Some(layout));
+                        before.reread_value();
                     }
+                }
+                match found {
+                    Some(None) => return Ok(()),
                     Some(Some(at)) => {
                         tracing::debug!(
                             pointer = %canonical,
@@ -3337,6 +3075,11 @@ impl Document {
             }
         };
         *self = before;
+        // The text has a node there and the value has none: the two readers
+        // of YAML can find other documents in it.
+        if let Err(err @ Error::Path { .. }) = apply(&mut self.value().clone(), pointer) {
+            return Err(err);
+        }
         Err(Error::EditRejected {
             action,
             pointer: canonical,
@@ -3389,7 +3132,7 @@ impl Document {
         if action != "delete" {
             found.pop_segment()?;
         }
-        found.resolve(&self.value).ok()?;
+        found.resolve(self.value()).ok()?;
         let alias = self.edit_layout(layout)?.aliases.iter().find(|alias| {
             alias.alias_pointer.as_deref().is_some_and(|at| {
                 canonical
@@ -3416,12 +3159,13 @@ impl Document {
         })
     }
 
-    /// The value tree after applying an edit (`apply`) at `pointer` and,
+    /// `tree`, that of this document, after an edit (`apply`) at `pointer` and,
     /// with the YAML alias `layout`, at the copy of it under every alias
     /// of an anchored node at or above it — nested aliases included.
     /// `None` if `apply` fails at one of them.
     fn expected_after_edit(
         &self,
+        mut tree: Value,
         pointer: &Pointer,
         layout: Option<&LayoutCache>,
         apply: &impl Fn(&mut Value, &Pointer) -> Result<()>,
@@ -3463,7 +3207,6 @@ impl Document {
                 i += 1;
             }
         }
-        let mut tree = self.value.clone();
         for target in &targets {
             let target = Pointer::parse(target).ok()?;
             apply(&mut tree, &target).ok()?;
@@ -3496,10 +3239,10 @@ impl Document {
         let canonical = pointer.as_canonical();
         let parent_ptr = Pointer::new(pointer.segments()[..pointer.segments().len() - 1].to_vec());
         let target_is_collection = matches!(
-            pointer.resolve(&self.value),
+            pointer.resolve(self.value()),
             Ok(Value::Map(_) | Value::Array(_))
         );
-        let parent_loses_last_child = match parent_ptr.resolve(&self.value) {
+        let parent_loses_last_child = match parent_ptr.resolve(self.value()) {
             Ok(Value::Map(map)) => map.len() == 1,
             Ok(Value::Array(items)) => items.len() == 1,
             _ => false,
@@ -3511,7 +3254,7 @@ impl Document {
         let layout_needed = self.format == FormatTag::Yaml
             && (target_is_collection
                 || parent_loses_last_child
-                || self.spans.get(&canonical).is_none_or(|span| {
+                || self.span_of(&canonical).is_none_or(|span| {
                     matches!(
                         span.context,
                         SpanContext::FlowMapValue | SpanContext::FlowSeqItem
@@ -3525,7 +3268,7 @@ impl Document {
         } else {
             None
         };
-        let in_map = matches!(parent_ptr.resolve(&self.value), Ok(Value::Map(_)));
+        let in_map = matches!(parent_ptr.resolve(self.value()), Ok(Value::Map(_)));
         // The one key of a mapping written in a flow sequence without
         // braces (`[a: 1]`, `[? a]`): the mapping is left as `{}`.
         let parent_canonical = parent_ptr.as_canonical();
@@ -3557,8 +3300,6 @@ impl Document {
                 return Err(err);
             }
             self.original_bytes.splice(pair, b"{}".iter().copied());
-            delete_value_at(&mut self.value, pointer)?;
-            // The read-back check takes the spans of the edited bytes.
             return Ok(());
         }
         // What takes the place of the removed bytes: `{}` / `[]` for the
@@ -3580,7 +3321,7 @@ impl Document {
         // An entry of a YAML flow collection, by where the parse put it and
         // its siblings.
         let yaml_flow_entry = layout.as_ref().and_then(|layout| {
-            let children = match parent_ptr.resolve(&self.value) {
+            let children = match parent_ptr.resolve(self.value()) {
                 Ok(Value::Map(map)) => map.len(),
                 Ok(Value::Array(items)) => items.len(),
                 _ => return None,
@@ -3615,11 +3356,10 @@ impl Document {
                 }
             })
         });
-        // JSON records no span for a non-empty collection.
+        // A non-empty JSON collection has no span, but its node has a range.
         let json_collection_entry = (self.format == FormatTag::Json && target_is_collection)
-            .then(|| crate::parsers::json::json_container_ranges(&self.original_bytes).ok())
+            .then(|| self.json_range(&canonical))
             .flatten()
-            .and_then(|mut ranges| ranges.remove(&canonical))
             .and_then(|value| {
                 flow_entry_removal(&self.original_bytes, &value, in_map, self.format)
             });
@@ -3661,13 +3401,13 @@ impl Document {
             // The last `[[array]]` item, or the last table under a table
             // with no header of its own: the parent goes with it unless
             // written as `key = []` / `key = {}`.
-            if parent_loses_last_child && parent_ptr.resolve(&self.value).is_err() {
+            if parent_loses_last_child && parent_ptr.resolve(self.value()).is_err() {
                 if let Some(line) = respelled {
                     self.original_bytes.splice(first..first, line);
-                    return self.adopt_reparse("delete", &canonical);
+                    return Ok(());
                 }
                 let empty = if in_map {
-                    Value::Map(IndexMap::new())
+                    Value::Map(Map::new())
                 } else {
                     Value::Array(Vec::new())
                 };
@@ -3683,7 +3423,7 @@ impl Document {
                 if no_line_break_left && line_break != LineBreak::Lf {
                     let bytes = std::mem::take(&mut *self.original_bytes);
                     self.original_bytes = with_line_break(line_break, bytes).into();
-                    return self.adopt_reparse("delete", &canonical);
+                    return Ok(());
                 }
                 return Ok(());
             }
@@ -3695,13 +3435,15 @@ impl Document {
             && target_is_collection
             && toml_collection_entry.is_none())
         .then(|| {
-            let prefix = format!("{canonical}/");
-            let mut leaves = self.spans.iter().filter(|(key, span)| {
-                key.starts_with(&prefix) && span.context == SpanContext::FlowMapValue
-            });
+            let bytes = &self.original_bytes;
+            let id = self.nodes.find_canonical(&canonical, bytes)?;
+            let mut leaves = self
+                .nodes
+                .spans_within(id, bytes)
+                .filter(|(_, span)| span.context == SpanContext::FlowMapValue);
             match (leaves.next(), leaves.next()) {
                 (Some((_, leaf)), None) => {
-                    flow_entry_removal(&self.original_bytes, &leaf.value_range, true, self.format)
+                    flow_entry_removal(bytes, &leaf.value_range, true, self.format)
                 }
                 _ => None,
             }
@@ -3710,9 +3452,9 @@ impl Document {
         let dotted_target = toml_dotted_entry.is_some();
         // The value of a TOML entry inside an inline table.
         let toml_flow_value = (self.format == FormatTag::Toml && !dotted_target)
-            .then(|| match self.spans.get(&canonical) {
+            .then(|| match self.span_of(&canonical) {
                 Some(span) => {
-                    (span.context == SpanContext::FlowMapValue).then(|| span.value_range.clone())
+                    (span.context == SpanContext::FlowMapValue).then_some(span.value_range)
                 }
                 None => crate::parsers::toml::toml_inline_collections(&self.original_bytes)
                     .and_then(|mut ranges| ranges.remove(&canonical))
@@ -3727,7 +3469,7 @@ impl Document {
             .or(toml_dotted_entry);
         if collection_entry.is_none()
             && target_is_collection
-            && !self.spans.contains_key(&canonical)
+            && self.span_of(&canonical).is_none()
             && self.format != FormatTag::Yaml
         {
             // A JSON or TOML collection whose bytes were not found, such as
@@ -3751,12 +3493,9 @@ impl Document {
         let mut line_range = match collection_entry {
             Some(entry) => entry,
             None => {
-                let span = self.spans.get(&canonical).ok_or_else(|| Error::Path {
+                let span = self.span_of(&canonical).ok_or_else(|| Error::Path {
                     pointer: canonical.clone(),
-                    // SpanMap only records scalar leaves; walk the in-memory
-                    // Value tree so the diagnostic surfaces the longest
-                    // matching container chain.
-                    matched_prefix: longest_existing_value_prefix(&self.value, pointer),
+                    matched_prefix: longest_existing_value_prefix(self.value(), pointer),
                     kind: PathErrorKind::MissingKey,
                     did_you_mean: Vec::new(),
                 })?;
@@ -3861,39 +3600,16 @@ impl Document {
             [.., b'\n'] => b"\n",
             _ => b"",
         };
-        let delta = SpanRecomputeDelta {
-            at: line_range.start,
-            old_len: line_range.end - line_range.start,
-            new_len: inserted.len(),
-        };
-        self.original_bytes
-            .splice(line_range, inserted.iter().copied());
-        // Drop every span at or below the deleted pointer, then shift the
-        // remaining spans by the negative delta. We collect the keys to
-        // remove first so we don't borrow `self.spans` mutably and
-        // immutably at the same time.
-        let prefix = format!("{canonical}/");
-        let to_remove: Vec<String> = self
-            .spans
-            .keys()
-            .filter(|k| k.as_str() == canonical || k.starts_with(&prefix))
-            .cloned()
-            .collect();
-        for key in to_remove {
-            self.spans.shift_remove(&key);
+        let marker = (parent_loses_last_child)
+            .then(|| layout?.containers.get(&parent_canonical))
+            .flatten()
+            .and_then(|parent| {
+                empty_collection_marker(parent, in_map, &removed, removed_line_break)
+            });
+        self.original_bytes.splice(line_range, inserted);
+        if let Some((at, marker)) = marker {
+            self.original_bytes.splice(at..at, marker);
         }
-        apply_delta(&mut self.spans, delta);
-        delete_value_at(&mut self.value, pointer)?;
-        if parent_loses_last_child
-            && let Some(parent) = layout
-                .as_ref()
-                .and_then(|layout| layout.containers.get(&parent_ptr.as_canonical()))
-        {
-            self.mark_emptied_yaml_collection(&parent_ptr, parent, &removed, removed_line_break);
-        }
-        // Mirror `set_at`: regenerate provenance from the post-edit span
-        // map so the IR view stays consistent across writes.
-        self.provenance = provenance_from_spans(&self.spans);
         Ok(())
     }
 
@@ -3954,7 +3670,7 @@ impl Document {
             .sections
             .iter()
             .any(|(_, section)| section.start == first)
-            .then(|| toml_header(&self.value, parent))
+            .then(|| toml_header(self.value(), parent))
             .flatten()
     }
 
@@ -4003,7 +3719,7 @@ impl Document {
             .filter(|(pointer, _)| pointer.starts_with(&prefix))
             .map(|(_, section)| section.start)
             .min()?;
-        let mut out = toml_header(&self.value, parent)?;
+        let mut out = toml_header(self.value(), parent)?;
         out.extend(entry);
         out.push(b'\n');
         Some((at, with_line_ending_at(bytes, at, out)))
@@ -4061,7 +3777,7 @@ impl Document {
         } else if let Some(empty) = layout.empty_values.get(canonical) {
             Some(empty.end)
         } else {
-            self.spans.get(canonical).map(|span| span.value_range.end)
+            self.span_of(canonical).map(|span| span.value_range.end)
         };
         if let Some(next) = next {
             // A comment line before the next key stays: the item's `-`
@@ -4085,80 +3801,39 @@ impl Document {
         }
         Ok(Some(entry.at..end))
     }
+}
 
-    /// After `del_at` removed the bytes `removed` (ending in the line break
-    /// `removed_line_break`, empty if none) holding the last child of the
-    /// YAML block collection at `parent_ptr`, write an explicit `{}` / `[]`
-    /// for it — past its key's `:` (`key: {}`), its `-`, or its node
-    /// properties; where the child was for a document root — and record the
-    /// empty-container span a fresh parse would.
-    ///
-    /// Leaves the bytes alone for a flow collection (its brackets stay),
-    /// when the removed bytes do not hold the child's whole entry, and when
-    /// the marker position is unknown or was removed with the child
-    /// (`- key: value`, the child on its parent's `-` line).
-    fn mark_emptied_yaml_collection(
-        &mut self,
-        parent_ptr: &Pointer,
-        parent: &crate::parsers::yaml_spans::ContainerLayout,
-        removed: &std::ops::Range<usize>,
-        removed_line_break: &[u8],
-    ) {
-        let is_map = match parent_ptr.resolve(&self.value) {
-            Ok(Value::Map(map)) if map.is_empty() => true,
-            Ok(Value::Array(items)) if items.is_empty() => false,
-            _ => return,
-        };
-        // Only once the child's whole entry is gone: the removed bytes must
-        // start at or before the line its key or `-` is on.
-        let entry_removed = !removed.is_empty()
-            && parent
-                .first_child_line
-                .is_some_and(|line| removed.start <= line);
-        if !parent.block || !entry_removed {
-            return;
-        }
-        let marker: &[u8] = if is_map { b"{}" } else { b"[]" };
-        let (at, inserted) = if parent.top_level {
-            let mut inserted = marker.to_vec();
-            inserted.extend_from_slice(removed_line_break);
-            (removed.start, inserted)
-        } else {
-            match parent.empty_marker_at {
-                Some(at) if at < removed.start => {
-                    let mut inserted = b" ".to_vec();
-                    inserted.extend_from_slice(marker);
-                    (at, inserted)
-                }
-                _ => return,
-            }
-        };
-        self.original_bytes.splice(at..at, inserted.iter().copied());
-        apply_delta(
-            &mut self.spans,
-            SpanRecomputeDelta {
-                at,
-                old_len: 0,
-                new_len: inserted.len(),
-            },
-        );
-        // Past the separating space, if one was inserted.
-        let marker_start = if parent.top_level { at } else { at + 1 };
-        let marker_range = marker_start..marker_start + marker.len();
-        let line_start = line_start(&self.original_bytes, marker_start);
-        self.spans
-            .entry(parent_ptr.as_canonical())
-            .or_insert_with(|| ValueSpan {
-                value_range: marker_range.clone(),
-                line_range: marker_range,
-                indent: u32::try_from(marker_start - line_start + 1).unwrap_or(u32::MAX),
-                context: if is_map {
-                    SpanContext::FlowMapValue
-                } else {
-                    SpanContext::FlowSeqItem
-                },
-            });
+/// Where the explicit `{}` / `[]` goes that a YAML block collection is left
+/// with once the bytes `removed` (ending in the line break
+/// `removed_line_break`, empty if none), which hold its last child, are
+/// gone, and its text — past its key's `:` (`key: {}`), its `-`, or its node
+/// properties; where the child was for a document root.
+///
+/// `None` for a flow collection (its brackets stay), when the removed bytes
+/// do not hold the child's whole entry, and when the marker position is
+/// unknown or is removed with the child (`- key: value`, the child on its
+/// parent's `-` line).
+fn empty_collection_marker(
+    parent: &crate::parsers::yaml_spans::ContainerLayout,
+    is_map: bool,
+    removed: &std::ops::Range<usize>,
+    removed_line_break: &[u8],
+) -> Option<(usize, Vec<u8>)> {
+    // Only once the child's whole entry is gone: the removed bytes must
+    // start at or before the line its key or `-` is on.
+    let entry_removed = !removed.is_empty()
+        && parent
+            .first_child_line
+            .is_some_and(|line| removed.start <= line);
+    if !parent.block || !entry_removed {
+        return None;
     }
+    let marker: &[u8] = if is_map { b"{}" } else { b"[]" };
+    if parent.top_level {
+        return Some((removed.start, [marker, removed_line_break].concat()));
+    }
+    let at = parent.empty_marker_at.filter(|&at| at < removed.start)?;
+    Some((at, [b" ", marker].concat()))
 }
 
 /// Bytes to remove to delete one entry of a flow collection — any JSON
@@ -4601,104 +4276,43 @@ fn skip_blanks_back(bytes: &[u8], pos: usize) -> usize {
 /// NaN equals NaN, and finite floats compare by bits — so a writer that
 /// drops the sign of `-0.0` is caught ([`Value::same_data`]).
 fn first_difference(expected: &Value, actual: &Value, at: &str) -> Option<String> {
+    difference_below(expected, actual).map(|below| format!("{at}{below}"))
+}
+
+/// The pointer of [`first_difference`] from the two nodes on, put together
+/// on the way back: trees that are the same, the usual case, spell none.
+fn difference_below(expected: &Value, actual: &Value) -> Option<String> {
     match (expected, actual) {
         (Value::Map(want), Value::Map(got)) => {
-            let below = |key: &str| format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+            let segment = |key: &str| format!("/{}", key.replace('~', "~0").replace('/', "~1"));
             want.iter()
                 .find_map(|(key, want)| match got.get(key) {
-                    Some(got) => first_difference(want, got, &below(key)),
-                    None => Some(below(key)),
+                    Some(got) => {
+                        difference_below(want, got).map(|below| segment(key) + below.as_str())
+                    }
+                    None => Some(segment(key)),
                 })
                 .or_else(|| {
                     got.keys()
-                        .find(|key| !want.contains_key(*key))
-                        .map(|key| below(key))
+                        .find(|key| !want.contains_key(key))
+                        .map(|key| segment(key))
                 })
         }
         (Value::Array(want), Value::Array(got)) => {
             if want.len() != got.len() {
-                return Some(at.to_owned());
+                return Some(String::new());
             }
             want.iter()
                 .zip(got)
                 .enumerate()
-                .find_map(|(i, (want, got))| first_difference(want, got, &format!("{at}/{i}")))
+                .find_map(|(i, (want, got))| {
+                    difference_below(want, got).map(|below| format!("/{i}{below}"))
+                })
         }
         // NaN equals no float, YAML holds `.nan` / `.inf` as literals a
         // TOML `nan` / `inf` reads back as floats, and `-0.0 == 0.0`.
         (want, got) if want.same_data(got) => None,
-        _ => Some(at.to_owned()),
-    }
-}
-
-/// Build a [`ProvenanceMap`] from a [`SpanMap`] by emitting one
-/// [`Provenance::Original`] entry per pointer, sharing the same canonical
-/// keys.
-///
-/// Every populated span yields `Original { pointer, span: Some(span),
-/// inline_offset: None }`; the read-only parser path does not call this
-/// helper — it leaves `Document::provenance` empty so `as_ir().provenance`
-/// reports "no provenance available" for every lookup.
-///
-/// Inline-offset population is the parser's job (`add-validation-and-extended-formats`
-/// Phase 2): YAML block scalars and markdown fenced code blocks override
-/// `inline_offset` post-construction by writing a richer entry directly
-/// into `Document::provenance`. See `parsers::yaml_spans` and
-/// `parsers::markdown` for the populated branches; every other format
-/// keeps the `None` default produced here.
-fn provenance_from_spans(spans: &SpanMap) -> ProvenanceMap {
-    let mut map = ProvenanceMap::with_capacity(spans.len());
-    for (canonical, span) in spans {
-        // Re-parse the canonical pointer string so the structured
-        // [`Pointer`] inside `Original` matches the canonical key. A span
-        // under an empty key (`{"": 1}`, YAML `? &a`) has a pointer with an
-        // empty segment, which `Pointer::parse` rejects: no pointer can
-        // address that node, so it gets no provenance.
-        let Ok(pointer) = Pointer::parse(canonical) else {
-            tracing::debug!(pointer = %canonical, "no provenance for an unaddressable span");
-            continue;
-        };
-        map.insert(
-            canonical.clone(),
-            Provenance::original(pointer, Some(span.clone())),
-        );
-    }
-    map
-}
-
-/// Apply a signed shift to a `usize`, saturating on negative overflow.
-fn signed_extend(value: usize, shift: isize) -> usize {
-    if shift >= 0 {
-        value.saturating_add(shift as usize)
-    } else {
-        value.saturating_sub(shift.unsigned_abs())
-    }
-}
-
-/// Locate the byte offset where `scalar_bytes` begins inside `fragment`.
-///
-/// The insertion renderers always emit the value as the last meaningful
-/// token in the fragment — `<prefix>: <value>` for JSON / YAML,
-/// `<prefix> = <value>` for TOML, optionally followed by a trailing `\n`.
-/// We therefore look for the rightmost occurrence of `scalar_bytes` inside
-/// the fragment. Returns `0` when the scalar can't be located (should
-/// never happen with the registered renderers, but the conservative
-/// fallback keeps span arithmetic well-defined and observable in tests).
-fn locate_value_in_fragment(fragment: &[u8], scalar_bytes: &[u8]) -> usize {
-    if scalar_bytes.is_empty() || fragment.len() < scalar_bytes.len() {
-        return 0;
-    }
-    // Search rightmost-first so a value that happens to also appear inside
-    // an escaped key isn't mistakenly matched.
-    let mut i = fragment.len() - scalar_bytes.len();
-    loop {
-        if &fragment[i..i + scalar_bytes.len()] == scalar_bytes {
-            return i;
-        }
-        if i == 0 {
-            return 0;
-        }
-        i -= 1;
+        _ => Some(String::new()),
     }
 }
 
@@ -4829,19 +4443,17 @@ fn format_specific_splice(
 }
 
 /// What replaces the node properties `props` of an empty node (empty
-/// without any) when it gets the value `rendered`, and the offset of the
-/// value in it. Anchors stay; tags of the core schema go, as they would
+/// without any) when it gets the value `rendered`. Anchors stay; tags of the core schema go, as they would
 /// retype the new value (`!!str` turns `5` into `"5"`). Without
 /// properties a blank separates the value from the `:` / `-` before it.
-fn empty_node_replacement(props: &[u8], rendered: &[u8], tags: &CoreTags) -> (Vec<u8>, usize) {
+fn empty_node_replacement(props: &[u8], rendered: &[u8], tags: &CoreTags) -> Vec<u8> {
     let mut out = Vec::with_capacity(props.len() + rendered.len() + 1);
     if props.is_empty() {
         out.push(b' ');
     }
     out.append(&mut kept_properties(props, tags));
-    let offset = out.len();
     out.extend_from_slice(rendered);
-    (out, offset)
+    out
 }
 
 /// The `#` of the first line between the line holding `from` and `to`
@@ -5538,15 +5150,6 @@ fn toml_empty_parent_splice(
     (close_pos, out)
 }
 
-/// Walk `pointer` through the in-memory `Value` tree and return the canonical
-/// form of the longest existing prefix.
-///
-/// This is the write-side counterpart to [`longest_existing_prefix`]: parser
-/// span maps only record scalar leaves (containers do not get their own
-/// `ValueSpan`), so a SpanMap-only walk under-reports the matched prefix for
-/// write errors whose pointer descends through container keys. The Value
-/// tree has the truth and is the source the read-side [`Pointer::resolve`]
-/// already uses.
 /// How many leading segments of `pointer` resolve in `root`.
 fn existing_prefix_len(root: &Value, pointer: &Pointer) -> usize {
     let segments = pointer.segments();
@@ -5664,7 +5267,7 @@ fn set_value_at(root: &mut Value, pointer: &Pointer, value: Value) -> Result<()>
                     return Ok(());
                 }
                 if !map.contains_key(k) {
-                    map.insert(k.clone(), Value::Map(IndexMap::new()));
+                    map.insert(k.clone(), Value::Map(Map::new()));
                 }
                 current = map.get_mut(k).expect("just inserted or already present");
                 matched.push(Segment::Key(k.clone()));
@@ -5924,10 +5527,25 @@ impl fmt::Display for Value {
     }
 }
 
+/// Whether the tree of a JSON document was made yet makes no difference.
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.original_bytes == other.original_bytes
+            && self.nodes == other.nodes
+            && self.format == other.format
+            && self.multi_doc == other.multi_doc
+            && self.frontmatter_payload == other.frontmatter_payload
+            && self.write_aware == other.write_aware
+            && self.layout == other.layout
+            && self.rewrite == other.rewrite
+            && self.value() == other.value()
+    }
+}
+
 impl fmt::Display for Document {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.multi_doc
-            && let Value::Array(docs) = &self.value
+            && let Value::Array(docs) = self.value()
         {
             for (i, d) in docs.iter().enumerate() {
                 if i > 0 {
@@ -5937,7 +5555,7 @@ impl fmt::Display for Document {
             }
             return Ok(());
         }
-        write!(f, "{}", self.value)
+        write!(f, "{}", self.value())
     }
 }
 
@@ -5977,8 +5595,8 @@ impl From<Vec<Value>> for Value {
     }
 }
 
-impl From<IndexMap<String, Value>> for Value {
-    fn from(value: IndexMap<String, Value>) -> Self {
+impl From<Map> for Value {
+    fn from(value: Map) -> Self {
         Self::Map(value)
     }
 }
@@ -6026,31 +5644,35 @@ mod tests {
     use crate::format::Format;
     use pretty_assertions::assert_eq;
 
-    /// Build a `ValueSpan` for a single-line block-mapping scalar covering
-    /// `[start..end)` for the value and `[line_start..line_end)` for the
-    /// physical line. Centralising the boilerplate keeps each test focused
-    /// on the behaviour under inspection rather than struct construction.
-    fn block_map_span(
-        value_start: usize,
-        value_end: usize,
-        line_start: usize,
-        line_end: usize,
-    ) -> ValueSpan {
-        ValueSpan {
-            value_range: value_start..value_end,
-            line_range: line_start..line_end,
-            indent: 0,
-            context: SpanContext::BlockMapValue,
-        }
+    /// The write-aware document `bytes` are.
+    fn reparsed(bytes: &[u8], format: FormatTag) -> Document {
+        parse_again(format, bytes)
+            .expect("a format with textual edits")
+            .expect("parses")
     }
 
-    /// Helper: build a single-key Map with one `i64` entry. Used by tests
-    /// that need a tree-shaped `Value` matching the manually-built
-    /// `original_bytes` / `SpanMap`.
     fn map_one(key: &str, value: Value) -> Value {
-        let mut m = IndexMap::new();
+        let mut m = Map::new();
         m.insert(key.to_owned(), value);
         Value::Map(m)
+    }
+
+    /// The nodes of `# a<U+2028>b: 1` know `/c`, the value does not: to its
+    /// reader the separator ends the comment, and the file is a stream.
+    #[test]
+    fn an_edit_of_a_path_that_only_the_nodes_know_does_not_find_it() {
+        let text = "# a\u{2028}b: 1\n---\nk: {c: 1}\nm:\n  c: 2\nc: 3\n";
+        let pointer = Pointer::parse("/c").expect("pointer parses");
+        let parse =
+            || crate::parsers::parse_yaml_stream_with_spans(text.as_bytes()).expect("parses");
+        let mut set = parse();
+        let err = set.set_at(&pointer, Value::Int(9)).expect_err("no /c");
+        assert!(matches!(err, Error::Path { .. }), "{err:?}");
+        assert_eq!(set.original_bytes(), text.as_bytes());
+        let mut del = parse();
+        let err = del.del_at(&pointer).expect_err("no /c");
+        assert!(matches!(err, Error::Path { .. }), "{err:?}");
+        assert_eq!(del.original_bytes(), text.as_bytes());
     }
 
     #[test]
@@ -6063,7 +5685,7 @@ mod tests {
         assert_eq!(Value::BigFloat("1.0".into()).type_name(), "float");
         assert_eq!(Value::String("x".into()).type_name(), "string");
         assert_eq!(Value::Array(vec![]).type_name(), "array");
-        assert_eq!(Value::Map(IndexMap::new()).type_name(), "object");
+        assert_eq!(Value::Map(Map::new()).type_name(), "object");
     }
 
     #[test]
@@ -6148,20 +5770,7 @@ mod tests {
 
     #[test]
     fn set_at_in_span_replaces_value_bytes_with_yaml_renderer() {
-        // After M2 §3 the YAML renderer is registered, so an in-span
-        // `set_at` with a populated `SpanMap` must perform the byte-splice
-        // replacement and update both `original_bytes` and the in-memory
-        // value tree. Pre-§3 this same assertion expected `WriteUnavailable`
-        // — the renderer registration in `textual_edit::renderer_for_format`
-        // is what flipped the contract.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(3, 4, 0, 5));
-        let mut doc = Document::with_spans(
-            map_one("a", Value::Int(3)),
-            b"a: 3\n".to_vec(),
-            spans,
-            FormatTag::Yaml,
-        );
+        let mut doc = reparsed(b"a: 3\n", FormatTag::Yaml);
         let pointer = Pointer::parse("/a").unwrap();
         doc.set_at(&pointer, Value::Int(5))
             .expect("set_at must succeed once YAML renderer is registered");
@@ -6175,8 +5784,7 @@ mod tests {
             Value::Map(m) => assert_eq!(m.get("a"), Some(&Value::Int(5))),
             other => panic!("expected map, got: {other:?}"),
         }
-        // The span for the modified pointer is patched in place; here the
-        // new bytes happen to be the same length, so the range is unchanged.
+        // The new bytes happen to be as long, so the range is unchanged.
         let span_a = doc.span_at(&pointer).expect("/a span still present");
         assert_eq!(
             span_a.value_range,
@@ -6189,16 +5797,14 @@ mod tests {
     fn set_at_missing_pointer_for_xml_returns_error() {
         // XML has no registered `InsertionRenderer` (mkdir-p is not yet wired
         // for XML's conventional-key shape) and no registered scalar
-        // renderer either — so a pointer the SpanMap doesn't contain must
+        // renderer either — so a pointer that names nothing must
         // surface either `Error::WriteUnavailable` or `Error::Path` rather
         // than mutating the bytes. This is the regression guard the
         // mkdir-p task spec mandates: read-only formats stay read-only.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(3, 4, 0, 5));
-        let mut doc = Document::with_spans(
+        let mut doc = Document::with_nodes(
             map_one("a", Value::Int(3)),
             b"<root><a>3</a></root>".to_vec(),
-            spans,
+            NodeTable::default(),
             FormatTag::Xml,
         );
         let pointer = Pointer::parse("/x").unwrap();
@@ -6230,7 +5836,7 @@ mod tests {
         // Bug #1 contract: `dq set /a/c VAL` on `{"a":{"b":1}}` must succeed
         // by splicing the new sibling next to `/a/b`. Verifies both the
         // rendered bytes and the in-memory `Value` tree, plus that the new
-        // pointer now has a SpanMap entry so a follow-up `set_at(/a/c, V2)`
+        // pointer now has a position so a follow-up `set_at(/a/c, V2)`
         // routes through the in-span replace path (idempotency).
         let bytes = br#"{"a":{"b":1}}"#;
         let mut doc = crate::parsers::json::Json.parse(bytes).expect("parse JSON");
@@ -6246,10 +5852,10 @@ mod tests {
         // Tree mirrors the bytes.
         let added = pointer.resolve(doc.value()).expect("Value tree has /a/c");
         assert_eq!(added, &Value::Int(42));
-        // SpanMap carries an entry for the new pointer.
+        // the new pointer has a position.
         assert!(
             doc.span_at(&pointer).is_some(),
-            "mkdir-p must record a SpanMap entry for the new pointer so subsequent set_at routes through the in-span replace path",
+            "mkdir-p must record a position for the new pointer so subsequent set_at routes through the in-span replace path",
         );
     }
 
@@ -6282,7 +5888,7 @@ mod tests {
         assert_eq!(added, &Value::Int(42));
         assert!(
             doc.span_at(&pointer).is_some(),
-            "mkdir-p must record a SpanMap entry for the new pointer",
+            "mkdir-p must record a position for the new pointer",
         );
     }
 
@@ -6309,7 +5915,7 @@ mod tests {
         assert_eq!(added, &Value::Int(42));
         assert!(
             doc.span_at(&pointer).is_some(),
-            "mkdir-p must record a SpanMap entry for the new pointer",
+            "mkdir-p must record a position for the new pointer",
         );
     }
 
@@ -6317,7 +5923,7 @@ mod tests {
     fn set_at_mkdir_p_is_idempotent_in_json() {
         // Idempotency contract: applying the same mkdir-p set twice must
         // yield byte-identical output (second call routes through the
-        // in-span replace path because the first inserted a SpanMap entry).
+        // in-span replace path because the first inserted a position).
         let bytes = br#"{"a":{"b":1}}"#;
         let mut doc = crate::parsers::json::Json.parse(bytes).expect("parse JSON");
         let pointer = Pointer::parse("/a/c").unwrap();
@@ -6377,7 +5983,7 @@ mod tests {
         assert_eq!(added, &Value::Int(42));
         assert!(
             doc.span_at(&pointer).is_some(),
-            "mkdir-p must record a SpanMap entry for the new pointer so a follow-up set_at routes through the in-span replace path",
+            "mkdir-p must record a position for the new pointer so a follow-up set_at routes through the in-span replace path",
         );
     }
 
@@ -6400,7 +6006,7 @@ mod tests {
         assert_eq!(added, &Value::Int(42));
         assert!(
             doc.span_at(&pointer).is_some(),
-            "mkdir-p must record a SpanMap entry for the new pointer",
+            "mkdir-p must record a position for the new pointer",
         );
     }
 
@@ -6424,7 +6030,7 @@ mod tests {
         assert_eq!(added_in_doc, &Value::Int(42));
         assert!(
             doc.span_at(&pointer).is_some(),
-            "mkdir-p must record a SpanMap entry for the new pointer",
+            "mkdir-p must record a position for the new pointer",
         );
     }
 
@@ -6433,7 +6039,7 @@ mod tests {
         // Idempotency: running the same empty-parent set twice must yield
         // byte-identical output. The first call goes through the empty-
         // parent splice path; the second routes through the in-span
-        // replace path because the first inserted a SpanMap entry for the
+        // replace path because the first inserted a position for the
         // new leaf.
         let bytes = b"{}";
         let mut doc = crate::parsers::json::Json.parse(bytes).expect("parse JSON");
@@ -6458,12 +6064,10 @@ mod tests {
         // `WriteUnavailable` rather than silently no-op'ing. Pre-§5 the
         // same assertion targeted JSON; §5 flipped JSON to a registered
         // renderer so this test now covers JSONL.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(5, 6, 0, 7));
-        let mut doc = Document::with_spans(
+        let mut doc = Document::with_nodes(
             map_one("a", Value::Int(3)),
             b"{\"a\":3}\n".to_vec(),
-            spans,
+            NodeTable::default(),
             FormatTag::Jsonl,
         );
         let pointer = Pointer::parse("/a").unwrap();
@@ -6487,16 +6091,8 @@ mod tests {
     #[test]
     fn set_at_in_span_replaces_value_bytes_with_json_renderer() {
         // §5 contract mirror of `set_at_in_span_replaces_value_bytes_with_yaml_renderer`:
-        // a write-aware JSON document with a populated SpanMap must perform
-        // the byte-splice replacement once the JSON renderer is registered.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(6, 7, 0, 8));
-        let mut doc = Document::with_spans(
-            map_one("a", Value::Int(3)),
-            b"{\"a\": 3}".to_vec(),
-            spans,
-            FormatTag::Json,
-        );
+        // a write-aware JSON document gets the byte-splice replacement.
+        let mut doc = reparsed(b"{\"a\": 3}", FormatTag::Json);
         let pointer = Pointer::parse("/a").unwrap();
         doc.set_at(&pointer, Value::Int(5))
             .expect("set_at must succeed once JSON renderer is registered");
@@ -6514,16 +6110,8 @@ mod tests {
     #[test]
     fn set_at_in_span_replaces_value_bytes_with_toml_renderer() {
         // §4 contract mirror of `set_at_in_span_replaces_value_bytes_with_yaml_renderer`:
-        // a write-aware TOML document with a populated SpanMap must perform
-        // the byte-splice replacement once the TOML renderer is registered.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(4, 5, 0, 6));
-        let mut doc = Document::with_spans(
-            map_one("a", Value::Int(3)),
-            b"a = 3\n".to_vec(),
-            spans,
-            FormatTag::Toml,
-        );
+        // a write-aware TOML document gets the byte-splice replacement.
+        let mut doc = reparsed(b"a = 3\n", FormatTag::Toml);
         let pointer = Pointer::parse("/a").unwrap();
         doc.set_at(&pointer, Value::Int(5))
             .expect("set_at must succeed once TOML renderer is registered");
@@ -6544,20 +6132,7 @@ mod tests {
         // `b: 2\n` line, leaving `a: 1\nc: 3\n`. The trailing newline is
         // included in `line_range` precisely so `del_at` doesn't leave
         // blank lines behind.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(3, 4, 0, 5));
-        spans.insert("/b".into(), block_map_span(8, 9, 5, 10));
-        spans.insert("/c".into(), block_map_span(13, 14, 10, 15));
-        let mut value = IndexMap::new();
-        value.insert("a".into(), Value::Int(1));
-        value.insert("b".into(), Value::Int(2));
-        value.insert("c".into(), Value::Int(3));
-        let mut doc = Document::with_spans(
-            Value::Map(value),
-            b"a: 1\nb: 2\nc: 3\n".to_vec(),
-            spans,
-            FormatTag::Yaml,
-        );
+        let mut doc = reparsed(b"a: 1\nb: 2\nc: 3\n", FormatTag::Yaml);
         let pointer = Pointer::parse("/b").unwrap();
         doc.del_at(&pointer).expect("del_at /b must succeed");
         assert_eq!(
@@ -6571,24 +6146,8 @@ mod tests {
     fn del_at_recompute_shifts_subsequent_spans() {
         // After deleting `/b` (5 bytes for `b: 2\n`), span `/a` is to the
         // left of the edit and must NOT move; span `/c` was at byte 13
-        // and must shift left by 5 to byte 8. Anchoring this test prevents
-        // a regression where `apply_delta` is dropped from `del_at` (the
-        // bug would manifest as stale spans referring to bytes past the
-        // end of the splice'd buffer).
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(3, 4, 0, 5));
-        spans.insert("/b".into(), block_map_span(8, 9, 5, 10));
-        spans.insert("/c".into(), block_map_span(13, 14, 10, 15));
-        let mut value = IndexMap::new();
-        value.insert("a".into(), Value::Int(1));
-        value.insert("b".into(), Value::Int(2));
-        value.insert("c".into(), Value::Int(3));
-        let mut doc = Document::with_spans(
-            Value::Map(value),
-            b"a: 1\nb: 2\nc: 3\n".to_vec(),
-            spans,
-            FormatTag::Yaml,
-        );
+        // and must shift left by 5 to byte 8.
+        let mut doc = reparsed(b"a: 1\nb: 2\nc: 3\n", FormatTag::Yaml);
         let pointer = Pointer::parse("/b").unwrap();
         doc.del_at(&pointer).expect("del_at /b must succeed");
 
@@ -6620,29 +6179,10 @@ mod tests {
 
     #[test]
     fn del_at_removes_subspans_of_deleted_pointer() {
-        // When `/a` is deleted, every span recorded under `/a/...` must
-        // also disappear. Otherwise downstream `set_at` calls would
-        // resolve into bytes that no longer exist — and the in-memory
-        // value tree, which IS pruned, would silently disagree with the
-        // span map.
-        //
-        // Bytes: `a:\n  x: 1\n  y: 2\n` = 3 + 7 + 7 = 17 bytes total.
-        // The `/a` span covers the whole structure (line_range 0..17);
-        // `/a/x` lives at byte 8 in line `[3..10)`; `/a/y` at byte 15
-        // in line `[10..17)`.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(0, 0, 0, 17));
-        spans.insert("/a/x".into(), block_map_span(8, 9, 3, 10));
-        spans.insert("/a/y".into(), block_map_span(15, 16, 10, 17));
-        let mut inner = IndexMap::new();
-        inner.insert("x".into(), Value::Int(1));
-        inner.insert("y".into(), Value::Int(2));
-        let mut doc = Document::with_spans(
-            map_one("a", Value::Map(inner)),
-            b"a:\n  x: 1\n  y: 2\n".to_vec(),
-            spans,
-            FormatTag::Yaml,
-        );
+        // When `/a` is deleted, every span recorded under `/a/...` must go
+        // with it, or a later edit would resolve into bytes that no longer
+        // exist.
+        let mut doc = reparsed(b"a:\n  x: 1\n  y: 2\n", FormatTag::Yaml);
         let pointer = Pointer::parse("/a").unwrap();
         doc.del_at(&pointer).expect("del_at /a must succeed");
 
@@ -6715,7 +6255,7 @@ mod tests {
         let mut doc = parsed(&crate::parsers::Csv, "n,a\nx,1\ny,2\n");
         doc.del_at(&Pointer::parse("/0").unwrap()).unwrap();
         assert_eq!(doc.original_bytes(), b"n,a\ny,2\n");
-        let mut row = IndexMap::new();
+        let mut row = Map::new();
         row.insert("n".to_owned(), Value::String("w".to_owned()));
         row.insert("a".to_owned(), Value::Int(0));
         doc.insert_at(&Pointer::parse("/0").unwrap(), Value::Map(row))
@@ -6788,17 +6328,8 @@ mod tests {
     #[test]
     fn del_at_root_returns_delete_root() {
         // Even on a write-aware document the root pointer cannot be
-        // deleted — that would empty the file. A populated `spans` map
-        // proves the early `WriteUnavailable` check is past, so we know
-        // the root rejection is happening for the right reason.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(3, 4, 0, 5));
-        let mut doc = Document::with_spans(
-            map_one("a", Value::Int(3)),
-            b"a: 3\n".to_vec(),
-            spans,
-            FormatTag::Yaml,
-        );
+        // deleted — that would empty the file.
+        let mut doc = reparsed(b"a: 3\n", FormatTag::Yaml);
         let result = doc.del_at(&Pointer::default());
         match result {
             Err(Error::Path { kind, .. }) => assert_eq!(
@@ -6812,17 +6343,9 @@ mod tests {
 
     #[test]
     fn del_at_missing_pointer_returns_missing_key() {
-        // del_at on a populated SpanMap that doesn't contain the pointer
-        // must surface a structured Path/MissingKey — not WriteUnavailable
+        // del_at of a pointer that names nothing must surface a structured Path/MissingKey — not WriteUnavailable
         // (the document IS write-aware) and not a panic.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(3, 4, 0, 5));
-        let mut doc = Document::with_spans(
-            map_one("a", Value::Int(3)),
-            b"a: 3\n".to_vec(),
-            spans,
-            FormatTag::Yaml,
-        );
+        let mut doc = reparsed(b"a: 3\n", FormatTag::Yaml);
         let pointer = Pointer::parse("/x").unwrap();
         let result = doc.del_at(&pointer);
         match result {
@@ -6841,7 +6364,7 @@ mod tests {
         // `matched_prefix` — not an empty string. Bug #7 reported that
         // `dq set config.yaml /spec/strategy/type X` on a doc containing
         // `{"spec":{"replicas":3}}` produced `matched up to ''` because the
-        // parser SpanMap only records scalar leaves; walking the Value tree
+        // readers only give scalar leaves a span; walking the Value tree
         // (which records every container) is required to compute the prefix.
         // A missing chain is created now; one under a scalar still fails.
         let mut doc = crate::parsers::parse_json_with_spans(b"{\"spec\":{\"replicas\":3}}")
@@ -7112,6 +6635,20 @@ mod tests {
         assert!(!a.same_data(&tree(serde_json::json!({"a": 1, "b": [1, {"c": 3}]}))));
         assert!(!a.same_data(&tree(serde_json::json!({"a": 1}))));
         assert!(!a.same_data(&tree(serde_json::json!([1]))));
+    }
+
+    #[test]
+    fn a_document_without_its_source_is_written_from_its_tree() {
+        let json = crate::format::by_name("json").expect("json");
+        let doc = json.parse(b"{\"a\":   1}").expect("parse");
+        let written = |doc: &Document| {
+            let mut out = Vec::new();
+            json.write(doc, &mut out).expect("write");
+            String::from_utf8(out).expect("UTF-8")
+        };
+        assert_eq!(written(&doc), "{\"a\":   1}");
+        assert_eq!(doc.without_source().value(), doc.value());
+        assert_eq!(written(&doc.without_source()), "{\n  \"a\": 1\n}\n");
     }
 
     #[test]
@@ -7601,60 +7138,6 @@ mod tests {
         // A comment to the end of the input ends there.
         assert_eq!(skip_blanks_and_comments(b" # c", 0), 4);
         assert_eq!(skip_blanks_and_comments(b"", 0), 0);
-    }
-
-    #[test]
-    fn del_at_recompute_only_shifts_spans_after_edit_end() {
-        // Three sibling spans on synthesized bytes — `/a` left of edit,
-        // `/b` is the edit target, `/c` to the right. After del_at(/b)
-        // shrinks the buffer by 5 bytes, /a must be untouched and /c
-        // must shift left by 5. This is the same shape as the
-        // del_at_recompute_shifts_subsequent_spans test but uses a
-        // tighter byte layout to exercise the apply_delta boundary
-        // condition: span /c starts at byte 20, edit_end = 5+5 = 10, so
-        // 20 > 10 means /c shifts. If apply_delta ever flipped the
-        // comparison to `>` instead of `>=` for example, /c would still
-        // shift here but `/at_boundary` (would-be at byte 10) wouldn't —
-        // we don't add that span because del_at's caller never produces
-        // an at-boundary span for the `del_at` path; this tests the
-        // common case.
-        let mut spans = SpanMap::new();
-        spans.insert("/a".into(), block_map_span(0, 3, 0, 5));
-        spans.insert("/b".into(), block_map_span(8, 9, 5, 10));
-        spans.insert("/c".into(), block_map_span(20, 25, 10, 30));
-        let mut value = IndexMap::new();
-        value.insert("a".into(), Value::Int(1));
-        value.insert("b".into(), Value::Int(2));
-        value.insert("c".into(), Value::String("hello".into()));
-        let mut doc = Document::with_spans(
-            Value::Map(value),
-            b"a: 123\nb: 2\n     hello                  \n".to_vec(),
-            spans,
-            FormatTag::Yaml,
-        );
-        let pointer = Pointer::parse("/b").unwrap();
-        // The bytes are a synthetic layout that does not read back as the
-        // tree: exercise the splice without the read-back check.
-        doc.del_at_unchecked(&pointer, &LayoutCache::new())
-            .expect("del_at /b must succeed");
-
-        let span_a = doc
-            .span_at(&Pointer::parse("/a").unwrap())
-            .expect("/a span");
-        assert_eq!(
-            span_a.value_range,
-            0..3,
-            "spans wholly before the edit must not move",
-        );
-        let span_c = doc
-            .span_at(&Pointer::parse("/c").unwrap())
-            .expect("/c span");
-        assert_eq!(
-            span_c.value_range,
-            15..20,
-            "spans after the edit shift by `-(old_len - new_len)` = -5",
-        );
-        assert_eq!(span_c.line_range, 5..25);
     }
 
     #[test]

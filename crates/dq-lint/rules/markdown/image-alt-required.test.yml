@@ -11,3 +11,15 @@ tests:
       ![A red sphere on a blue background](https://example.com/photo.png)
     expected:
       violations: []
+  - name: a no-break space is alt text
+    input: |
+      ![&nbsp;](https://example.com/photo.png)
+    expected:
+      violations: []
+  - name: white space alone fires
+    input: |
+      ![ ](https://example.com/photo.png)
+    expected:
+      violations:
+        - rule: markdown.image-alt-required
+          message_contains: "photo.png"

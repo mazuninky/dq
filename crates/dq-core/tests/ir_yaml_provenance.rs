@@ -24,7 +24,7 @@
 
 use dq_core::document::FormatTag;
 use dq_core::parsers::yaml_spans::parse_yaml_with_spans;
-use dq_core::{InlineBaseline, Pointer, Provenance};
+use dq_core::{InlineBaseline, Pointer};
 
 /// Inline YAML fixture with a top comment, a same-line trailing comment, and
 /// a nested mapping. Three leaves: `/name`, `/spec/replicas`, `/spec/image`.
@@ -58,7 +58,7 @@ fn every_leaf_pointer_resolves_to_the_same_span_via_ir_and_spans() {
         // Path 2: the SpanMap directly. Both must be byte-identical because
         // the IR's `ProvenanceMap` is derived from this same `SpanMap`.
         let canonical = pointer.as_canonical();
-        let direct_span = doc.spans().get(&canonical).unwrap_or_else(|| {
+        let direct_span = doc.spans().shift_remove(&canonical).unwrap_or_else(|| {
             panic!("SpanMap must contain a span for the same canonical key `{canonical}`")
         });
 
@@ -85,33 +85,14 @@ fn provenance_for_every_leaf_is_original_with_some_span() {
 
     for pointer_str in ["/name", "/spec/replicas", "/spec/image"] {
         let pointer = Pointer::parse(pointer_str).expect("fixture pointer parses");
-        match doc.as_ir().provenance_for(&pointer) {
-            Some(Provenance::Original {
-                pointer: p,
-                span,
-                inline_offset,
-            }) => {
-                assert_eq!(
-                    &p.as_canonical(),
-                    &pointer.as_canonical(),
-                    "the structured pointer inside Original must round-trip to the \
-                     same canonical key under which the entry is stored",
-                );
-                assert!(
-                    span.is_some(),
-                    "every leaf in a write-aware YAML doc must carry Some(span); \
-                     `{pointer_str}` had None",
-                );
-                assert!(
-                    inline_offset.is_none(),
-                    "plain / quoted YAML scalars MUST have inline_offset = None — \
-                     only block scalars (`|`, `>`, `|-`, `>-`) opt in to the \
-                     inline-offset baseline; `{pointer_str}` is a plain scalar \
-                     and must not carry one",
-                );
-            }
-            other => panic!("expected Original{{Some(span)}} for `{pointer_str}`, got: {other:?}"),
-        }
+        assert!(
+            doc.as_ir().span_for(&pointer).is_some(),
+            "every leaf has a position; `{pointer_str}` had none",
+        );
+        assert!(
+            doc.as_ir().inline_offset_for(&pointer).is_none(),
+            "only block scalars have a baseline; `{pointer_str}` is a plain scalar",
+        );
     }
 }
 
@@ -129,30 +110,10 @@ fn block_scalar_at_script_carries_inline_baseline_via_both_paths() {
     let doc = parse_yaml_with_spans(bytes).expect("write-aware YAML parse must succeed");
     let pointer = Pointer::parse("/script").expect("/script parses");
 
-    // Path 1: pattern-match the underlying provenance entry.
-    match doc.as_ir().provenance_for(&pointer) {
-        Some(Provenance::Original {
-            inline_offset,
-            span,
-            ..
-        }) => {
-            assert!(
-                span.is_some(),
-                "block scalar must still carry a ValueSpan — write-aware path produces both",
-            );
-            assert_eq!(
-                *inline_offset,
-                Some(InlineBaseline {
-                    byte_start: 0,
-                    line: 1,
-                    col: 1,
-                }),
-                "Provenance::Original.inline_offset MUST be Some(0,1,1) for a YAML \
-                 block scalar; composite-rule projection (Phase 4) reads this baseline",
-            );
-        }
-        other => panic!("expected Original for /script, got: {other:?}"),
-    }
+    assert!(
+        doc.as_ir().span_for(&pointer).is_some(),
+        "a block scalar has a position as well",
+    );
 
     // Path 2: the public lookup helper must agree.
     let helper = doc.as_ir().inline_offset_for(&pointer);
@@ -163,7 +124,7 @@ fn block_scalar_at_script_carries_inline_baseline_via_both_paths() {
     };
     assert_eq!(
         helper,
-        Some(&expected),
+        Some(expected),
         "Ir::inline_offset_for must agree with the underlying \
          Provenance::Original.inline_offset field",
     );

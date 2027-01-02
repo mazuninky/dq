@@ -160,8 +160,7 @@ fn json_value_only_writer_uses_two_space_indent() {
     // path — exercised by `dq convert` from another format. Build a
     // value-only Document explicitly to test it.
     use dq_core::FormatTag;
-    use indexmap::IndexMap;
-    let mut map = IndexMap::new();
+    let mut map = dq_core::Map::new();
     map.insert("a".into(), Value::Array(vec![Value::Int(1), Value::Int(2)]));
     let doc = Document::value_only(Value::Map(map), FormatTag::Json);
     let out = write_to_string("json", &doc);

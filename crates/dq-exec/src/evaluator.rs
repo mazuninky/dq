@@ -28,19 +28,15 @@
 //! is only a part of what it checks. [`Evaluator::run_facts`] runs those.
 //!
 //! A rule on text ([`Check::Pattern`]) is left out too: it is about the bytes
-//! of a file, not about a document. [`Evaluator::evaluate_text_reporting`] runs
-//! those, once per file, by the same pipeline without the steps 3 and 5.
+//! of a file, not about a document. [`FileEvaluation::text`] runs those, once per
+//! file, by the same pipeline without the steps 3 and 5.
 //!
 //! ## Position metadata
 //!
-//! Phase 2 of `add-ir-foundation` switched the evaluator to take a
-//! borrowed [`dq_core::Ir<'_>`] instead of a `serde_json::Value`. The
-//! IR carries the parser's `original_bytes` and a provenance map keyed
-//! by canonical RFC 6901 pointer strings. Rules now have a typed
-//! `loc.pointer` expression: when it produces a non-empty pointer
-//! string, the evaluator looks the pointer up via
-//! [`dq_core::Ir::line_col_for`] and resolves `(line, col)` from the
-//! source bytes. The legacy `loc.line` path stays as a fallback so M8
+//! The evaluator takes a borrowed [`dq_core::Ir<'_>`], which knows where
+//! the nodes of its value stand. A rule's `loc.pointer` names a node, and
+//! [`dq_core::Ir::line_col_for`] resolves it to `(line, col)`. The legacy
+//! `loc.line` path stays as a fallback so M8
 //! rules keep working unchanged.
 //!
 //! ## Robustness
@@ -55,7 +51,7 @@
 //! beside the diagnostics by [`Evaluator::evaluate`] so a caller can act
 //! on it: the fixture runner fails the case. `dq lint`, which fails the run
 //! when what it found may be wrong ([`RuleErrorStage::fails_run`]), takes
-//! those from [`Evaluator::evaluate_reporting`]; the others are logged as a
+//! those from [`Evaluator::file`]; the others are logged as a
 //! `tracing::warn!`, as [`Evaluator::evaluate_file`]
 //! (`dq lint --allow-rule-errors`) logs them all. Fall-through cases that
 //! are normal (a `loc.pointer` with no span, a `loc.line` that returns a
@@ -70,15 +66,17 @@ use indexmap::IndexSet;
 use crate::composite::{
     CompiledCompositeCheck, MAX_EXTRACT_DEPTH, compile_composite, run_composite,
 };
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, Severity};
 use crate::error::{ExecError, Result};
 use crate::exceptions::{
     CompiledException, ExceptionRun, ExceptionUse, SuppressedFinding, compile_exceptions,
 };
 use crate::file_globs::FileGlobs;
+use crate::finding_limit::{Finding, FindingLimit};
 use crate::over_files::{CompiledCollect, RunFacts, compile_collect};
 use crate::pattern::{CompiledPattern, Text, TextViolation};
 use crate::rule::{Check, Rule};
+use crate::rule_input::RuleInput;
 use crate::ruleset::{RuleSet, RuleSource};
 use crate::schema_check::{
     CompiledSchemaCheck, compile_from_embedded, compile_from_file, compile_inline,
@@ -331,9 +329,10 @@ enum LoggedRuleErrors {
     #[default]
     None,
     /// Those that do not fail a run ([`RuleErrorStage::fails_run`]):
-    /// [`Evaluator::evaluate_reporting`].
+    /// [`Evaluator::file`].
     Recovered,
-    /// All: [`Evaluator::evaluate_file`] and [`Evaluator::evaluate_logging`].
+    /// All: [`Evaluator::evaluate_file`], and [`Evaluator::file`] when it
+    /// allows them.
     All,
 }
 
@@ -369,18 +368,52 @@ impl Evaluation {
     /// Add a finding of the rule `exceptions` is of, as a diagnostic or, when
     /// an entry covers it, as a suppressed finding. `violation` is what the
     /// `where` of an entry sees; `None` for a finding without a value.
+    /// `diagnostic` makes the finding, of this `severity`; it is not called for
+    /// one past the limit, so what it raises is about a finding shown.
     pub(crate) fn record_finding(
         &mut self,
-        diagnostic: Diagnostic,
+        severity: Severity,
         violation: Option<&dq_core::Value>,
         exceptions: &mut ExceptionRun<'_>,
+        diagnostic: impl FnOnce(&mut Self) -> Diagnostic,
     ) {
-        match exceptions.reason_for(violation, |error| self.record_rule_error(error)) {
-            Some(reason) => self.suppressed.push(SuppressedFinding {
-                diagnostic,
-                reason: reason.to_owned(),
-            }),
-            None => self.diagnostics.push(diagnostic),
+        // Recorded after what `diagnostic` raises.
+        let mut raised = Vec::new();
+        match exceptions.reason_for(violation, |error| raised.push(error)) {
+            Some(reason) => {
+                let diagnostic = diagnostic(self);
+                self.suppressed.push(SuppressedFinding {
+                    diagnostic,
+                    reason: reason.to_owned(),
+                });
+            }
+            None => match exceptions.count(severity) {
+                Finding::Shown => {
+                    let diagnostic = diagnostic(self);
+                    self.diagnostics.push(diagnostic);
+                }
+                Finding::More => {
+                    let first_left_out = diagnostic(self);
+                    self.diagnostics.push(exceptions.more_from(first_left_out));
+                }
+                Finding::LeftOut => {}
+            },
+        }
+        for error in raised {
+            self.record_rule_error(error);
+        }
+    }
+
+    /// [`Self::record_finding`] for one no `except` entry may cover.
+    pub(crate) fn record_uncovered(
+        &mut self,
+        diagnostic: Diagnostic,
+        exceptions: &mut ExceptionRun<'_>,
+    ) {
+        match exceptions.count(diagnostic.severity) {
+            Finding::Shown => self.diagnostics.push(diagnostic),
+            Finding::More => self.diagnostics.push(exceptions.more_from(diagnostic)),
+            Finding::LeftOut => {}
         }
     }
 }
@@ -666,9 +699,9 @@ impl Evaluator {
     ///
     /// Phase 2 of `add-ir-foundation` switched the input from
     /// `&serde_json::Value` to a borrowed [`dq_core::Ir<'_>`] so the
-    /// evaluator can resolve `loc.pointer` against the input's provenance
-    /// map / source bytes via [`dq_core::Ir::line_col_for`]. The
-    /// document-level jq engines run over `ir.value()` (a NaN in the file
+    /// evaluator can resolve `loc.pointer` against the input's positions
+    /// and source bytes via [`dq_core::Ir::line_col_for`]. The
+    /// document-level jq engines run over the value of `ir` (a NaN in the file
     /// is a jq number there); the borrowed `Ir` also carries the metadata
     /// needed for span-aware diagnostic positions without forcing every
     /// caller onto a span-preserving jaq fork.
@@ -677,8 +710,7 @@ impl Evaluator {
     /// [`RuleError::warn`]) at the moment it raises, in step with the
     /// composite-rule warnings, and otherwise ignored; [`Evaluator::evaluate`]
     /// returns those errors instead. The findings an `except` entry covers are
-    /// not among the diagnostics; [`Evaluator::evaluate_logging`] returns
-    /// them too.
+    /// not among the diagnostics; [`Evaluator::evaluate`] returns them too.
     ///
     /// A rule over several files ([`Check::Collect`]) does not run here, nor
     /// in any other call for one document: `ir` is only a part of what it
@@ -690,24 +722,38 @@ impl Evaluator {
         ir: &dq_core::Ir<'_>,
         format_name: &str,
     ) -> Vec<Diagnostic> {
-        self.evaluate_logging(path, ir, format_name).diagnostics
+        let evaluation = Evaluation::logging(LoggedRuleErrors::All);
+        let input = RuleInput::new(*ir);
+        self.evaluate_into(evaluation, path, Some(path), &input, format_name, None)
+            .diagnostics
     }
 
-    /// Run every applicable rule against `ir` and log the ones that raise,
-    /// as [`Evaluator::evaluate_file`] does, and return the diagnostics
-    /// together with the findings an `except` entry covers
-    /// ([`Evaluation::suppressed`]), what became of the entries
-    /// ([`Evaluation::exceptions`]) and how far each rule got
-    /// ([`Evaluation::reached`]).
-    #[must_use]
-    pub fn evaluate_logging(
-        &self,
-        path: &Utf8Path,
-        ir: &dq_core::Ir<'_>,
-        format_name: &str,
-    ) -> Evaluation {
-        let evaluation = Evaluation::logging(LoggedRuleErrors::All);
-        self.evaluate_into(evaluation, path, Some(path), ir, format_name)
+    /// Start on the file at `path`, read as `format_name`, for a report: no
+    /// more than 1,000 findings of a rule are shown, over the text and all the
+    /// documents of the file, and one more finding says that there are others.
+    /// The rule checks the whole file all the same. `format_name` is empty for
+    /// a file of no format dq knows.
+    ///
+    /// Of the rule errors, those a run must not pass with
+    /// ([`RuleErrorStage::fails_run`]) come back with the findings and the
+    /// others are logged; with `allow_rule_errors` all are logged.
+    pub fn file<'e>(
+        &'e self,
+        path: &'e Utf8Path,
+        format_name: &'e str,
+        allow_rule_errors: bool,
+    ) -> FileEvaluation<'e> {
+        FileEvaluation {
+            evaluator: self,
+            path,
+            format_name,
+            logged: if allow_rule_errors {
+                LoggedRuleErrors::All
+            } else {
+                LoggedRuleErrors::Recovered
+            },
+            limits: vec![FindingLimit::default(); self.rules.len()],
+        }
     }
 
     /// Start a run of the rules over several files, which none of the calls
@@ -746,61 +792,45 @@ impl Evaluator {
 
     /// Run every applicable rule against `ir`, as
     /// [`Evaluator::evaluate_file`] does, and return the diagnostics
-    /// together with every [`RuleError`] a run must not pass with
-    /// ([`RuleErrorStage::fails_run`]). The others, which only move a
-    /// finding, are logged as `evaluate_file` logs them.
-    #[must_use]
-    pub fn evaluate_reporting(
-        &self,
-        path: &Utf8Path,
-        ir: &dq_core::Ir<'_>,
-        format_name: &str,
-    ) -> Evaluation {
-        let evaluation = Evaluation::logging(LoggedRuleErrors::Recovered);
-        self.evaluate_into(evaluation, path, Some(path), ir, format_name)
-    }
-
-    /// Run every applicable rule against `ir`, as
-    /// [`Evaluator::evaluate_file`] does, and return the diagnostics
     /// together with every [`RuleError`] — a rule expression that raised
     /// on this document. Nothing is logged.
     #[must_use]
     pub fn evaluate(&self, path: &Utf8Path, ir: &dq_core::Ir<'_>, format_name: &str) -> Evaluation {
-        self.evaluate_into(Evaluation::default(), path, Some(path), ir, format_name)
+        let input = RuleInput::new(*ir);
+        self.evaluate_case(path, Some(path), &input, format_name)
     }
 
-    /// [`Evaluator::evaluate`] for a document of no file, which no `except`
-    /// entry with a `path` matches. `path` stands in for the file everywhere
-    /// else.
-    pub(crate) fn evaluate_unnamed(
+    /// [`Evaluator::evaluate`] for a document that may be of no file, which no
+    /// `except` entry with a `path` matches: `except_path` is `None` then, and
+    /// `path` stands in for the file everywhere else.
+    pub(crate) fn evaluate_case(
         &self,
         path: &Utf8Path,
-        ir: &dq_core::Ir<'_>,
+        except_path: Option<&Utf8Path>,
+        input: &RuleInput<'_>,
         format_name: &str,
     ) -> Evaluation {
-        self.evaluate_into(Evaluation::default(), path, None, ir, format_name)
+        let evaluation = Evaluation::default();
+        self.evaluate_into(evaluation, path, except_path, input, format_name, None)
     }
 
     /// Run every rule into `evaluation`. `except_path` is what the `path` of an
-    /// `except` entry is matched against.
+    /// `except` entry is matched against, `limits` as for
+    /// [`Self::each_rule_into`].
     fn evaluate_into(
         &self,
         evaluation: Evaluation,
         path: &Utf8Path,
         except_path: Option<&Utf8Path>,
-        ir: &dq_core::Ir<'_>,
+        input: &RuleInput<'_>,
         format_name: &str,
+        limits: Option<&mut [FindingLimit]>,
     ) -> Evaluation {
-        // The jq engines and the JSON Schema validator both run over
-        // `ir.value()` itself (see [`run_on_document`] and
-        // [`crate::schema_value`]); the `Ir` also gives the per-rule
-        // helpers [`dq_core::Ir::line_col_for`] for `loc.pointer`
-        // resolution.
-        self.each_rule_into(evaluation, except_path, |rule, exceptions, out| {
+        self.each_rule_into(evaluation, except_path, limits, |rule, exceptions, out| {
             evaluate_one_rule_at_depth(
                 rule,
                 path,
-                ir,
+                input,
                 format_name,
                 0,
                 self.max_extract_depth,
@@ -811,23 +841,8 @@ impl Evaluator {
     }
 
     /// Run every rule on text ([`Check::Pattern`]) against `text`, the whole
-    /// file at `path`, and report as [`Evaluator::evaluate_reporting`] does for
-    /// a document. `format_name` is the name of its format, or empty for a file
-    /// of none dq knows. Every other rule gets as far as
-    /// [`Evaluator::reach_before_documents`] says, so this and the evaluations
-    /// of the documents of a file count as those of two documents do.
-    #[must_use]
-    pub fn evaluate_text_reporting(
-        &self,
-        path: &Utf8Path,
-        text: &[u8],
-        format_name: &str,
-    ) -> Evaluation {
-        let evaluation = Evaluation::logging(LoggedRuleErrors::Recovered);
-        self.evaluate_text(evaluation, path, Some(path), text, format_name)
-    }
-
-    /// Run every rule on text into `evaluation`. `except_path` is what the
+    /// file at `path`, into `evaluation`. Every other rule gets as far as
+    /// [`Evaluator::reach_before_documents`] says. `except_path` is what the
     /// `path` of an `except` entry is matched against.
     pub(crate) fn evaluate_text(
         &self,
@@ -836,15 +851,20 @@ impl Evaluator {
         except_path: Option<&Utf8Path>,
         text: &[u8],
         format_name: &str,
+        limits: Option<&mut [FindingLimit]>,
     ) -> Evaluation {
         let text = Text::of(text);
-        self.each_rule_into(evaluation, except_path, |rule, exceptions, out| {
+        self.each_rule_into(evaluation, except_path, limits, |rule, exceptions, out| {
             let reach = rule.reach_before_reading(path, format_name);
             match (&rule.check, reach, &text) {
                 (CompiledCheck::Pattern(pattern), RuleReach::NoText, Some(text)) => {
                     for violation in pattern.violations(text) {
-                        let diagnostic = text_diagnostic(rule, path, pattern, &violation);
-                        out.record_finding(diagnostic, Some(&violation.value), exceptions);
+                        out.record_finding(
+                            rule.rule.severity,
+                            Some(&violation.value),
+                            exceptions,
+                            |_| text_diagnostic(rule, path, pattern, &violation),
+                        );
                     }
                     RuleReach::Checked
                 }
@@ -854,15 +874,18 @@ impl Evaluator {
     }
 
     /// Run `evaluate` for every rule and note in `evaluation` what it found and
-    /// how far the rule got, which `evaluate` returns.
+    /// how far the rule got, which `evaluate` returns. `limits` has one per
+    /// rule; `None` is no limit.
     fn each_rule_into(
         &self,
         mut evaluation: Evaluation,
         except_path: Option<&Utf8Path>,
+        mut limits: Option<&mut [FindingLimit]>,
         mut evaluate: impl FnMut(&CompiledRule, &mut ExceptionRun<'_>, &mut Evaluation) -> RuleReach,
     ) -> Evaluation {
-        for rule in &self.rules {
-            let mut exceptions = ExceptionRun::new(rule, except_path);
+        for (index, rule) in self.rules.iter().enumerate() {
+            let limit = limits.as_deref_mut().map(|limits| &mut limits[index]);
+            let mut exceptions = ExceptionRun::new(rule, except_path).with_limit(limit);
             let found_before = evaluation.diagnostics.len();
             let reach = evaluate(rule, &mut exceptions, &mut evaluation);
             evaluation.partial.push(
@@ -904,6 +927,48 @@ impl Evaluator {
     #[must_use]
     pub(crate) fn compiled_rules(&self) -> &[Arc<CompiledRule>] {
         &self.rules
+    }
+}
+
+/// One file under check, from [`Evaluator::file`]: its text, if a rule is for
+/// it, and then its documents, in their order.
+pub struct FileEvaluation<'e> {
+    evaluator: &'e Evaluator,
+    path: &'e Utf8Path,
+    format_name: &'e str,
+    logged: LoggedRuleErrors,
+    /// One per rule.
+    limits: Vec<FindingLimit>,
+}
+
+impl FileEvaluation<'_> {
+    /// Run every rule on text ([`Check::Pattern`]) against `text`, the whole
+    /// file. Every other rule gets as far as
+    /// [`Evaluator::reach_before_documents`] says, so this and the evaluations
+    /// of the documents count as those of two documents do.
+    #[must_use]
+    pub fn text(&mut self, text: &[u8]) -> Evaluation {
+        self.evaluator.evaluate_text(
+            Evaluation::logging(self.logged),
+            self.path,
+            Some(self.path),
+            text,
+            self.format_name,
+            Some(&mut self.limits),
+        )
+    }
+
+    /// Run every other applicable rule against the next document of the file.
+    #[must_use]
+    pub fn document(&mut self, input: &RuleInput<'_>) -> Evaluation {
+        self.evaluator.evaluate_into(
+            Evaluation::logging(self.logged),
+            self.path,
+            Some(self.path),
+            input,
+            self.format_name,
+            Some(&mut self.limits),
+        )
     }
 }
 
@@ -1083,14 +1148,14 @@ fn compile_check(
     }
 }
 
-/// Run the per-rule pipeline against `(path, ir, format_name)` and
+/// Run the per-rule pipeline against `(path, input, format_name)` and
 /// push any resulting findings and rule errors into `out`. `exceptions` are
 /// those of the top-level rule, also for a nested one. Returns how far
 /// the rule got; the caller keeps it, as only a top-level rule has an entry
 /// in [`Evaluation::reached`]. `current_depth` /
 /// `max_depth` carry the composite-recursion budget so a `Composite`
 /// dispatch can recurse into its `nested` rule and trip the bound
-/// without crashing. Every check runs over `ir.value()` itself.
+/// without crashing.
 ///
 /// Crate-internal: [`crate::composite::run_composite`] re-enters this
 /// helper on the `nested` rule with `current_depth + 1`, so the composite
@@ -1100,7 +1165,7 @@ fn compile_check(
 pub(crate) fn evaluate_one_rule_at_depth(
     rule: &CompiledRule,
     path: &Utf8Path,
-    ir: &dq_core::Ir<'_>,
+    input: &RuleInput<'_>,
     format_name: &str,
     current_depth: usize,
     max_depth: usize,
@@ -1111,10 +1176,11 @@ pub(crate) fn evaluate_one_rule_at_depth(
     if let Some(gate) = rule.closed_to_file(path, format_name) {
         return gate;
     }
+    let ir = input.ir();
 
     // 3. Filter match.
     if let Some(filter) = rule.filter_engine.as_ref() {
-        match run_on_document(filter, ir.value()) {
+        match input.run(filter) {
             Ok(out) => {
                 if !out.first().is_some_and(is_truthy) {
                     return RuleReach::FilteredOut;
@@ -1130,7 +1196,7 @@ pub(crate) fn evaluate_one_rule_at_depth(
     // 4. Check eval — dispatch on the compiled check variant.
     match &rule.check {
         CompiledCheck::Jq { engine, message } => {
-            let violations = match run_on_document(engine, ir.value()) {
+            let violations = match input.run(engine) {
                 Ok(v) => v,
                 Err(err) => {
                     out.record_rule_error(RuleError::new(rule, RuleErrorStage::CheckJq, &err));
@@ -1138,8 +1204,9 @@ pub(crate) fn evaluate_one_rule_at_depth(
                 }
             };
             for violation in &violations {
-                let diagnostic = build_jq_diagnostic(rule, path, ir, violation, message, out);
-                out.record_finding(diagnostic, Some(violation), exceptions);
+                out.record_finding(rule.rule.severity, Some(violation), exceptions, |out| {
+                    build_jq_diagnostic(rule, path, ir, violation, message, out)
+                });
             }
             RuleReach::Checked
         }
@@ -1151,7 +1218,7 @@ pub(crate) fn evaluate_one_rule_at_depth(
             rule,
             compiled,
             path,
-            ir,
+            input,
             current_depth,
             max_depth,
             exceptions,
@@ -1162,23 +1229,6 @@ pub(crate) fn evaluate_one_rule_at_depth(
         // A document is not the text of the file.
         CompiledCheck::Pattern(_) => RuleReach::NoText,
     }
-}
-
-/// Run a document-level jq engine (`match.filter`, `check.jq`, a
-/// composite `extract`, a fix) over the document's own value.
-///
-/// The document goes to jq as a [`dq_core::Value`], so a NaN or an
-/// infinity in the file is a jq number there (`type == "number"`,
-/// `isnan`), not the string `serde_json::Value` would make of it, and a
-/// big number keeps its exact literal. The outputs stay
-/// [`dq_core::Value`]s for the same reason: they feed `loc.*`
-/// expressions, messages, `extract:` items and truthiness checks, and a
-/// NaN a check returns is a number for `loc.*` too.
-pub(crate) fn run_on_document(
-    engine: &JqEngine,
-    value: &dq_core::Value,
-) -> std::result::Result<Vec<dq_core::Value>, dq_transform::JqError> {
-    engine.run_value(value)
 }
 
 /// jq truthiness: everything but `false` and `null` holds. The first
@@ -1207,9 +1257,7 @@ fn build_jq_diagnostic(
         file,
         line,
         col,
-        span: None,
         references: rule.rule.references.clone(),
-        fix: rule.rule.fix.clone(),
     }
 }
 
@@ -1227,9 +1275,7 @@ fn text_diagnostic(
         file: Some(path.to_path_buf()),
         line: violation.line,
         col: violation.col,
-        span: None,
         references: rule.rule.references.clone(),
-        fix: None,
     }
 }
 
@@ -1305,51 +1351,51 @@ fn run_schema_check(
             .ok()
             .and_then(|pointer| pointer.resolve(value).ok().cloned())
             .unwrap_or(dq_core::Value::Null);
-        let file = resolve_loc_file(rule, path, &violation, out);
-        let (line, col) = if rule.has_position_override() {
-            // The user opted into overrides; trust whatever the chain
-            // returned, including the (1, 1) default that signals an
-            // override miss.
-            resolve_loc_position(rule, ir, &violation, out)
-        } else {
-            // No override set — fall back to the intrinsic
-            // `instance_path → span` lookup the schema check used
-            // before Phase 2.
-            match Pointer::parse(pointer_str) {
-                Ok(pointer) => ir
-                    .line_col_for(&pointer)
-                    .unwrap_or_else(|| ir.origin_line_col()),
-                Err(parse_err) => {
-                    tracing::trace!(
-                        rule_id = %rule.rule.id,
-                        pointer = %pointer_str,
-                        error = %parse_err,
-                        "schema instance_path failed to parse as RFC 6901; defaulting to the document start",
-                    );
-                    ir.origin_line_col()
+        out.record_finding(rule.rule.severity, Some(&violation), exceptions, |out| {
+            let file = resolve_loc_file(rule, path, &violation, out);
+            let (line, col) = if rule.has_position_override() {
+                // The user opted into overrides; trust whatever the chain
+                // returned, including the (1, 1) default that signals an
+                // override miss.
+                resolve_loc_position(rule, ir, &violation, out)
+            } else {
+                // No override set — fall back to the intrinsic
+                // `instance_path → span` lookup the schema check used
+                // before Phase 2.
+                match Pointer::parse(pointer_str) {
+                    Ok(pointer) => ir
+                        .line_col_for(&pointer)
+                        .unwrap_or_else(|| ir.origin_line_col()),
+                    Err(parse_err) => {
+                        tracing::trace!(
+                            rule_id = %rule.rule.id,
+                            pointer = %pointer_str,
+                            error = %parse_err,
+                            "schema instance_path failed to parse as RFC 6901; \
+                             defaulting to the document start",
+                        );
+                        ir.origin_line_col()
+                    }
                 }
+            };
+            // `evaluation_path()` is the dynamic path *including* `$ref`
+            // traversals (`/properties/x/$ref/enum`) — what jsonschema
+            // ≤ 0.38 exposed as `schema_path`. Since 0.39 `schema_path()` is
+            // the canonical location without `$ref` (`/$defs/codes/enum`);
+            // using it would silently change every diagnostic under a `$ref`.
+            // dq's own keywords get theirs from `EvaluationPaths`.
+            let keyword = evaluation_path.as_str();
+            let message = schema_message(compiled.message_prefix.as_deref(), keyword, &error_text);
+            Diagnostic {
+                rule_id: rule.rule.id.clone(),
+                severity: rule.rule.severity,
+                message,
+                file,
+                line,
+                col,
+                references: rule.rule.references.clone(),
             }
-        };
-        // `evaluation_path()` is the dynamic path *including* `$ref`
-        // traversals (`/properties/x/$ref/enum`) — what jsonschema
-        // ≤ 0.38 exposed as `schema_path`. Since 0.39 `schema_path()` is
-        // the canonical location without `$ref` (`/$defs/codes/enum`);
-        // using it would silently change every diagnostic under a `$ref`.
-        // dq's own keywords get theirs from `EvaluationPaths`.
-        let keyword = evaluation_path.as_str();
-        let message = schema_message(compiled.message_prefix.as_deref(), keyword, &error_text);
-        let diagnostic = Diagnostic {
-            rule_id: rule.rule.id.clone(),
-            severity: rule.rule.severity,
-            message,
-            file,
-            line,
-            col,
-            span: None,
-            references: rule.rule.references.clone(),
-            fix: rule.rule.fix.clone(),
-        };
-        out.record_finding(diagnostic, Some(&violation), exceptions);
+        });
     }
 }
 
@@ -1549,7 +1595,6 @@ pub(crate) fn pointer_position(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diagnostic::Severity;
     use crate::ruleset::RuleSource;
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -1577,10 +1622,8 @@ mod tests {
     /// Build an [`OwnedIr`] for the test path so existing call sites can
     /// keep constructing a `serde_json::Value` and feed the evaluator
     /// through the new Phase 2 IR signature without rewriting every
-    /// fixture. The returned `OwnedIr` carries an empty
-    /// [`dq_core::ProvenanceMap`] (no spans available — these tests
-    /// pre-date span propagation, so `loc.pointer` resolution will
-    /// correctly fall through to the legacy `loc.line` / default path).
+    /// fixture. Nothing in the returned `OwnedIr` has a position, so
+    /// `loc.pointer` falls through to `loc.line` or the default.
     fn ir_for_test(value: &serde_json::Value, format: &str) -> dq_core::OwnedIr {
         use dq_core::FormatTag;
         let dq_value = dq_core::Value::from_serde_json(value);
@@ -1589,7 +1632,7 @@ mod tests {
             "json" => FormatTag::Json,
             _ => FormatTag::Json,
         };
-        dq_core::OwnedIr::new(dq_value, dq_core::ProvenanceMap::new(), format_tag)
+        dq_core::OwnedIr::new(dq_value, format_tag)
     }
 
     const RULE_NAME_NOT_EMPTY: &str = r#"
@@ -2048,60 +2091,12 @@ check:
     //   2. `loc.pointer` falls through to `loc.line` when span is missing.
     //   3. `loc.line`-only override (legacy path) still works after Phase 2.
     //   4. `loc:` absent → default (1, 1).
-    //
-    // The first test reaches into `dq_core` and constructs a provenance map
-    // by hand so the test owns the byte offset / span / pointer mapping
-    // without depending on a real parser (the `tests/` integration test
-    // pins the same chain against a real YAML parse).
-
-    /// Build a 1-indexed `(line, col)` → byte-offset lookup against `bytes`.
-    /// Mirrors the Phase 2 evaluator helper byte-for-byte; used to point a
-    /// constructed `ValueSpan` at a known position.
-    fn byte_offset(bytes: &[u8], line: u32, col: u32) -> usize {
-        let mut cur_line: u32 = 1;
-        let mut cur_col: u32 = 1;
-        for (i, &b) in bytes.iter().enumerate() {
-            if cur_line == line && cur_col == col {
-                return i;
-            }
-            if b == b'\n' {
-                cur_line = cur_line.saturating_add(1);
-                cur_col = 1;
-            } else {
-                cur_col = cur_col.saturating_add(1);
-            }
-        }
-        bytes.len()
-    }
-
-    /// Construct synthetic source bytes with `name: web` placed at the
-    /// requested 1-indexed (line, col). Returned tuple is
-    /// `(bytes, span_start)` — span_start is the byte offset corresponding
-    /// to the requested `(line, col)`. Tests then assert the diagnostic's
-    /// resolved position equals the requested `(line, col)`.
-    fn synthesize_bytes_with_span_at(line: u32, col: u32) -> (Vec<u8>, usize) {
-        // Pad with N-1 newlines, then col-1 spaces, then the value `web`.
-        let line_padding = (line.saturating_sub(1)) as usize;
-        let col_padding = (col.saturating_sub(1)) as usize;
-        let mut bytes: Vec<u8> = Vec::with_capacity(line_padding + col_padding + 4);
-        bytes.extend(std::iter::repeat_n(b'\n', line_padding));
-        bytes.extend(std::iter::repeat_n(b' ', col_padding));
-        bytes.extend_from_slice(b"web\n");
-        let start = byte_offset(&bytes, line, col);
-        (bytes, start)
-    }
 
     #[test]
     fn loc_pointer_resolves_to_span_line_and_col() {
         // Spec scenario 1: `loc.pointer` resolves to span line.
-        // Build an `Ir<'_>` whose provenance map carries an `Original` entry
-        // for `/spec/containers/0` with a span pointing at byte offset
-        // corresponding to (line 12, col 5). Then run a rule whose
-        // `loc.pointer` jq emits `"/spec/containers/0"` and assert the
-        // diagnostic resolved to (12, 5).
-        use dq_core::document::spans::{SpanContext, ValueSpan};
-        use dq_core::{FormatTag, Pointer, Provenance, ProvenanceMap, Value};
-
+        // `/spec/containers/0` stands at line 12, column 5; `loc.pointer`
+        // emits that pointer, whatever the check found.
         let yaml = r#"
 id: test.loc-pointer-span
 description: x
@@ -2116,29 +2111,10 @@ loc:
 "#;
         let eval = evaluator_from_yaml(yaml);
 
-        let (bytes, start) = synthesize_bytes_with_span_at(12, 5);
-        let pointer = Pointer::parse("/spec/containers/0").expect("pointer parses");
-        let mut provenance = ProvenanceMap::new();
-        provenance.insert(
-            pointer.as_canonical(),
-            Provenance::original(
-                pointer.clone(),
-                Some(ValueSpan {
-                    value_range: start..(start + 3),
-                    line_range: 0..0,
-                    indent: 0,
-                    context: SpanContext::BlockMapValue,
-                }),
-            ),
-        );
-        // The actual `Value` shape is irrelevant — `loc.pointer` is the
-        // jq-emitted string `/spec/containers/0`, looked up against the
-        // provenance map. The check.jq emits a synthetic violation
-        // independent of the document.
-        let value = Value::Map(indexmap::IndexMap::new());
-        let ir = dq_core::Ir::with_bytes(&value, &provenance, FormatTag::Yaml, &bytes);
+        let source = format!("spec:\n  containers:\n{}  - web\n", "\n".repeat(9));
+        let doc = dq_core::parsers::parse_yaml_with_spans(source.as_bytes()).expect("parses");
 
-        let diags = eval.evaluate_file(&Utf8PathBuf::from("d.yaml"), &ir, "yaml");
+        let diags = eval.evaluate_file(&Utf8PathBuf::from("d.yaml"), &doc.as_ir(), "yaml");
         assert_eq!(diags.len(), 1, "expected one diagnostic, got: {diags:?}");
         assert_eq!(
             diags[0].line, 12,
@@ -2170,7 +2146,7 @@ loc:
   line: '.line'
 "#;
         let eval = evaluator_from_yaml(yaml);
-        // Empty provenance map means `/missing` lookup yields `None`; the
+        // Without positions the `/missing` lookup yields `None`; the
         // evaluator MUST then fall through to `loc.line`.
         let value = json!({});
         let owned = ir_for_test(&value, "yaml");
@@ -2650,8 +2626,10 @@ loc:
             evaluation.rule_errors[1].to_string(),
             "rule=t.check check.jq: jq runtime error: cannot index \"s\" with \"x\""
         );
-        // `evaluate_reporting` keeps those that skipped a rule.
-        let reported = eval.evaluate_reporting(&path, &owned.to_borrowed(), "yaml");
+        // A file under check keeps those that skipped a rule.
+        let reported = eval
+            .file(&path, "yaml", false)
+            .document(&RuleInput::new(owned.to_borrowed()));
         assert_eq!(reported.rule_errors, evaluation.rule_errors[..2]);
         assert_eq!(reported.diagnostics.len(), 1);
         // `evaluate_file` logs the same errors and returns the same
@@ -2708,7 +2686,7 @@ loc:
         let path = Utf8PathBuf::from("a/doc.yaml");
         let ir = owned.to_borrowed();
         assert_eq!(eval.evaluate(&path, &ir, "yaml").reached, expected);
-        let logged = eval.evaluate_logging(&path, &ir, "yaml");
+        let logged = eval.file(&path, "yaml", true).document(&RuleInput::new(ir));
         assert_eq!(logged.reached, expected);
         assert!(logged.rule_errors.is_empty());
         assert_eq!(
@@ -2732,7 +2710,7 @@ loc:
         let before = [NoDocument, NoText, GlobMissed];
         assert_eq!(eval.reach_before_documents(path, "yaml"), before);
 
-        let text = eval.evaluate_text_reporting(path, b"x xx\n", "yaml");
+        let text = eval.file(path, "yaml", false).text(b"x xx\n");
         assert_eq!(text.reached, [NoDocument, Checked, GlobMissed]);
         assert_eq!(text.found, [0, 1, 0]);
         assert_eq!(text.diagnostics[0].message, "text");
@@ -2743,8 +2721,175 @@ loc:
         assert_eq!(document.reached, [Checked, NoText, GlobMissed]);
         assert_eq!(document.found, [1, 0, 0]);
 
-        let binary = eval.evaluate_text_reporting(path, b"x\0", "yaml");
+        let binary = eval.file(path, "yaml", false).text(b"x\0");
         assert_eq!(binary.reached, before);
         assert!(binary.diagnostics.is_empty());
+    }
+
+    /// What a rule found of each part of a file: `(rule_id, severity, message,
+    /// line)` of the last finding, and how many there are.
+    fn last(evaluation: &Evaluation) -> (usize, Option<(&str, Severity, &str, u32)>) {
+        let last = evaluation.diagnostics.last();
+        (
+            evaluation.diagnostics.len(),
+            last.map(|d| (d.rule_id.as_str(), d.severity, d.message.as_str(), d.line)),
+        )
+    }
+
+    const MANY: &str = "more than 1000 findings in this file; the rest are not shown";
+
+    fn stream(items: &[(u32, u32)]) -> Vec<dq_core::Document> {
+        let yaml = |&(from, end): &(u32, u32)| {
+            let lines: Vec<String> = (from..end).map(|n| format!("- {n}\n")).collect();
+            dq_core::parse_yaml_with_spans(lines.concat().as_bytes()).expect("yaml")
+        };
+        items.iter().map(yaml).collect()
+    }
+
+    #[test]
+    fn the_findings_of_a_rule_are_limited_over_the_documents_of_a_file() {
+        let eval = evaluator_from_yaml(
+            "{id: t.r, description: d, severity: warn, match: {format: yaml}, \
+              check: {jq: '.[]', message: '{{.}}'}, loc: {pointer: '\"/\\(. % 600)\"'}, \
+              except: [{where: '. == 3', reason: r}]}",
+        );
+        let path = Utf8Path::new("a.yaml");
+        let docs = stream(&[(0, 600), (600, 1200), (1200, 1210), (3, 4)]);
+        let inputs: Vec<RuleInput<'_>> =
+            docs.iter().map(|doc| RuleInput::new(doc.as_ir())).collect();
+
+        let mut file = eval.file(path, "yaml", false);
+        let first = file.document(&inputs[0]);
+        // `3` is covered, and does not count.
+        assert_eq!(
+            last(&first),
+            (599, Some(("t.r", Severity::Warn, "599", 600)))
+        );
+        let second = file.document(&inputs[1]);
+        assert_eq!(
+            last(&second),
+            (402, Some(("t.r", Severity::Warn, MANY, 402)))
+        );
+        // Nothing more is shown, but the rule checks the rest all the same.
+        let third = file.document(&inputs[2]);
+        assert_eq!(last(&third), (0, None));
+        assert_eq!(third.reached, [RuleReach::Checked]);
+        let fourth = file.document(&inputs[3]);
+        assert_eq!(last(&fourth), (0, None));
+        let covered: Vec<_> = fourth
+            .suppressed
+            .iter()
+            .map(|finding| finding.diagnostic.message.as_str())
+            .collect();
+        assert_eq!(covered, ["3"]);
+        assert!(fourth.exceptions[0][0].covered);
+
+        // The next file starts anew, and a test counts on every finding.
+        let other = eval.file(path, "yaml", false).document(&inputs[1]);
+        assert_eq!(last(&other).0, 600);
+        let whole = stream(&[(0, 1200)]);
+        assert_eq!(
+            eval.evaluate(path, &whole[0].as_ir(), "yaml")
+                .diagnostics
+                .len(),
+            1199
+        );
+    }
+
+    /// What raised on a document after 1,200 findings in an earlier one.
+    fn raised_after_many(rule: &str, bad: &str) -> (usize, Vec<RuleErrorStage>, RuleReach) {
+        let eval = evaluator_from_yaml(&format!(
+            "{{id: t.r, description: d, severity: warn, {rule}}}"
+        ));
+        let mut file = eval.file(Utf8Path::new("a.yaml"), "yaml", false);
+        let mut document = |yaml: &str| {
+            let doc = dq_core::parse_yaml_with_spans(yaml.as_bytes()).expect("yaml");
+            file.document(&RuleInput::new(doc.as_ir()))
+        };
+        let many = document(&format!("items:\n{}", "- 1\n".repeat(1200)));
+        assert!(many.rule_errors.is_empty());
+        let last = document(bad);
+        assert!(last.diagnostics.is_empty());
+        let stages = last.rule_errors.iter().map(|error| error.stage).collect();
+        (many.diagnostics.len(), stages, last.reached[0])
+    }
+
+    #[test]
+    fn a_check_that_raises_past_the_limit_is_an_error() {
+        let rule = "match: {format: yaml}, check: {message: m, \
+                    jq: 'if .bad then error(\"boom\") else .items[] end'}";
+        assert_eq!(
+            raised_after_many(rule, "bad: true\n"),
+            (1001, vec![RuleErrorStage::CheckJq], RuleReach::Raised)
+        );
+    }
+
+    #[test]
+    fn a_filter_that_raises_past_the_limit_is_an_error() {
+        let rule = "match: {format: yaml, filter: 'if .bad then error(\"boom\") else true end'}, \
+                    check: {message: m, jq: '.items[]'}";
+        assert_eq!(
+            raised_after_many(rule, "bad: true\n"),
+            (1001, vec![RuleErrorStage::MatchFilter], RuleReach::Raised)
+        );
+    }
+
+    #[test]
+    fn an_exception_that_raises_past_the_limit_is_an_error() {
+        let eval = evaluator_from_yaml(
+            "{id: t.r, description: d, severity: warn, match: {format: yaml}, \
+              check: {jq: '.[]', message: m}, \
+              except: [{where: 'if . == 1500 then error(\"boom\") else false end', reason: r}]}",
+        );
+        let docs = stream(&[(0, 2000)]);
+        let found = eval
+            .file(Utf8Path::new("a.yaml"), "yaml", false)
+            .document(&RuleInput::new(docs[0].as_ir()));
+        assert_eq!(found.diagnostics.len(), 1001);
+        let stages: Vec<_> = found.rule_errors.iter().map(|error| error.stage).collect();
+        assert_eq!(stages, [RuleErrorStage::ExceptWhere { number: 1 }]);
+    }
+
+    #[test]
+    fn what_a_nested_rule_finds_counts_for_the_outer_one() {
+        let eval = evaluator_from_yaml(
+            "{id: t.outer, description: d, severity: info, match: {format: yaml}, check: {\
+              extract: '[{value: (. | tojson), format: \"json\", anchor: \"\"}, 1, 2]', \
+              nested: {id: t.inner, description: d, severity: warn, match: {format: json}, \
+                check: {jq: '.[]', message: 'n {{.}}'}}, message: outer}}",
+        );
+        let docs = stream(&[(0, 1001)]);
+        let input = RuleInput::new(docs[0].as_ir());
+        let path = Utf8Path::new("a.yaml");
+        let found = eval.file(path, "yaml", false).document(&input);
+        let shown: Vec<_> = found.diagnostics[998..]
+            .iter()
+            .map(|d| (d.rule_id.as_str(), d.severity, d.message.as_str()))
+            .collect();
+        // An item that is no object is an error, which the exit code must show.
+        assert_eq!(
+            shown,
+            [
+                ("t.inner", Severity::Warn, "outer: n 998"),
+                ("t.inner", Severity::Warn, "outer: n 999"),
+                ("t.outer", Severity::Warn, MANY),
+                ("t.outer", Severity::Error, MANY),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rule_on_text_has_the_limit_too() {
+        let eval = evaluator_from_yaml(
+            "{id: t.r, description: d, severity: error, check: {pattern: x, message: m}}",
+        );
+        let text = "x\n".repeat(3000);
+        let found = eval
+            .file(Utf8Path::new("a"), "", false)
+            .text(text.as_bytes());
+        assert_eq!(
+            last(&found),
+            (1001, Some(("t.r", Severity::Error, MANY, 1001)))
+        );
     }
 }

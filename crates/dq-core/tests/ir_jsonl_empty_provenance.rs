@@ -38,18 +38,20 @@ fn jsonl_document_has_empty_provenance_and_correct_format_tag() {
         "Document::as_ir() must surface FormatTag::Jsonl for JSONL inputs",
     );
 
-    // The provenance map itself is empty.
-    assert!(
-        ir.provenance().is_empty(),
-        "JSONL parser must emit an empty ProvenanceMap; got {} entries",
-        ir.provenance().len(),
-    );
+    // No node of the document, whatever its pointer, has a position.
+    let pointers: Vec<_> = dq_core::enumerate_pointers(&doc)
+        .map(|(pointer, _)| pointer)
+        .collect();
+    assert!(!pointers.is_empty(), "the fixture has nodes to ask about");
+    for pointer in &pointers {
+        assert_eq!(ir.span_for(pointer), None, "{pointer:?}");
+        assert_eq!(ir.line_col_for(pointer), None, "{pointer:?}");
+        assert_eq!(ir.inline_offset_for(pointer), None, "{pointer:?}");
+    }
 
     // The structural value is what callers expect: a top-level array of
     // two records (single-key objects). This anchors the test against the
-    // JSONL parser's own contract — if the parser ever started populating
-    // provenance, the test below (`provenance_for` returning None for
-    // every plausible leaf) would still want this shape to be right.
+    // JSONL parser's own contract, which the positions above rest on.
     match ir.value() {
         Value::Array(items) => assert_eq!(items.len(), 2, "two records in fixture"),
         other => panic!("expected top-level Value::Array, got: {other:?}"),
@@ -72,9 +74,8 @@ fn jsonl_document_provenance_for_known_pointers_returns_none() {
     for pointer_str in ["", "/0", "/0/a", "/1/b"] {
         let pointer = Pointer::parse(pointer_str).expect("test pointer parses");
         assert!(
-            ir.provenance_for(&pointer).is_none(),
-            "JSONL doc must have no provenance for `{pointer_str}`; \
-             read-only parsers carry an empty ProvenanceMap by design",
+            ir.line_col_for(&pointer).is_none(),
+            "JSONL doc must have no position for `{pointer_str}`",
         );
         assert!(
             ir.span_for(&pointer).is_none(),

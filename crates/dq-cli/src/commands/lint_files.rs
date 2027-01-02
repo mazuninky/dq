@@ -81,39 +81,77 @@ impl LintFile {
     }
 }
 
-/// Reads the files of a run from where they are.
-pub(crate) enum Reader {
-    /// From the disk, below the directory: the root of the repository, or
-    /// nothing for files named from the working directory.
-    Disk(Utf8PathBuf),
-    /// From the index of the repository with this root.
-    Index(Utf8PathBuf, Contents),
-    /// From the disk below the root, and out of the index those files a sparse
-    /// checkout leaves off it.
-    Sparse(Utf8PathBuf, Contents),
-}
+/// A directory of the disk: the root of a repository, or an empty path for
+/// files named from the working directory. Any thread may read from it.
+#[derive(Debug, Clone)]
+pub(crate) struct Disk(Utf8PathBuf);
 
-impl Reader {
+impl Disk {
     /// What there is to check of `file`: its content, or the target of a link
     /// as git stores it.
     ///
     /// # Errors
     ///
-    /// As [`Self::read`].
-    pub(crate) fn read_listed(&mut self, file: &LintFile) -> anyhow::Result<Vec<u8>> {
-        match self {
-            Self::Disk(root) | Self::Sparse(root, _) if file.is_link => {
-                let target = root.join(&file.path).read_link();
-                let target = target.map_err(|source| unread(&file.path, source))?;
-                let mut target = target.into_os_string().into_encoded_bytes();
-                if cfg!(windows) {
-                    for byte in target.iter_mut().filter(|byte| **byte == b'\\') {
-                        *byte = b'/';
-                    }
-                }
-                Ok(target)
+    /// [`dq_core::Error::Io`] (exit 5).
+    pub(crate) fn read_listed(&self, file: &LintFile) -> anyhow::Result<Vec<u8>> {
+        if !file.is_link {
+            return self.read(&file.path);
+        }
+        let target = self.0.join(&file.path).read_link();
+        let target = target.map_err(|source| unread(&file.path, source))?;
+        let mut target = target.into_os_string().into_encoded_bytes();
+        if cfg!(windows) {
+            for byte in target.iter_mut().filter(|byte| **byte == b'\\') {
+                *byte = b'/';
             }
-            _ => self.read(&file.path),
+        }
+        Ok(target)
+    }
+
+    fn read(&self, path: &Utf8Path) -> anyhow::Result<Vec<u8>> {
+        if self.0.as_str().is_empty() {
+            read_bytes(path)
+        } else {
+            std::fs::read(self.0.join(path)).map_err(|source| unread(path, source))
+        }
+    }
+
+    /// How many bytes `file` has; 0 when that is not known, as of stdin.
+    pub(crate) fn size(&self, file: &LintFile) -> u64 {
+        let there = self.0.join(&file.path).metadata();
+        there.map_or(0, |there| there.len())
+    }
+
+    fn is_link(&self, path: &Utf8Path) -> bool {
+        self.0.join(path).is_symlink()
+    }
+}
+
+/// Reads the files of a run from where they are.
+pub(crate) enum Reader {
+    Disk(Disk),
+    /// From the index of the repository with this root.
+    Index(Disk, Contents),
+    /// From the disk below the root, and out of the index those files a sparse
+    /// checkout leaves off it.
+    Sparse(Disk, Contents),
+}
+
+impl Reader {
+    /// The directory the files are named from.
+    pub(crate) fn disk(&self) -> &Disk {
+        match self {
+            Self::Disk(root) | Self::Index(root, _) | Self::Sparse(root, _) => root,
+        }
+    }
+
+    /// Whether `file` is read from [`Self::disk`], and not through git, which
+    /// answers one question after the other.
+    pub(crate) fn is_on_disk(&self, file: &LintFile) -> bool {
+        match self {
+            Self::Disk(_) => true,
+            Self::Index(..) => false,
+            Self::Sparse(_, contents) => file.is_link || !contents.holds(&file.path),
         }
     }
 
@@ -124,32 +162,26 @@ impl Reader {
     /// [`dq_core::Error::Io`] (exit 5) and [`crate::git::GitError`] (exit 6).
     pub(crate) fn read(&mut self, path: &Utf8Path) -> anyhow::Result<Vec<u8>> {
         match self {
-            Self::Disk(root) if root.as_str().is_empty() => read_bytes(path),
-            Self::Disk(root) => read_below(root, path),
+            Self::Disk(root) => root.read(path),
             Self::Index(_, contents) => {
                 let content = contents.read(path)?;
                 content.ok_or_else(|| unread(path, std::io::ErrorKind::NotFound.into()))
             }
             Self::Sparse(root, contents) => match contents.read(path)? {
                 Some(content) => Ok(content),
-                None => read_below(root, path),
+                None => root.read(path),
             },
         }
     }
 
     /// Whether there is a symbolic link at `path`.
     fn is_link(&self, path: &Utf8Path) -> bool {
-        let on_disk = |root: &Utf8Path| root.join(path).is_symlink();
         match self {
-            Self::Disk(root) => on_disk(root),
+            Self::Disk(root) => root.is_link(path),
             Self::Index(_, contents) => contents.is_link(path),
-            Self::Sparse(root, contents) => on_disk(root) || contents.is_link(path),
+            Self::Sparse(root, contents) => root.is_link(path) || contents.is_link(path),
         }
     }
-}
-
-fn read_below(root: &Utf8Path, path: &Utf8Path) -> anyhow::Result<Vec<u8>> {
-    std::fs::read(root.join(path)).map_err(|source| unread(path, source))
 }
 
 /// The error names the file as the report does.
@@ -197,7 +229,7 @@ impl RunFiles {
         Ok(Self {
             files,
             gone: Vec::new(),
-            reader: Reader::Disk(Utf8PathBuf::new()),
+            reader: Reader::Disk(Disk(Utf8PathBuf::new())),
             scope: Scope::Named,
         })
     }
@@ -216,7 +248,7 @@ impl RunFiles {
                     .map(|file| (file.path.clone(), file.is_link))
                     .collect();
                 let contents = git.contents(staged.files)?;
-                let reader = Reader::Index(git.root().to_owned(), contents);
+                let reader = Reader::Index(Disk(git.root().to_owned()), contents);
                 (paths, reader, Some(staged.changed))
             }
             Selection::All => {
@@ -382,7 +414,7 @@ impl RunFiles {
         };
         let paths = contents.paths().filter(|path| {
             let is_below = places.iter().any(|place| path.starts_with(place));
-            is_below && is_off_disk(&root.join(path))
+            is_below && is_off_disk(&root.0.join(path))
         });
         paths.min()
     }
@@ -403,7 +435,7 @@ impl RunFiles {
             _ => return Err(err),
         }
         if let Reader::Index(root, _) = &self.reader
-            && root.join(path).is_file()
+            && root.0.join(path).is_file()
         {
             tracing::warn!("'{path}' is not a file of the index, so it does not count");
         }
@@ -440,9 +472,9 @@ fn on_disk(git: &Git) -> anyhow::Result<(Vec<(Utf8PathBuf, bool)>, Reader)> {
     });
     let paths = listed.collect();
     let reader = if tree.sparse.is_empty() {
-        Reader::Disk(root)
+        Reader::Disk(Disk(root))
     } else {
-        Reader::Sparse(root, git.contents(tree.sparse)?)
+        Reader::Sparse(Disk(root), git.contents(tree.sparse)?)
     };
     Ok((paths, reader))
 }
@@ -569,7 +601,7 @@ mod tests {
         RunFiles {
             files,
             gone: list(gone, false),
-            reader: Reader::Disk("/w".into()),
+            reader: Reader::Disk(Disk("/w".into())),
             scope: Scope::Change,
         }
     }

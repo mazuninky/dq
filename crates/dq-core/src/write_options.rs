@@ -29,7 +29,7 @@
 //! it into one helper keeps the implementations of [`crate::Format::write_with_options`]
 //! short and identical across `Json`, `Jsonl`, `Yaml`, and `Toml`.
 
-use indexmap::IndexMap;
+use crate::Map;
 
 use crate::document::Value;
 
@@ -69,12 +69,12 @@ pub fn canonicalize_keys(value: &Value) -> Value {
     match value {
         Value::Map(map) => {
             // Collect the entries, sort by key, then rebuild a fresh
-            // `IndexMap`. Cloning each value through `canonicalize_keys`
+            // [`Map`]. Cloning each value through `canonicalize_keys`
             // keeps the recursion depth-first and matches the documented
             // contract: every nested map ends up sorted.
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             entries.sort_by(|a, b| a.0.cmp(b.0));
-            let mut out: IndexMap<String, Value> = IndexMap::with_capacity(entries.len());
+            let mut out: Map = Map::with_capacity(entries.len());
             for (k, v) in entries {
                 out.insert(k.clone(), canonicalize_keys(v));
             }
@@ -95,14 +95,14 @@ pub fn canonicalize_keys(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indexmap::IndexMap;
+    use crate::Map;
     use pretty_assertions::assert_eq;
 
     /// Helper: build a `Value::Map` from a list of `(key, value)` pairs in the
-    /// given order. The order matters because `IndexMap` preserves insertion
+    /// given order. The order matters because `Map` preserves insertion
     /// order, which is what the round-trip tests below assert against.
     fn map_of(pairs: &[(&str, Value)]) -> Value {
-        let mut m: IndexMap<String, Value> = IndexMap::new();
+        let mut m: Map = Map::new();
         for (k, v) in pairs {
             m.insert((*k).to_owned(), v.clone());
         }

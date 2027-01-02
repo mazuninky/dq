@@ -1,78 +1,88 @@
-# IR, provenance and edit scripts
+# Positions, IR and edit scripts
 
 This page is for contributors working inside `dq-core`, `dq-exec` and
-`dq-plugin`. It describes the read-side view the lint engine works on (the
-IR, with provenance that maps every node back to source bytes) and the
+`dq-plugin`. It describes how dq knows where a node stands in its file (the
+node table), the read-side view the lint engine works on (`Ir`), and the
 write-side vocabulary fixes are expressed in (`EditScript`).
 
-## Why an IR
+## Why positions
 
-Diagnostics need positions, and composite rules need positions *inside* a
-scalar (YAML embedded in a Markdown code block). Fixes need to be applied
-without destroying comments. Both are served by keeping, next to the value
-tree, a map from every pointer to where its bytes came from — and by
-expressing fixes as pointer-addressed edits that go through the same
-textual-edit machinery as `dq set`.
+Findings need them, and composite rules need positions *inside* a scalar
+(YAML embedded in a Markdown code block). Edits and fixes need to change a
+value without touching the comments around it. Both are served by keeping,
+next to the value, where each node's text begins and ends, and by expressing
+fixes as pointer-addressed edits that go through the same textual-edit
+machinery as `dq set`.
+
+## The node table (`crates/dq-core/src/document/nodes.rs`)
+
+One flat list of nodes in the order of the tree: a container, then
+everything in it, each key in front of its value. A node is 16 bytes:
+
+| Field | Meaning |
+|---|---|
+| start, end | the bytes of its text, 32 bits each, so a file of 4 GB or more is refused |
+| size | how many nodes it is with everything below it: where its next sibling stands |
+| kind, flags | what it is, and whether a string has an escape in it |
+
+No node has a path. A pointer is looked up by going down the table, past
+each sibling in one step; a container that is asked often gets an index.
+Formats whose text does not tell its own lines and keys (all but JSON) keep
+those in lists of their own beside the nodes.
+
+**A JSON document is its table and its bytes** (`parsers/json_read.rs`). The
+reader checks the whole text in one pass and makes no value. `get`, `keys`,
+`len` and the like make the one they print; `query` and rules go from the
+table to the values of jq (`FromJson`); a `Value` tree is made when something
+asks for it (`Document::value()`). Readers of other formats make the tree and
+fill the table beside it.
 
 ## Types (`crates/dq-core/src/ir/mod.rs`)
 
 ```rust
-pub struct Ir<'a>  { value: &'a Value, provenance: &'a ProvenanceMap,
-                     format: FormatTag, bytes: &'a [u8], origin: Option<usize> }
-pub struct OwnedIr { value: Value, provenance: ProvenanceMap, format: FormatTag }
-
-pub type ProvenanceMap = IndexMap<String, Provenance>; // canonical RFC 6901 pointer → provenance
-
-pub enum Provenance {
-    Original { pointer: Pointer, span: Option<ValueSpan>,
-               inline_offset: Option<InlineBaseline> },
-    Synthetic { reason: SyntheticReason },
-}
-pub enum SyntheticReason { Constructed, Aggregated, Computed }
-
+pub struct Ir<'a>  { /* value, format, and where its nodes stand, if known */ }
+pub struct OwnedIr { /* a value a transformation made: nothing has a position */ }
 pub struct InlineBaseline { pub byte_start: usize, pub line: u32, pub col: u32 }
 ```
 
 - `Ir<'_>` is a cheap `Copy` view; `Document::as_ir()` builds it from a
   parsed document without cloning the value.
-- The provenance map is keyed by the same canonical pointer strings as the
-  textual-edit span map (an `IndexMap` rather than the `HashMap<Pointer, _>`
-  first sketched, for deterministic ordering and to share keys with the span
-  map).
-- `Provenance::original(pointer, span)` defaults `inline_offset` to `None`.
 - `OwnedIr` has `to_borrowed()` and `into_parts()`. It is `PartialEq` but not
   `Eq` (floats).
 
-Lookups, all O(1):
+Lookups:
 
-- `provenance_for(&ptr)`, `span_for(&ptr)` (None for synthetic or unmapped
-  nodes, or an `Original` without span), `inline_offset_for(&ptr)`.
+- `span_for(&ptr)`, `inline_offset_for(&ptr)`: `None` for a pointer that names
+  nothing and for a container that is not empty.
 - `line_col_for(&ptr)` resolves a span to a 1-based `(line, col)` in the
-  source bytes (`col` counts bytes since the last newline). None when the IR
-  has no source bytes.
+  source bytes (`col` counts bytes since the last newline).
 - `origin_line_col()` is where a diagnostic without a position lands: `(1,
   1)` for a whole file, or, for one document of a YAML stream, the first
   line of that document that holds a spanned value (its `---` line for an
   empty document).
 
-### Which formats carry provenance
+### Which formats have positions
 
-YAML, JSON and TOML (the formats with textual edits) populate an `Original`
-entry with a span for every node. Markdown block nodes carry positions in the
-tree itself (`position`), and the Markdown parser adds a provenance entry
-for the `value` leaf of every fenced code block: a span from the first
+YAML, JSON and TOML (the formats with textual edits) have one for every
+scalar and every empty container. Markdown block nodes carry positions in the
+tree itself (`position`), and the Markdown parser gives one
+to the `value` leaf of every fenced code block: a span from the first
 content line (the line after the opening fence, at the fence's column) to the
 end of the block, and an inline offset, so a composite rule anchored at that
-leaf projects into it. The Dockerfile parser, read-only, populates
-an `Original` entry with a span for every node of every instruction: the
+leaf projects into it. The Dockerfile parser, read-only, gives
+one to every node of every instruction: the
 record, `instruction` and `line` at the keyword on the line the instruction
 starts on, `arguments` and everything inside it at the first argument on that
-line; the root has none. The HCL parser populates one with a position for every
+line; the root has none. The HCL parser gives one to every
 node but the root and a node under an empty key
 ([formats.md](formats.md#hcl) says which position); it is a place and nothing
 more, so HCL still has no textual edits. Every other format (JSONL,
-INI, dotenv, CSV/TSV, ignore-list, XML, frontmatter body) has an empty
-provenance map: diagnostics on them fall back to line 1.
+INI, dotenv, CSV/TSV, ignore-list, XML, frontmatter body) has none:
+diagnostics on them fall back to line 1.
+
+YAML is read by two parsers, one for the values and one for the positions. Where they
+count another number of documents in a file (U+2028 in a comment is a line break to one of
+them), the file has no positions: none is better than one of another node.
 
 ### Inline offsets
 
@@ -101,19 +111,16 @@ correctly.
 ### Streams
 
 `Document::stream_documents()` yields one `StreamDocument` per document of a
-YAML stream. Its provenance is rebased so the document's root is `""`: a
+YAML stream, whose root is `""`: a
 rule's `loc.pointer`, a composite `anchor` or a plugin pointer addresses one
 document the way it would address a single-document file, while resolved
 positions are still positions in the whole file.
 
-### Provenance through transformations
+### After a transformation
 
-A transformation keeps `Original` for an output node that is byte-identical
-to an input node at some pointer, and marks constructed nodes
-`Synthetic(Constructed)`, aggregates `Synthetic(Aggregated)`, and anything it
-cannot account for `Synthetic(Computed)`. It may turn `Original` into
-`Synthetic` when a path becomes ambiguous, never the other way. The jq adapter
-marks everything `Computed` (see [jq.md](jq.md)).
+What a jq program returns has no positions, also where it passes a node
+through. Who needs one emits a pointer from the program (`loc.pointer`) and
+looks it up in the **input**; see [jq.md](jq.md).
 
 ## Edit scripts (`crates/dq-core/src/edit_ops/mod.rs`)
 

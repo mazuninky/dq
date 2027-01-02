@@ -63,11 +63,11 @@ use dq_transform::JqEngine;
 
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::error::{ExecError, Result};
-use crate::evaluator::{
-    CompiledRule, Evaluation, JqCache, RuleReach, compile_rule_to_depth, run_on_document,
-};
+use crate::evaluator::{CompiledRule, Evaluation, JqCache, RuleReach, compile_rule_to_depth};
 use crate::exceptions::{ExceptionRun, SuppressedFinding};
+use crate::finding_limit::MORE;
 use crate::rule::Rule;
+use crate::rule_input::RuleInput;
 use crate::ruleset::RuleSource;
 
 /// Hard recursion bound for composite-rule evaluation, counted from the
@@ -206,15 +206,16 @@ pub(crate) fn run_composite(
     outer_rule: &CompiledRule,
     composite: &CompiledCompositeCheck,
     path: &Utf8Path,
-    ir: &dq_core::Ir<'_>,
+    input: &RuleInput<'_>,
     current_depth: usize,
     max_depth: usize,
     exceptions: &mut ExceptionRun<'_>,
     out: &mut Evaluation,
 ) -> RuleReach {
+    let ir = input.ir();
     let outer_id = outer_rule.rule.id.as_str();
     if current_depth >= max_depth {
-        out.diagnostics.push(error_diagnostic(
+        let error = error_diagnostic(
             outer_rule,
             path,
             ir,
@@ -222,11 +223,12 @@ pub(crate) fn run_composite(
                 "composite recursion exceeded depth bound (depth={current_depth}, max={max_depth})"
             ),
             "composite-depth-exceeded",
-        ));
+        );
+        out.record_uncovered(error, exceptions);
         return RuleReach::ExtractFailed;
     }
 
-    let extract_outputs = match run_on_document(&composite.extract, ir.value()) {
+    let extract_outputs = match input.run(&composite.extract) {
         Ok(o) => o,
         Err(err) => {
             tracing::warn!(
@@ -234,13 +236,14 @@ pub(crate) fn run_composite(
                 error = %err,
                 "composite extract jq raised a runtime error; emitting composite-error diagnostic",
             );
-            out.diagnostics.push(error_diagnostic(
+            let error = error_diagnostic(
                 outer_rule,
                 path,
                 ir,
                 format!("composite extract jq runtime error: {err}"),
                 "composite-error",
-            ));
+            );
+            out.record_uncovered(error, exceptions);
             return RuleReach::ExtractFailed;
         }
     };
@@ -252,13 +255,14 @@ pub(crate) fn run_composite(
                 shape = %describe_value_shape(other),
                 "composite extract did not return an array",
             );
-            out.diagnostics.push(error_diagnostic(
+            let error = error_diagnostic(
                 outer_rule,
                 path,
                 ir,
                 "composite extract did not return an array".to_owned(),
                 "composite-extract-not-array",
-            ));
+            );
+            out.record_uncovered(error, exceptions);
             return RuleReach::ExtractFailed;
         }
         [] => {
@@ -266,13 +270,14 @@ pub(crate) fn run_composite(
                 rule_id = %outer_id,
                 "composite extract produced empty stream; expected one array",
             );
-            out.diagnostics.push(error_diagnostic(
+            let error = error_diagnostic(
                 outer_rule,
                 path,
                 ir,
                 "composite extract produced no outputs (expected exactly one array)".to_owned(),
                 "composite-extract-not-array",
-            ));
+            );
+            out.record_uncovered(error, exceptions);
             return RuleReach::ExtractFailed;
         }
         [_, _, ..] => {
@@ -282,13 +287,14 @@ pub(crate) fn run_composite(
                 count,
                 "composite extract produced multiple outputs; expected exactly one array",
             );
-            out.diagnostics.push(error_diagnostic(
+            let error = error_diagnostic(
                 outer_rule,
                 path,
                 ir,
                 format!("composite extract produced {count} outputs (expected exactly one array)"),
                 "composite-extract-not-array",
-            ));
+            );
+            out.record_uncovered(error, exceptions);
             return RuleReach::ExtractFailed;
         }
     };
@@ -349,13 +355,14 @@ fn process_extract_item<'i>(
                 shape = %describe_value_shape(item),
                 "composite extract item is not an object",
             );
-            out.diagnostics.push(error_diagnostic(
+            let error = error_diagnostic(
                 outer_rule,
                 path,
                 outer_ir,
                 "composite extract item is not an object".to_owned(),
                 "composite-extract-malformed",
-            ));
+            );
+            out.record_uncovered(error, exceptions);
             return None;
         }
     };
@@ -367,25 +374,27 @@ fn process_extract_item<'i>(
                 .into_iter()
                 .find_map(std::result::Result::err)
                 .unwrap_or_default();
-            out.diagnostics.push(error_diagnostic(
+            let error = error_diagnostic(
                 outer_rule,
                 path,
                 outer_ir,
                 message,
                 "composite-extract-malformed",
-            ));
+            );
+            out.record_uncovered(error, exceptions);
             return None;
         }
     };
 
     if FormatTag::from_name(format_str).is_none() {
-        out.diagnostics.push(error_diagnostic(
+        let error = error_diagnostic(
             outer_rule,
             path,
             outer_ir,
             format!("composite extract item names unknown format `{format_str}`"),
             "composite-extract-unknown-format",
-        ));
+        );
+        out.record_uncovered(error, exceptions);
         return None;
     }
     let parser = match dq_core::by_name(format_str) {
@@ -395,7 +404,7 @@ fn process_extract_item<'i>(
             // registered — defensive catch (e.g. feature-gated format
             // disabled at build time). Surfaced as an unknown-format
             // diagnostic so the user gets the same actionable message.
-            out.diagnostics.push(error_diagnostic(
+            let error = error_diagnostic(
                 outer_rule,
                 path,
                 outer_ir,
@@ -403,7 +412,8 @@ fn process_extract_item<'i>(
                     "composite extract item names format `{format_str}` with no registered parser"
                 ),
                 "composite-extract-unknown-format",
-            ));
+            );
+            out.record_uncovered(error, exceptions);
             return None;
         }
     };
@@ -423,48 +433,48 @@ fn process_extract_item<'i>(
             // we do NOT recurse into `nested` for this item.
             // The outer document of a nested composite rule is itself a
             // part of the file: its positions are not the file's.
-            let text = in_outer_context(&err, |line, col| {
-                (current_depth == 0)
-                    .then(|| anchor_position.locate(outer_ir.bytes(), value_str, line, col))
-                    .flatten()
+            let severity = outer_rule.rule.parse_failed_severity;
+            out.record_finding(severity, None, exceptions, |_| {
+                let text = in_outer_context(&err, |line, col| {
+                    (current_depth == 0)
+                        .then(|| anchor_position.locate(outer_ir.bytes(), value_str, line, col))
+                        .flatten()
+                });
+                let message = crate::evaluator::prefixed(
+                    &composite.message_prefix,
+                    &format!("{format_str} parse failed: {text}"),
+                );
+                // A parse error that knows where it is lands there, projected
+                // onto the outer file the way a nested diagnostic is; one that
+                // does not lands on the anchor.
+                let (line, col) = match err.place() {
+                    Some((line, col)) => anchor_position.project(line, col),
+                    None => (anchor_position.line, anchor_position.col),
+                };
+                Diagnostic {
+                    rule_id: format!("{outer_id}.parse-failed"),
+                    severity,
+                    message,
+                    file: Some(path.to_path_buf()),
+                    line,
+                    col,
+                    references: outer_rule.rule.references.clone(),
+                }
             });
-            let message = crate::evaluator::prefixed(
-                &composite.message_prefix,
-                &format!("{format_str} parse failed: {text}"),
-            );
-            // A parse error that knows where it is lands there, projected
-            // onto the outer file the way a nested diagnostic is; one that
-            // does not lands on the anchor.
-            let (line, col) = match err.place() {
-                Some((line, col)) => anchor_position.project(line, col),
-                None => (anchor_position.line, anchor_position.col),
-            };
-            let diagnostic = Diagnostic {
-                rule_id: format!("{outer_id}.parse-failed"),
-                severity: outer_rule.rule.parse_failed_severity,
-                message,
-                file: Some(path.to_path_buf()),
-                line,
-                col,
-                span: None,
-                references: outer_rule.rule.references.clone(),
-                fix: None,
-            };
-            out.record_finding(diagnostic, None, exceptions);
             return None;
         }
     };
 
     // Build the inner IR from the parsed Document and run the nested
     // rule's evaluation. The nested rule is bounded by depth+1.
-    let inner_ir = inner_doc.as_ir();
+    let inner_input = RuleInput::new(inner_doc.as_ir());
     let inner_format = parser.name();
 
     let mut inner_evaluation = out.empty_like();
     let nested_reach = crate::evaluator::evaluate_one_rule_at_depth(
         &composite.nested,
         path,
-        &inner_ir,
+        &inner_input,
         inner_format,
         current_depth + 1,
         max_depth,
@@ -479,8 +489,12 @@ fn process_extract_item<'i>(
     // prepend the outer message prefix.
     let project = |inner: Diagnostic| {
         let (projected_line, projected_col) = anchor_position.project(inner.line, inner.col);
-        let projected_message =
-            crate::evaluator::prefixed(&composite.message_prefix, &inner.message);
+        // That of the limit is the outer rule's already.
+        let projected_message = if inner.message == MORE {
+            inner.message
+        } else {
+            crate::evaluator::prefixed(&composite.message_prefix, &inner.message)
+        };
         Diagnostic {
             rule_id: inner.rule_id,
             severity: inner.severity,
@@ -488,9 +502,7 @@ fn process_extract_item<'i>(
             file: inner.file.or_else(|| Some(path.to_path_buf())),
             line: projected_line,
             col: projected_col,
-            span: None,
             references: inner.references,
-            fix: None,
         }
     };
     out.diagnostics
@@ -513,7 +525,7 @@ fn process_extract_item<'i>(
 /// `span_line` / `span_col` come from [`dq_core::Ir::line_col_for`];
 /// `inline_col` comes from [`dq_core::Ir::inline_offset_for`]. All three
 /// are `Option` because the anchor pointer may be empty (`""` — the
-/// document root) or may not have an entry in the provenance map (in
+/// document root) or may not have an entry among its positions (in
 /// which case the projection falls back to inner coordinates and emits a
 /// `tracing::warn!`).
 struct AnchorPosition {
@@ -682,9 +694,7 @@ fn error_diagnostic(
         file: Some(path.to_path_buf()),
         line,
         col,
-        span: None,
         references: outer_rule.rule.references.clone(),
-        fix: None,
     }
 }
 
@@ -706,10 +716,7 @@ fn describe_value_shape(v: &dq_core::Value) -> &'static str {
 
 /// The string an extract item holds under `field`, or what is wrong with
 /// it: missing, or present but not a string (`.nan` is a number).
-fn string_field<'v>(
-    item: &'v indexmap::IndexMap<String, dq_core::Value>,
-    field: &str,
-) -> std::result::Result<&'v str, String> {
+fn string_field<'v>(item: &'v dq_core::Map, field: &str) -> std::result::Result<&'v str, String> {
     match item.get(field) {
         None => Err(format!("composite extract item missing field `{field}`")),
         Some(value) => as_str(value).ok_or_else(|| {
@@ -741,18 +748,14 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
-    /// Build an `OwnedIr` from a serde-json value (no provenance).
+    /// Build an `OwnedIr` from a serde-json value (no positions).
     /// Composite extract jq runs against the IR's serde shape, which
     /// `evaluate_file` materialises via `to_serde_json()`. Tests can
     /// therefore start from a `serde_json::Value` and let the conversion
     /// happen at the boundary.
     fn ir_for_test(value: &serde_json::Value) -> dq_core::OwnedIr {
         let dq_value = dq_core::Value::from_serde_json(value);
-        dq_core::OwnedIr::new(
-            dq_value,
-            dq_core::ProvenanceMap::new(),
-            dq_core::FormatTag::Yaml,
-        )
+        dq_core::OwnedIr::new(dq_value, dq_core::FormatTag::Yaml)
     }
 
     /// Build an evaluator from one inline-source rule YAML string.
@@ -1208,7 +1211,7 @@ check:
 
     #[test]
     fn missing_anchor_span_warns_and_uses_inner_coords() {
-        // The IR has no provenance for the anchor pointer; the
+        // The IR has no position for the anchor pointer; the
         // projection layer falls back to inner-only coordinates and
         // emits a tracing warn (we don't assert on tracing here, just
         // on the diagnostic shape).

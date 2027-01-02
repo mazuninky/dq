@@ -38,8 +38,8 @@
 //! [`EditScript::apply`] is a vocabulary *layer over* [`Document::set_at`]
 //! and [`Document::del_at`]; those primitives already drive the per-format
 //! [`ScalarRenderer`] / [`InsertionRenderer`] machinery that preserves
-//! comments and surrounding whitespace, regenerate the [`SpanMap`], and
-//! refresh the provenance side-channel. Refactoring `set_at` / `del_at` to
+//! comments and surrounding whitespace, and read the edited bytes back into
+//! the tree and the positions of its nodes. Refactoring `set_at` / `del_at` to
 //! delegate to `EditScript::apply` of a single op would create a recursive
 //! call loop (`set_at` → `EditScript::apply` → `set_at`) and was
 //! deliberately not done in Phase 3 — `EditScript::apply` builds *on top of*
@@ -50,7 +50,6 @@
 //! [`Document::del_at`]: crate::document::Document::del_at
 //! [`ScalarRenderer`]: crate::textual_edit
 //! [`InsertionRenderer`]: crate::textual_edit
-//! [`SpanMap`]: crate::document
 
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::{SerializeStruct, Serializer};
@@ -198,8 +197,8 @@ impl EditScript {
     ///
     /// Returns the first op's [`crate::Error`] on failure. **The document is
     /// left in a partially-applied state** — every op before the failing one
-    /// has already been committed to `original_bytes`, the in-memory tree,
-    /// the [`SpanMap`], and the provenance side-channel.
+    /// has already been committed to `original_bytes`, the in-memory tree
+    /// and the positions of its nodes.
     ///
     /// Callers wanting all-or-nothing semantics for a multi-op script must
     /// clone the document before invoking `apply`. This is exactly what
@@ -213,7 +212,6 @@ impl EditScript {
     /// [`Document::set_at`]: crate::document::Document::set_at
     /// [`Document::del_at`]: crate::document::Document::del_at
     /// [`Document::edit_batch`]: crate::document::Document::edit_batch
-    /// [`SpanMap`]: crate::document
     pub fn apply(&self, doc: &mut Document) -> Result<()> {
         doc.edit_batch(|doc| self.apply_each(doc))
     }
@@ -461,84 +459,18 @@ impl<'de> Deserialize<'de> for EditScript {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::document::{FormatTag, SpanContext, SpanMap, ValueSpan};
     use crate::error::PathErrorKind;
-    use indexmap::IndexMap;
+    use crate::parsers::parse_yaml_with_spans;
     use pretty_assertions::assert_eq;
 
-    /// Build a single-line block-mapping `ValueSpan` covering
-    /// `[value_start..value_end)` for the value and
-    /// `[line_start..line_end)` for the physical line. Mirrors the helper
-    /// in `document::tests` so the in-memory fixture matches the shape a
-    /// real YAML parser would produce.
-    fn block_map_span(
-        value_start: usize,
-        value_end: usize,
-        line_start: usize,
-        line_end: usize,
-    ) -> ValueSpan {
-        ValueSpan {
-            value_range: value_start..value_end,
-            line_range: line_start..line_end,
-            indent: 0,
-            context: SpanContext::BlockMapValue,
-        }
-    }
-
-    fn map_one(key: &str, value: Value) -> Value {
-        let mut m = IndexMap::new();
-        m.insert(key.to_owned(), value);
-        Value::Map(m)
-    }
-
-    /// Build a write-aware YAML document with shape `key: <int>\n` and a
-    /// populated `SpanMap` for `/key`.
+    /// The write-aware YAML document `key: <int>\n`.
     fn yaml_doc_one(key: &str, n: i64) -> Document {
-        let bytes = format!("{key}: {n}\n").into_bytes();
-        let value_start = key.len() + 2;
-        let value_end = bytes.len() - 1;
-        let mut spans = SpanMap::new();
-        spans.insert(
-            format!("/{key}"),
-            block_map_span(value_start, value_end, 0, bytes.len()),
-        );
-        Document::with_spans(map_one(key, Value::Int(n)), bytes, spans, FormatTag::Yaml)
+        parse_yaml_with_spans(format!("{key}: {n}\n").as_bytes()).expect("parses")
     }
 
-    /// Build a write-aware YAML doc with two single-byte int keys
-    /// `{ka: na, kb: nb}\n` and a populated `SpanMap` for both. The value
-    /// for each key is restricted to a single ASCII digit so the byte
-    /// arithmetic for `value_range` is unambiguous (no surprise multibyte
-    /// shifts) — the renderer's promotion rules only kick in for
-    /// width-changing replacements, which the multi-op tests below
-    /// exercise explicitly.
+    /// The write-aware YAML document `ka: <na>\nkb: <nb>\n`.
     fn yaml_doc_two(ka: &str, na: i64, kb: &str, nb: i64) -> Document {
-        assert!(
-            (0..=9).contains(&na) && (0..=9).contains(&nb),
-            "yaml_doc_two only supports single-digit values: got na={na}, nb={nb}",
-        );
-        let line_a = format!("{ka}: {na}\n");
-        let line_b = format!("{kb}: {nb}\n");
-        let bytes = format!("{line_a}{line_b}").into_bytes();
-        let a_value_start = ka.len() + 2;
-        let a_value_end = a_value_start + 1;
-        let a_line_end = line_a.len();
-        let b_value_start = a_line_end + kb.len() + 2;
-        let b_value_end = b_value_start + 1;
-        let b_line_end = bytes.len();
-        let mut spans = SpanMap::new();
-        spans.insert(
-            format!("/{ka}"),
-            block_map_span(a_value_start, a_value_end, 0, a_line_end),
-        );
-        spans.insert(
-            format!("/{kb}"),
-            block_map_span(b_value_start, b_value_end, a_line_end, b_line_end),
-        );
-        let mut value = IndexMap::new();
-        value.insert(ka.to_owned(), Value::Int(na));
-        value.insert(kb.to_owned(), Value::Int(nb));
-        Document::with_spans(Value::Map(value), bytes, spans, FormatTag::Yaml)
+        parse_yaml_with_spans(format!("{ka}: {na}\n{kb}: {nb}\n").as_bytes()).expect("parses")
     }
 
     #[test]

@@ -38,7 +38,7 @@ saphyr-parser = "0.3.4"
 toml = { version = "1.2", features = ["preserve_order"] }
 # `toml_edit` is the textual-edit DOM used by the M2 §4 TOML round-trip path
 # (see `dq-core/src/parsers/toml.rs`). It exposes `Item::span()` byte ranges
-# for every parsed node, which the SpanMap builder records and the
+# for every parsed node, which the reader records and the
 # `Document::set_at` splice path consumes — the same way `cargo` mutates
 # `Cargo.toml` while preserving comments, key order, and formatting.
 toml_edit = "0.25.19"
@@ -50,6 +50,10 @@ camino = { version = "1", features = ["serde1"] }
 # Errors
 thiserror = "2"
 anyhow = "1"
+
+# Allocator of the `dq` binary, every platform. A parsed document is many small
+# allocations made and freed in order; the library crates choose no allocator.
+mimalloc = "3"
 
 # Logging
 tracing = "0.1"

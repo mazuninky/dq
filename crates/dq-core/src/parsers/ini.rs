@@ -27,8 +27,11 @@ use std::ops::Range;
 use camino::Utf8PathBuf;
 use indexmap::IndexMap;
 
+use crate::Map;
+
 use crate::Result;
 use crate::WriteOptions;
+use crate::document::nodes::NodeTable;
 use crate::document::{Document, FormatTag, Value, bom_end};
 use crate::error::{Error, char_span};
 use crate::format::Format;
@@ -128,7 +131,8 @@ impl Dialect {
             .into_iter()
             .map(|(name, keys)| (name, Value::Map(keys)))
             .collect();
-        Ok(Document::value_only(Value::Map(top), self.tag()).with_source_bytes(bytes))
+        Ok(Document::value_only(Value::Map(top), self.tag())
+            .with_source(bytes.to_vec(), NodeTable::default()))
     }
 
     fn write(self, value: &Value, w: &mut dyn Write) -> Result<()> {
@@ -185,7 +189,7 @@ impl Dialect {
 /// [`Error::Format`] for a section that is no map, or a value that is a map or
 /// an array; [`Error::EditRejected`] for a name or a value the file has no
 /// spelling for ([`misfit_name`], [`push_ini_value`]).
-fn render(top: &IndexMap<String, Value>, dialect: Dialect) -> Result<String> {
+fn render(top: &Map, dialect: Dialect) -> Result<String> {
     let mut out = String::new();
     let mut keys_above = false;
     let (anonymous, named): (Vec<_>, Vec<_>) = top.iter().partition(|(name, _)| name.is_empty());
@@ -347,7 +351,7 @@ fn reads_back(spelling: &str, value: &str) -> bool {
     let Ok(sections) = Reader::new(&text, Dialect::Ini).sections() else {
         return false;
     };
-    let mut values = sections.values().flat_map(IndexMap::values);
+    let mut values = sections.values().flat_map(Map::values);
     matches!(values.next(), Some(Value::String(read)) if read == value)
         && values.next().is_none()
         && sections.len() == 1
@@ -411,7 +415,7 @@ fn push_escaped(out: &mut String, text: &str, special: &[char]) {
 /// The pointer of the first section or key of `top` that `read`, the file
 /// written from it, does not hold as it is; that of the root when `read` holds
 /// more than `top`. The section `""` without keys is the same as none.
-fn first_misread(top: &IndexMap<String, Value>, read: &Sections) -> Option<String> {
+fn first_misread(top: &Map, read: &Sections) -> Option<String> {
     let pointer = |names: &[&String]| {
         let segments = names.iter().map(|&name| Segment::Key(name.clone()));
         Some(Pointer::new(segments.collect()).as_canonical())
@@ -471,7 +475,7 @@ fn scalar_text<'a>(section: &str, key: &str, val: &'a Value) -> Result<Cow<'a, s
 }
 
 /// The sections of a file by name, each with its keys, in source order.
-type Sections = IndexMap<String, IndexMap<String, Value>>;
+type Sections = IndexMap<String, Map>;
 
 /// The characters that end a line, each on its own: `\r\n` is a line break
 /// and an empty line.
@@ -949,7 +953,7 @@ mod tests {
         let Value::Map(top) = doc.value() else {
             panic!()
         };
-        assert_eq!(top.get("s"), Some(&Value::Map(IndexMap::new())));
+        assert_eq!(top.get("s"), Some(&Value::Map(Map::new())));
         // Deleting the section is what removes it.
         doc.del_at(&pointer("/s")).expect("del");
         assert_eq!(doc.original_bytes(), b"[t]\nx=1\n");

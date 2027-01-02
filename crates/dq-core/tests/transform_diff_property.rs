@@ -31,7 +31,6 @@
 
 use dq_core::pointer::Segment;
 use dq_core::{PatchOp, Pointer, Value, diff};
-use indexmap::IndexMap;
 use proptest::prelude::*;
 
 /// Apply a sequence of `Add` / `Remove` / `Replace` ops to a [`Value`] tree.
@@ -186,7 +185,7 @@ fn arb_value() -> impl Strategy<Value = Value> {
             // so the IndexMap can't accidentally end up with duplicate keys
             // collapsing to a single entry.
             prop::collection::vec(("[a-z]{1,3}", inner), 0..=4).prop_map(|pairs| {
-                let mut m = IndexMap::new();
+                let mut m = dq_core::Map::new();
                 for (k, v) in pairs {
                     m.insert(k, v);
                 }
@@ -244,12 +243,12 @@ fn diff_round_trips_on_hand_picked_pairs() {
     // Map shape preserved, scalar swap.
     check(
         {
-            let mut m = IndexMap::new();
+            let mut m = dq_core::Map::new();
             m.insert("k".into(), Value::Int(1));
             Value::Map(m)
         },
         {
-            let mut m = IndexMap::new();
+            let mut m = dq_core::Map::new();
             m.insert("k".into(), Value::Int(2));
             Value::Map(m)
         },
@@ -258,7 +257,7 @@ fn diff_round_trips_on_hand_picked_pairs() {
     // Type change — Map → Array.
     check(
         {
-            let mut m = IndexMap::new();
+            let mut m = dq_core::Map::new();
             m.insert("a".into(), Value::Int(1));
             Value::Map(m)
         },
@@ -274,16 +273,16 @@ fn diff_round_trips_on_hand_picked_pairs() {
     // Deep nested replace.
     check(
         {
-            let mut inner = IndexMap::new();
+            let mut inner = dq_core::Map::new();
             inner.insert("x".into(), Value::Int(1));
-            let mut outer = IndexMap::new();
+            let mut outer = dq_core::Map::new();
             outer.insert("spec".into(), Value::Map(inner));
             Value::Map(outer)
         },
         {
-            let mut inner = IndexMap::new();
+            let mut inner = dq_core::Map::new();
             inner.insert("x".into(), Value::Int(2));
-            let mut outer = IndexMap::new();
+            let mut outer = dq_core::Map::new();
             outer.insert("spec".into(), Value::Map(inner));
             Value::Map(outer)
         },

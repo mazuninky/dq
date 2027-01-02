@@ -29,18 +29,18 @@
 //!
 //! Map ops are emitted in this order, deterministic across runs:
 //!
-//! 1. `Remove` ops for keys missing from `b`, in `a`'s [`IndexMap`] order.
-//! 2. `Add` ops for keys missing from `a`, in `b`'s [`IndexMap`] order.
+//! 1. `Remove` ops for keys missing from `b`, in `a`'s [`Map`] order.
+//! 2. `Add` ops for keys missing from `a`, in `b`'s [`Map`] order.
 //! 3. Recursion into common keys, in `b`'s order — `b` is the target, so its
 //!    order is what wins.
 //!
 //! [`apply_patch`]: super::apply_patch
 //! [`Document`]: crate::Document
-//! [`IndexMap`]: indexmap::IndexMap
+//! [`Map`]: crate::Map
 
 use super::PatchOp;
-use crate::Value;
 use crate::pointer::{Pointer, Segment};
+use crate::{Map, Value};
 
 /// Produce a minimal RFC 6902 patch transforming `a` into `b`.
 ///
@@ -93,10 +93,7 @@ enum Step<'a> {
     /// redundant — D4 minimality rule.
     Replace,
     /// Two maps: walk their keys.
-    Maps(
-        &'a indexmap::IndexMap<String, Value>,
-        &'a indexmap::IndexMap<String, Value>,
-    ),
+    Maps(&'a Map, &'a Map),
     /// Two arrays: walk their indices.
     Arrays(&'a [Value], &'a [Value]),
 }
@@ -149,12 +146,7 @@ fn diff_child(
     path.pop_segment();
 }
 
-fn diff_maps(
-    path: &mut Pointer,
-    am: &indexmap::IndexMap<String, Value>,
-    bm: &indexmap::IndexMap<String, Value>,
-    ops: &mut Vec<PatchOp>,
-) {
+fn diff_maps(path: &mut Pointer, am: &Map, bm: &Map, ops: &mut Vec<PatchOp>) {
     // 1) Removes — keys in `a` but not in `b`. Iteration order: `a`'s
     //    insertion order. Documented at module level.
     for k in am.keys() {
@@ -223,14 +215,14 @@ fn diff_arrays(path: &mut Pointer, av: &[Value], bv: &[Value], ops: &mut Vec<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indexmap::IndexMap;
+    use crate::Map;
     use pretty_assertions::assert_eq;
 
     fn map_of<I>(pairs: I) -> Value
     where
         I: IntoIterator<Item = (&'static str, Value)>,
     {
-        let mut m = IndexMap::new();
+        let mut m = Map::new();
         for (k, v) in pairs {
             m.insert(k.to_owned(), v);
         }

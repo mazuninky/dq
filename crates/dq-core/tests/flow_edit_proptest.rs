@@ -8,7 +8,6 @@
 //! it, overwrites a scalar with another, or adds a key to a map.
 
 use dq_core::{Document, Pointer, Value, by_name, parse_json_with_spans, parse_yaml_with_spans};
-use indexmap::IndexMap;
 use proptest::prelude::*;
 use proptest::test_runner::Config as ProptestConfig;
 
@@ -216,7 +215,7 @@ fn wrap(prefix: &str, tree: Value) -> Value {
     if prefix.is_empty() {
         return tree;
     }
-    let mut root = IndexMap::new();
+    let mut root = dq_core::Map::new();
     root.insert(prefix.trim_start_matches('/').to_owned(), tree);
     Value::Map(root)
 }

@@ -22,6 +22,8 @@ use std::borrow::Cow;
 use std::io::IsTerminal;
 use std::io::Write;
 
+use dq_exec::Diagnostic;
+
 pub use console::ConsoleReporter;
 pub use json::JsonReporter;
 pub use jsonl::JsonlReporter;
@@ -233,6 +235,44 @@ impl OutputFormat {
     }
 }
 
+/// What `lint` and `check` found, for [`Reporter::report_findings`].
+#[derive(Debug, Default)]
+pub struct Findings {
+    /// The findings, in the order of the report.
+    pub diagnostics: Vec<Diagnostic>,
+    /// See [`Reporter::wants_suppressed`].
+    pub suppressed: Option<serde_json::Value>,
+    /// See [`Reporter::wants_rule_catalog`] and
+    /// [`Reporter::wants_rule_counts`].
+    pub rules: Option<serde_json::Value>,
+    /// No rule and no plugin checked a file, so that a report without
+    /// findings is not taken for a clean one; for a reporter that has words
+    /// for it.
+    pub nothing_checked: bool,
+}
+
+impl Findings {
+    /// The `{ "diagnostics": [...] }` value every structured reporter prints,
+    /// with `suppressed` and `rules` next to it when there are any.
+    ///
+    /// It takes the findings: there may be many, and each is dropped as soon
+    /// as its value is made.
+    #[must_use]
+    pub fn into_envelope(self) -> serde_json::Value {
+        let list = self.diagnostics.into_iter();
+        let list = list.map(|diagnostic| diagnostic.to_serde_json()).collect();
+        let mut envelope = serde_json::Map::new();
+        envelope.insert("diagnostics".to_owned(), serde_json::Value::Array(list));
+        let others = [("suppressed", self.suppressed), ("rules", self.rules)];
+        for (key, value) in others {
+            if let Some(value) = value {
+                envelope.insert(key.to_owned(), value);
+            }
+        }
+        serde_json::Value::Object(envelope)
+    }
+}
+
 /// Render a [`serde_json::Value`] to a writer in some output format.
 ///
 /// Implementations are stateless once constructed (the only exception is
@@ -281,32 +321,22 @@ pub trait Reporter {
         self.report_value(&dq_core::Value::Array(results), w)
     }
 
-    /// Write what `lint` and `check` found: `envelope` holds the findings
-    /// under `diagnostics`. A command says that it prints findings by calling
-    /// this; a user's document may have a `diagnostics` key of its own.
-    /// `nothing_checked` says that no rule and no plugin checked a file, so
-    /// that a report without findings is not taken for a clean one; for a
-    /// reporter that has words for it.
+    /// Write what `lint` and `check` found. A command says that it prints
+    /// findings by calling this; a user's document may have a `diagnostics`
+    /// key of its own.
     ///
-    /// The default writes the envelope as the data it is
-    /// ([`Reporter::report`]). The console writes a line per finding.
+    /// The default writes the envelope ([`Findings::into_envelope`]) as the
+    /// data it is ([`Reporter::report`]). The console writes a line per
+    /// finding.
     ///
     /// # Errors
     ///
     /// As [`Reporter::report`].
-    fn report_findings(
-        &self,
-        envelope: &serde_json::Value,
-        nothing_checked: bool,
-        w: &mut dyn Write,
-    ) -> anyhow::Result<()> {
-        let _ = nothing_checked;
-        self.report(envelope, w)
+    fn report_findings(&self, findings: Findings, w: &mut dyn Write) -> anyhow::Result<()> {
+        self.report(&findings.into_envelope(), w)
     }
 
-    /// Whether the diagnostics envelope handed to [`Reporter::report`] or
-    /// [`Reporter::report_findings`]
-    /// should carry a rule catalogue next to `diagnostics`:
+    /// Whether the diagnostics envelope, or [`Findings::rules`], should carry a rule catalogue next to `diagnostics`:
     /// `"rules": [{ "id", "description", "references" }]`, one entry per
     /// rule the producer knows of.
     ///
@@ -542,6 +572,35 @@ mod tests {
                 "flag={flag} NO_COLOR={no_color} CLICOLOR_FORCE={force} tty={tty}",
             );
         }
+    }
+
+    #[test]
+    fn an_envelope_holds_the_findings_and_what_the_reporter_asked_for() {
+        let finding = || Diagnostic {
+            rule_id: "t.r".to_owned(),
+            severity: dq_exec::Severity::Error,
+            message: "m".to_owned(),
+            file: Some("a.yaml".into()),
+            line: 2,
+            col: 3,
+            references: vec!["https://a".to_owned()],
+        };
+        let findings = Findings {
+            diagnostics: vec![finding()],
+            ..Findings::default()
+        };
+        let list = r#"{"diagnostics":[{"path":"a.yaml","line":2,"col":3,"message":"m","severity":"error","rule_id":"t.r","references":["https://a"]}]"#;
+        assert_eq!(findings.into_envelope().to_string(), format!("{list}}}"));
+        let findings = Findings {
+            diagnostics: vec![finding()],
+            suppressed: Some(serde_json::json!([])),
+            rules: Some(serde_json::json!([{ "id": "t.r" }])),
+            nothing_checked: true,
+        };
+        assert_eq!(
+            findings.into_envelope().to_string(),
+            format!(r#"{list},"suppressed":[],"rules":[{{"id":"t.r"}}]}}"#)
+        );
     }
 
     #[test]

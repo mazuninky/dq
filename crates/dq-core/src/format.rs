@@ -30,6 +30,16 @@ pub trait Format: Send + Sync {
     /// format-specific limitations (e.g. JSONL's lack of multi-doc support).
     fn parse(&self, bytes: &[u8]) -> Result<Document>;
 
+    /// [`Format::parse`] of bytes the caller has no more use for: a format
+    /// whose document keeps its source takes them instead of a copy.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Format::parse`].
+    fn parse_owned(&self, bytes: Vec<u8>) -> Result<Document> {
+        self.parse(&bytes)
+    }
+
     /// Serialize `doc` to `w`.
     ///
     /// # Errors

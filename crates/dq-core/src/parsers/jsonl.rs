@@ -9,6 +9,7 @@ use std::io::Write;
 
 use crate::Result;
 use crate::WriteOptions;
+use crate::document::nodes::NodeTable;
 use crate::document::{Document, Value};
 use crate::error::Error;
 use crate::format::Format;
@@ -36,7 +37,7 @@ impl Format for Jsonl {
             std::str::from_utf8(bytes).map_err(|e| Error::invalid_utf8(bytes, e, "JSONL"))?;
         let mut items: Vec<Value> = Vec::new();
         let mut line_start = 0;
-        for (lineno, raw) in text.split('\n').enumerate() {
+        for raw in text.split('\n') {
             let start = line_start;
             line_start += raw.len() + 1;
             let line = raw.trim_end_matches('\r');
@@ -46,25 +47,14 @@ impl Format for Jsonl {
             let doc = Json
                 .parse(line.as_bytes())
                 .map_err(|e| e.relocated(line.as_bytes(), bytes, |at| start + at))?;
-            if doc.is_multi() {
-                // Each line must be a single JSON value; embedded multi
-                // documents would mean unexpected structure.
-                return Err(Error::Format {
-                    format: "jsonl",
-                    message: format!("line {} produced a multi-document value", lineno + 1),
-                });
-            }
-            // `Document::value()` always returns the parsed top-level
-            // value for a single-doc document; clone so we can move it
-            // into our accumulating array.
-            items.push(doc.value().clone());
+            items.push(doc.into_value());
         }
         // Point edits rewrite the file whole, records addressed by index
         // (`Document::edits_by_rewrite`); its bytes stay for an edit that
         // changes nothing.
         Ok(
             Document::value_only(Value::Array(items), crate::document::FormatTag::Jsonl)
-                .with_source_bytes(bytes),
+                .with_source(bytes.to_vec(), NodeTable::default()),
         )
     }
 

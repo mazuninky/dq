@@ -744,43 +744,12 @@ pub(super) fn is_map_at(doc: &Document, pointer: &Pointer) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{FormatTag, SpanContext, SpanMap, ValueSpan};
-    use indexmap::IndexMap;
+    use crate::parsers::parse_yaml_with_spans;
     use pretty_assertions::assert_eq;
-
-    /// Build a single-line block-mapping span — same shape used by the
-    /// `document::tests` helpers.
-    fn block_map_span(
-        value_start: usize,
-        value_end: usize,
-        line_start: usize,
-        line_end: usize,
-    ) -> ValueSpan {
-        ValueSpan {
-            value_range: value_start..value_end,
-            line_range: line_start..line_end,
-            indent: 0,
-            context: SpanContext::BlockMapValue,
-        }
-    }
-
-    fn map_one(key: &str, value: Value) -> Value {
-        let mut m = IndexMap::new();
-        m.insert(key.to_owned(), value);
-        Value::Map(m)
-    }
 
     /// Build a write-aware YAML document with `key: <int>\n` shape.
     fn yaml_doc_one(key: &str, n: i64) -> Document {
-        let bytes = format!("{key}: {n}\n").into_bytes();
-        let value_start = key.len() + 2;
-        let value_end = bytes.len() - 1;
-        let mut spans = SpanMap::new();
-        spans.insert(
-            format!("/{key}"),
-            block_map_span(value_start, value_end, 0, bytes.len()),
-        );
-        Document::with_spans(map_one(key, Value::Int(n)), bytes, spans, FormatTag::Yaml)
+        parse_yaml_with_spans(format!("{key}: {n}\n").as_bytes()).expect("parses")
     }
 
     // ---- serde wire-format round-trip ----

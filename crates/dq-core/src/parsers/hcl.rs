@@ -18,8 +18,8 @@
 //! each item inside it, the first byte of its expression, or of a
 //! heredoc's content; a block body the block's type identifier — a
 //! repeated block its own; a label level and the list of repeated blocks
-//! the first block that makes it. The document carries them as provenance,
-//! with no span map, so there are no textual edits:
+//! the first block that makes it. These are the first bytes of the nodes
+//! and not all of their text, so there are no textual edits:
 //! `Document::set_at` / `del_at` against an HCL document change its value
 //! tree and write it whole anew through [`Format::write`], blocks kept
 //! blocks, comments and layout dropped (see
@@ -37,11 +37,14 @@ use hcl::edit::structure::{
 use hcl::{Expression, Number, Value as HclValue};
 use indexmap::IndexMap;
 
+use crate::Map;
+
 use crate::Result;
+use crate::document::nodes::{NodeTable, Place};
 use crate::document::{Document, FormatTag, Layout, SpanContext, Value, ValueSpan};
 use crate::error::Error;
 use crate::format::Format;
-use crate::ir::{InlineBaseline, Provenance, ProvenanceMap, cut_from_line};
+use crate::ir::{InlineBaseline, cut_from_line};
 use crate::pointer::{Pointer, Segment};
 
 /// HCL format implementation.
@@ -58,6 +61,7 @@ impl Format for Hcl {
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
+        NodeTable::check_len(bytes.len())?;
         let text = std::str::from_utf8(bytes).map_err(|e| Error::invalid_utf8(bytes, e, "HCL"))?;
         // One parse, with `hcl-edit`, which keeps every number literal;
         // `hcl::parse` is the same parse turned into `hcl-rs` types.
@@ -68,10 +72,10 @@ impl Format for Hcl {
             layout: HclLayout::default(),
         };
         let (value, notes) = reader.body_to_value(&body)?;
-        let mut provenance = ProvenanceMap::new();
+        let mut places = Vec::new();
         for (at, note) in notes {
             match note {
-                Note::At(place) => record_position(&mut provenance, at, place),
+                Note::At(start) => places.push((at, start.place())),
                 Note::Expr(expr) => {
                     reader.layout.exprs.insert(at, expr);
                 }
@@ -82,8 +86,7 @@ impl Format for Hcl {
         }
         Ok(Document::value_only(value, FormatTag::Hcl)
             .with_layout(Layout::Hcl(reader.layout))
-            .with_provenance(provenance)
-            .with_source_bytes(bytes))
+            .with_source(bytes.to_vec(), NodeTable::of_places(places)?))
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -296,12 +299,12 @@ struct Reader<'a> {
 enum Note {
     Expr(Expr),
     Key(String),
-    At(Place),
+    At(Start),
 }
 
 /// Where in the file a value is.
 #[derive(Debug, Clone)]
-struct Place {
+struct Start {
     /// Its first byte.
     start: usize,
     /// The lines it is the text of, when it is a heredoc's content.
@@ -317,7 +320,7 @@ struct HeredocLines {
     indent: u32,
 }
 
-impl Place {
+impl Start {
     /// A value that starts at the byte `start`.
     fn at(start: usize) -> Self {
         Self {
@@ -357,36 +360,31 @@ impl Place {
 /// The notes of a body, each by its path from that body.
 type BodyNotes = Vec<(Vec<String>, Note)>;
 
-/// Place the value at `path` at `place`, unless an earlier note did: a
-/// label level many blocks share is at the first of them.
-///
-/// The span is a position and nothing more — empty, with no line range:
-/// only a textual edit reads the rest, and HCL has none. That of a
-/// heredoc covers its content, with the baseline that places what a rule
-/// finds inside it.
-fn record_position(provenance: &mut ProvenanceMap, path: Vec<String>, place: Place) {
-    let pointer = Pointer::new(path.into_iter().map(Segment::Key).collect());
-    provenance.entry(pointer.as_canonical()).or_insert_with(|| {
-        let Place { start, heredoc } = place;
-        let (lines, indent) = match &heredoc {
+impl Start {
+    /// The place of the value: a position and nothing more — empty, with no
+    /// lines: only a textual edit reads the rest, and HCL has none. That of
+    /// a heredoc covers its content, with the baseline that places what a
+    /// rule finds inside it.
+    fn place(self) -> Place {
+        let start = self.start;
+        let (lines, indent) = match &self.heredoc {
             Some(heredoc) => (heredoc.range.clone(), heredoc.indent),
             None => (start..start, 0),
         };
-        Provenance::Original {
-            pointer,
+        Place {
             span: Some(ValueSpan {
                 value_range: start..lines.end,
                 line_range: lines,
                 indent,
                 context: SpanContext::BlockMapValue,
             }),
-            inline_offset: heredoc.map(|_| InlineBaseline {
+            baseline: self.heredoc.map(|_| InlineBaseline {
                 byte_start: 0,
                 line: 1,
                 col: indent + 1,
             }),
         }
-    });
+    }
 }
 
 impl Reader<'_> {
@@ -412,7 +410,7 @@ impl Reader<'_> {
     /// Returns the body's value, and the notes of what is in it by their
     /// paths from the body.
     fn body_to_value(&mut self, body: &EditBody) -> Result<(Value, BodyNotes)> {
-        let mut out: IndexMap<String, Value> = IndexMap::new();
+        let mut out: Map = Map::new();
         let mut slots: HashMap<String, Slot> = HashMap::new();
         let mut notes = BodyNotes::new();
         // Where each block starts and the notes of its body, by the block's
@@ -454,7 +452,7 @@ impl Reader<'_> {
             // The type, each label under it and, with repeats, their list.
             if let Some(&(Some(start), _)) = bodies.first() {
                 notes.extend(
-                    (1..=at.len()).map(|len| (at[..len].to_vec(), Note::At(Place::at(start)))),
+                    (1..=at.len()).map(|len| (at[..len].to_vec(), Note::At(Start::at(start)))),
                 );
             }
             let repeated = bodies.len() > 1;
@@ -463,7 +461,7 @@ impl Reader<'_> {
                 if repeated {
                     to_body.push(index.to_string());
                     if let Some(start) = start {
-                        notes.push((to_body.clone(), Note::At(Place::at(start))));
+                        notes.push((to_body.clone(), Note::At(Start::at(start))));
                     }
                 }
                 for (rest, note) in body {
@@ -495,7 +493,7 @@ impl Reader<'_> {
     /// their paths from the body.
     fn insert_block(
         &mut self,
-        parent: &mut IndexMap<String, Value>,
+        parent: &mut Map,
         slots: &mut HashMap<String, Slot>,
         block: &EditBlock,
     ) -> Result<(Vec<String>, BodyNotes)> {
@@ -637,11 +635,8 @@ fn label_count(count: usize) -> String {
 }
 
 /// The map of labels at `parent[key]`, made if it is not there yet.
-fn label_map(parent: &mut IndexMap<String, Value>, key: String) -> &mut IndexMap<String, Value> {
-    match parent
-        .entry(key)
-        .or_insert_with(|| Value::Map(IndexMap::new()))
-    {
+fn label_map(parent: &mut Map, key: String) -> &mut Map {
+    match parent.get_or_insert_with(key, || Value::Map(Map::new())) {
         Value::Map(map) => map,
         other => unreachable!("a label level holds only labels, not {other:?}"),
     }
@@ -649,7 +644,7 @@ fn label_map(parent: &mut IndexMap<String, Value>, key: String) -> &mut IndexMap
 
 /// Put the block body `body` at `parent[key]`: alone if no block got there
 /// first, else after the bodies there, as a list.
-fn add_repeat(parent: &mut IndexMap<String, Value>, key: String, body: Value) {
+fn add_repeat(parent: &mut Map, key: String, body: Value) {
     match parent.get_mut(&key) {
         None => {
             parent.insert(key, body);
@@ -745,8 +740,8 @@ fn collect_positions(
         EditExpression::HeredocTemplate(_) => inner,
         _ => expr,
     };
-    if let Some(place) = Place::of(text, placed, value) {
-        out.push((path.clone(), Note::At(place)));
+    if let Some(start) = Start::of(text, placed, value) {
+        out.push((path.clone(), Note::At(start)));
     }
     match (inner, value) {
         (EditExpression::Array(items), Value::Array(values)) => {
@@ -796,7 +791,7 @@ fn hcl_value_to_value(v: HclValue) -> Value {
         HclValue::String(s) => Value::String(s),
         HclValue::Array(items) => Value::Array(items.into_iter().map(hcl_value_to_value).collect()),
         HclValue::Object(map) => {
-            let mut out = IndexMap::with_capacity(map.len());
+            let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 out.insert(k, hcl_value_to_value(v));
             }
@@ -918,7 +913,7 @@ fn serialize_error(e: hcl::Error) -> Error {
 ///
 /// [`Error::Format`] naming the first big number, NaN or infinity HCL
 /// cannot hold, else the first key that is no HCL identifier.
-fn write_body(map: &IndexMap<String, Value>, layout: Option<&HclLayout>) -> Result<String> {
+fn write_body(map: &Map, layout: Option<&HclLayout>) -> Result<String> {
     // Where a transform may have moved values, an expression is also
     // looked for by the string it read as: each such string, with the one
     // source it was read from, or `None` when two sources read as it.
@@ -978,7 +973,7 @@ fn write_body(map: &IndexMap<String, Value>, layout: Option<&HclLayout>) -> Resu
 /// was read there — or two equal strings swapped, which reads as the same
 /// file — and the source read at a place is the one to write there.
 fn unsettled_strings<'a>(
-    map: &IndexMap<String, Value>,
+    map: &Map,
     layout: &HclLayout,
     by_string: &HashMap<&'a str, Option<&'a str>>,
 ) -> std::collections::HashSet<&'a str> {
@@ -1071,7 +1066,7 @@ struct BodyWriter<'a> {
 
 impl<'a> BodyWriter<'a> {
     /// Append the attributes and blocks of `map`, `depth` indents deep.
-    fn body(&mut self, map: &IndexMap<String, Value>, depth: usize) -> Result<()> {
+    fn body(&mut self, map: &Map, depth: usize) -> Result<()> {
         for (key, value) in map {
             self.path.push(key.clone());
             self.exact.push(key.clone());
@@ -1139,13 +1134,7 @@ impl<'a> BodyWriter<'a> {
     }
 
     /// Append `key "label" … { body }`.
-    fn block(
-        &mut self,
-        key: &str,
-        labels: &[&str],
-        body: &IndexMap<String, Value>,
-        depth: usize,
-    ) -> Result<()> {
+    fn block(&mut self, key: &str, labels: &[&str], body: &Map, depth: usize) -> Result<()> {
         indent(&mut self.out, depth);
         self.identifier(key);
         for label in labels {
@@ -1355,17 +1344,13 @@ impl<'a> BodyWriter<'a> {
 /// writes as blocks ([`has_block_shape`]) as their bodies — a list of one
 /// as the body alone, a label with no body left, and a key with none, gone.
 /// Every other value is written as what it reads back as.
-pub(crate) fn read_back_form(body: &IndexMap<String, Value>, layout: &HclLayout) -> Value {
+pub(crate) fn read_back_form(body: &Map, layout: &HclLayout) -> Value {
     Value::Map(body_form(body, layout, &mut Vec::new()))
 }
 
 /// See [`read_back_form`]: `path` is [`BodyWriter::path`] of `body`.
-fn body_form(
-    body: &IndexMap<String, Value>,
-    layout: &HclLayout,
-    path: &mut Vec<String>,
-) -> IndexMap<String, Value> {
-    let mut out = IndexMap::with_capacity(body.len());
+fn body_form(body: &Map, layout: &HclLayout, path: &mut Vec<String>) -> Map {
+    let mut out = Map::with_capacity(body.len());
     for (key, value) in body {
         path.push(key.clone());
         let form = match layout.labels_at(path) {
@@ -1392,7 +1377,7 @@ fn blocks_form(
 ) -> Option<Value> {
     match value {
         Value::Map(labels) if remaining > 0 => {
-            let mut out = IndexMap::with_capacity(labels.len());
+            let mut out = Map::with_capacity(labels.len());
             for (label, inner) in labels {
                 path.push(label.clone());
                 let form = blocks_form(inner, remaining - 1, layout, path);
@@ -1619,7 +1604,7 @@ mod tests {
         ] {
             let doc = Hcl.parse(text.as_bytes()).expect("parse");
             let found = path.iter().try_fold(doc.value(), |value, key| match value {
-                Value::Map(map) => map.get(*key),
+                Value::Map(map) => map.get(key),
                 _ => None,
             });
             assert_eq!(found, Some(&Value::Array(vec![first, second])), "{text}");
@@ -1891,7 +1876,7 @@ mod tests {
             Value::BigInt("-9223372036854775809".into()),
             Value::BigFloat("1e400".into()),
         ] {
-            let mut map = indexmap::IndexMap::new();
+            let mut map = crate::Map::new();
             map.insert("a".to_owned(), Value::Array(vec![big.clone()]));
             let err = write(Value::Map(map)).expect_err("big number refused");
             assert_eq!(
@@ -1911,7 +1896,7 @@ mod tests {
             (Value::BigFloat(".Inf".into()), ".inf"),
             (Value::BigFloat("-.inf".into()), "-.inf"),
         ] {
-            let mut map = indexmap::IndexMap::new();
+            let mut map = crate::Map::new();
             map.insert("a".to_owned(), Value::Array(vec![value.clone()]));
             let err = write(Value::Map(map)).expect_err("non-finite refused");
             assert_eq!(
@@ -2136,14 +2121,14 @@ mod tests {
             let mut at = &mut tree;
             for key in filter {
                 let Value::Map(map) = at else { panic!() };
-                at = map.get_mut(*key).unwrap();
+                at = map.get_mut(key).unwrap();
             }
             *at = match at {
                 Value::Array(bodies) => Value::Array(bodies[..1].to_vec()),
                 Value::Map(_) if filter.len() == 3 => {
                     Value::Map([("ingress".to_owned(), Value::Array(vec![]))].into())
                 }
-                _ => Value::Map(IndexMap::new()),
+                _ => Value::Map(Map::new()),
             };
             let mut out = Vec::new();
             Hcl.write(
@@ -2157,7 +2142,7 @@ mod tests {
 
     #[test]
     fn write_keeps_a_big_integer_in_u64_a_number() {
-        let mut map = indexmap::IndexMap::new();
+        let mut map = crate::Map::new();
         map.insert("a".to_owned(), Value::BigInt("18446744073709551615".into()));
         assert_eq!(
             write(Value::Map(map)).unwrap(),

@@ -14,7 +14,7 @@ use dq_exec::{Evaluator, RuleSet, RuleSource};
 fn ir_for(value: &serde_json::Value, format: &str) -> dq_core::OwnedIr {
     let dq_value = dq_core::Value::from_serde_json(value);
     let format_tag = dq_core::FormatTag::from_name(format).unwrap_or(dq_core::FormatTag::Yaml);
-    dq_core::OwnedIr::new(dq_value, dq_core::ProvenanceMap::new(), format_tag)
+    dq_core::OwnedIr::new(dq_value, format_tag)
 }
 
 fn evaluator_from_yaml(yaml: &str) -> Evaluator {

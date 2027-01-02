@@ -8,6 +8,7 @@ pub mod hcl;
 pub mod ignore_list;
 pub mod ini;
 pub mod json;
+pub(crate) mod json_read;
 pub mod jsonl;
 pub mod markdown;
 pub mod toml;
@@ -24,10 +25,7 @@ pub use frontmatter::Frontmatter;
 pub use hcl::Hcl;
 pub use ignore_list::IgnoreList;
 pub use ini::{Ini, Properties};
-pub use json::{
-    Json, JsonInsertionRenderer, JsonScalarRenderer, parse_json_with_spans,
-    parse_with_spans as parse_json_with_spans_pair,
-};
+pub use json::{Json, JsonInsertionRenderer, JsonScalarRenderer, parse_json_with_spans};
 pub use jsonl::Jsonl;
 pub use markdown::Markdown;
 pub use toml::{Toml, TomlInsertionRenderer, TomlScalarRenderer};

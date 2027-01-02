@@ -8,6 +8,35 @@ breaking changes are listed first under Changed.
 
 ## [Unreleased]
 
+### Changed
+
+- dq needs less time and, for all but tiny files, less memory. Measured on an M4 Pro: `get`
+  from a JSON file of 77 MB in 0.1 s and 222 MB, was 2.3 s and 3.2 GB; `dq lint` over 10,000
+  YAML files in 0.4 s, was 5.7 s; `@std/markdown` on 0.5 MB in 0.7 s, was 3.2 s; `set` in a
+  YAML file of 1.9 MB in 0.15 s, was 0.28 s. Several big YAML files checked at once may take
+  more memory than one after the other did: `--parallel 1` takes the least.
+- `dq lint` and `dq check` work on all cores. What they print does not depend on it.
+  `--parallel N` sets the number of threads; it was refused here with exit 6.
+- Of one rule, at most 1,000 findings in a file are shown, and one more says that there
+  are others. The exit code is that of all of them.
+- Some errors in broken JSON are worded otherwise or name another of several faults: a
+  comment is always called one, a bad escape is reported where it stands. Exit codes are
+  the same.
+- A file of 4 GB or more is refused as one that does not parse (exit 3; `lint` goes on with
+  the other files).
+- In a YAML stream, a finding without a place of its own stands at the first value of its
+  document also when that value is under an empty key. It stood at the next one.
+- The library crates have other types for positions and for the members of an object:
+  `Ir` in place of `Provenance` and `ProvenanceMap`, `dq_core::Map` in place of `IndexMap`.
+
+### Fixed
+
+- A key given twice in a JSON object: `dq set` refused to replace the last value when it
+  was an object or an array, and a finding could stand at a value that does not count.
+  Reads, edits and findings are all about the last value.
+- JSON nested 100,000 deep ended dq with a stack overflow. It is a parse error.
+- JSON with a key `$serde_json::private::Number` was refused.
+
 ## [2026.53.4] - 2027-01-01
 
 ### Added

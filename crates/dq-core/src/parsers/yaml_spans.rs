@@ -1,23 +1,18 @@
-//! YAML write-pat span builder + textual-edit renderers.
+//! Where the nodes of a YAML file stand, and the textual-edit renderers.
 //!
-//! Read-pat YAML stays on `serde_norway` ([`crate::parsers::yaml`]). This module
-//! is the **parallel** parser used by the M2 write path: it walks the same
-//! source bytes through the low-level `saphyr-parser` event API to record a
-//! [`SpanMap`] (canonical RFC 6901 pointer → [`ValueSpan`]) keyed off the
-//! exact byte ranges that `Document::set_at` and `Document::del_at` splice.
+//! The values come from `serde_norway` ([`crate::parsers::yaml`]). This module
+//! walks the same bytes a second time, through the low-level `saphyr-parser`
+//! event API, and fills the [`NodeTable`] with the byte ranges that
+//! `Document::set_at` and `Document::del_at` splice.
 //!
 //! The architecture follows an early saphyr spike; the safe-writes section of
 //! `docs/decisions.md` has the rationale on why we splice raw bytes instead of round-tripping through an emitter.
 //!
 //! # Public surface
 //!
-//! - [`parse_with_spans`] — `(Value, SpanMap)` from a byte slice. The `Value`
-//!   is built by reusing the existing `serde_norway`-based [`crate::parsers::Yaml`]
-//!   read path; spans come from a fresh `saphyr-parser` walk. The double
-//!   parse trades ~2× CPU for a much simpler implementation — see
-//!   [`parse_with_spans`] docs for the cost analysis.
-//! - [`parse_yaml_with_spans`] — the same, packaged into a [`Document`] with
-//!   `original_bytes` retained.
+//! - [`parse_yaml_with_spans`] — a [`Document`] with its values, its table
+//!   and the bytes it was read from.
+//! - [`parse_with_spans`] — the same as a value and the spans by pointer.
 //! - [`YamlScalarRenderer`] / [`YamlInsertionRenderer`] — the [`ScalarRenderer`]
 //!   / [`InsertionRenderer`] impls registered by [`crate::textual_edit::renderer_for_format`]
 //!   / `insertion_renderer_for_format`.
@@ -42,12 +37,12 @@ use std::ops::Range;
 use saphyr_parser::{Event, Parser as YamlParser, ScalarStyle, Span};
 
 use crate::Result;
+use crate::document::nodes::{Kind, NodeId, NodeTable, Place};
 use crate::document::spans::{SpanContext, SpanMap, ValueSpan};
 use crate::document::{Document, FormatTag, Value};
 use crate::error::{Error, invalid_utf8_span};
 use crate::format::Format;
-use crate::ir::{InlineBaseline, Provenance, ProvenanceMap};
-use crate::pointer::Pointer;
+use crate::ir::InlineBaseline;
 use crate::textual_edit::{InsertionRenderer, ScalarRenderer};
 
 use super::yaml_emit::{single_quotable, typed_by_another_schema};
@@ -56,77 +51,53 @@ use super::yaml_emit::{single_quotable, typed_by_another_schema};
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Parse `bytes` as YAML, returning the read-pat [`Value`] tree alongside the
-/// write-pat [`SpanMap`].
-///
-/// The `Value` and the `SpanMap` are byte-equivalent views of the same source.
-/// Callers that need both — primarily [`parse_yaml_with_spans`] — pay the cost
-/// of two parses (one through `serde_norway`, one through `saphyr-parser`). For
-/// the document sizes M2 targets (≤ 1 MB human-edited config files) the spike
-/// measured ~46 ms total at 1 MB, well under the 100 ms budget; the
-/// simplicity vs. building a single parser that produces both is the
-/// deliberate tradeoff.
+/// Parse `bytes` as YAML into its value and the [`SpanMap`] of its nodes, as
+/// [`parse_yaml_with_spans`] records them.
 ///
 /// # Errors
 ///
 /// - [`Error::Parse`] when the input is not valid UTF-8 or `saphyr-parser`
 ///   reports a `ScanError`.
 pub fn parse_with_spans(bytes: &[u8]) -> Result<(Value, SpanMap)> {
-    let parsed = parse_with_spans_and_block_scalars(bytes)?;
-    Ok((parsed.value, parsed.spans))
+    let doc = parse_yaml_with_spans(bytes)?;
+    let spans = doc.spans();
+    Ok((doc.into_value(), spans))
 }
 
-/// What [`parse_with_spans_and_block_scalars`] learns about a YAML source.
-struct SpanParse {
-    /// The value tree — a `Value::Array` of the documents for a stream.
-    value: Value,
-    /// Spans, keyed `/{doc_idx}/...` for a stream.
-    spans: SpanMap,
-    /// Canonical pointers of the block-scalar leaves.
-    block_scalars: HashSet<String>,
-    /// Whether the source is a stream of more than one document — the one
-    /// thing `value` cannot tell apart from a single document holding a
-    /// sequence.
-    stream: bool,
-}
-
-/// Parse `bytes` as YAML and additionally surface the canonical pointer set of
-/// every leaf whose underlying scalar uses a block style ([`ScalarStyle::Literal`]
-/// or [`ScalarStyle::Folded`]).
+/// Parse `bytes` as YAML into a [`Document`] with the value tree and the
+/// table of its nodes, which the write path needs.
 ///
-/// Block-style scalars (`|`, `>`, `|-`, `>-`) are the YAML constructs that
-/// composite-rule evaluation re-parses as another format (Phase 4 of
-/// `add-validation-and-extended-formats`). The caller — [`parse_yaml_with_spans`]
-/// today — uses the returned set to attach `inline_offset = Some(InlineBaseline { 0, 1, 1 })`
-/// to each block-scalar leaf's [`Provenance::Original`] entry. Other parsers
-/// route through [`parse_with_spans`] when they only need the value tree and
-/// span map.
+/// Always returns a single-document `Document` (`is_multi() == false`). For
+/// multi-document streams the value is a `Value::Array(documents)` and the
+/// pointers have a `/{doc_idx}/...` prefix — that is the canonical shape
+/// `Document::set_at` walks.
+///
+/// The text of a block scalar (`|`, `>`, `|-`, `>-`) starts at line 1 col 1
+/// of its own content: its node has the baseline
+/// `InlineBaseline { byte_start: 0, line: 1, col: 1 }`, by which composite
+/// rules turn a position in it into one in the file. Plain, single-quoted
+/// and double-quoted scalars have none.
 ///
 /// # Errors
 ///
-/// Same as [`parse_with_spans`].
-fn parse_with_spans_and_block_scalars(bytes: &[u8]) -> Result<SpanParse> {
-    // Reuse the M1 read path verbatim for the value tree. Any divergence
-    // between this parser's view and the spike-validated spans would cause
-    // `Document::set_at` to splice into bytes that the in-memory tree does
-    // not know about — easier to surface that here than chase it down inside
-    // `set_at` callers.
-    let read_doc = crate::parsers::Yaml.parse(bytes)?;
-    let value = if let Some(values) = read_doc.values() {
-        // Multi-doc streams flatten into a `Value::Array(documents)` so the
-        // single `Value` returned here matches the multi-doc pointer
-        // namespace `/{doc_idx}/...` that the span builder produces.
-        Value::Array(values.to_vec())
-    } else {
-        read_doc.value().clone()
-    };
-    // The span builder finds lines by their `\n`. A file whose lines all
-    // end in a lone `\r` has none: its spans come from the same bytes with
-    // each `\r` a `\n` — the same length, so every offset holds, and the
-    // same lines to saphyr-parser — or each line lookup would scan to the
-    // end of the file.
+/// - [`Error::Parse`] when the input is not valid UTF-8 or `saphyr-parser`
+///   reports a `ScanError`.
+pub fn parse_yaml_with_spans(bytes: &[u8]) -> Result<Document> {
+    read_with_nodes(bytes).map(|(doc, _)| doc)
+}
+
+/// The document of `bytes`, and whether they are a stream of more than one
+/// — the one thing its value cannot tell apart from a single document
+/// holding a sequence.
+fn read_with_nodes(bytes: &[u8]) -> Result<(Document, bool)> {
+    NodeTable::check_len(bytes.len())?;
+    let read = crate::parsers::Yaml.parse(bytes)?;
+    // The walk finds lines by their `\n`. A file whose lines all end in a
+    // lone `\r` has none: its nodes come from the same bytes with each `\r`
+    // a `\n` — the same length, so every offset holds, and the same lines to
+    // saphyr-parser — or each line lookup would scan to the end of the file.
     let lf;
-    let span_bytes = if !bytes.contains(&b'\n') && bytes.contains(&b'\r') {
+    let walked = if !bytes.contains(&b'\n') && bytes.contains(&b'\r') {
         lf = bytes
             .iter()
             .map(|&b| if b == b'\r' { b'\n' } else { b })
@@ -135,40 +106,24 @@ fn parse_with_spans_and_block_scalars(bytes: &[u8]) -> Result<SpanParse> {
     } else {
         bytes
     };
-    let (spans, block_scalars) = build_span_map_and_block_scalars(span_bytes)?;
-    Ok(SpanParse {
-        value,
-        spans,
-        block_scalars,
-        stream: read_doc.is_multi(),
-    })
-}
-
-/// Parse `bytes` as YAML and assemble a [`Document`] carrying the value tree,
-/// the spans needed for the write path, and an inline-offset-aware
-/// [`ProvenanceMap`].
-///
-/// Always returns a single-document `Document` (`is_multi() == false`). For
-/// multi-document streams the value is a `Value::Array(documents)` and the
-/// span map keys use a `/{doc_idx}/...` prefix — that is the canonical
-/// shape `Document::set_at` walks.
-///
-/// # Inline-offset population
-///
-/// Phase 2 of `add-validation-and-extended-formats` requires every YAML block
-/// scalar (`|`, `>`, `|-`, `>-`) to carry
-/// `inline_offset = Some(InlineBaseline { byte_start: 0, line: 1, col: 1 })`
-/// on its `Provenance::Original` entry — the body of a block scalar always
-/// starts at line 1 col 1 of its own content. Composite-rule evaluation
-/// projects inner-document line / column back to outer-file coordinates by
-/// reading this baseline. Plain, single-quoted, and double-quoted scalars
-/// keep `inline_offset = None`.
-///
-/// # Errors
-///
-/// Forwards [`parse_with_spans`] errors verbatim.
-pub fn parse_yaml_with_spans(bytes: &[u8]) -> Result<Document> {
-    parse_with_spans_and_block_scalars(bytes).map(|parsed| span_document(parsed, bytes))
+    let built = walk(walked, false)?;
+    tracing::trace!(parser_passes = built.parser_passes, "walked the YAML nodes");
+    let stream = read.is_multi();
+    // The two readers do not end a line at the same characters: U+2028 in a
+    // comment ends it for the one of the values alone, and what is behind it
+    // can be a document. To the walk an empty file has none.
+    let documents = read.values().map_or(1, <[Value]>::len);
+    let mut nodes = built.nodes.checked()?;
+    if documents != built.documents.max(1) {
+        tracing::debug!(
+            documents,
+            walked = built.documents,
+            "the nodes are of other documents than the value: no positions",
+        );
+        nodes.mark_astray();
+    }
+    let doc = Document::with_nodes(read.into_value(), bytes.to_vec(), nodes, FormatTag::Yaml);
+    Ok((doc, stream))
 }
 
 /// [`parse_yaml_with_spans`], except that a stream of more than one
@@ -176,7 +131,7 @@ pub fn parse_yaml_with_spans(bytes: &[u8]) -> Result<Document> {
 /// [`Document::values`] / [`Document::stream_documents`] hand out the
 /// documents.
 ///
-/// The value tree, spans, and bytes are those [`parse_yaml_with_spans`]
+/// The value tree, nodes, and bytes are those [`parse_yaml_with_spans`]
 /// returns — the textual edits behave the same on either; only the
 /// stream-aware callers (the lint pipeline, `dq fix`, `--doc` on `set` /
 /// `del`) need to know a sequence of documents from a document holding a
@@ -184,11 +139,9 @@ pub fn parse_yaml_with_spans(bytes: &[u8]) -> Result<Document> {
 ///
 /// # Errors
 ///
-/// Forwards [`parse_with_spans`] errors verbatim.
+/// Those of [`parse_yaml_with_spans`].
 pub fn parse_yaml_stream_with_spans(bytes: &[u8]) -> Result<Document> {
-    let parsed = parse_with_spans_and_block_scalars(bytes)?;
-    let stream = parsed.stream;
-    let mut doc = span_document(parsed, bytes);
+    let (mut doc, stream) = read_with_nodes(bytes)?;
     if stream {
         doc.mark_stream();
     }
@@ -232,7 +185,7 @@ pub(crate) struct DocumentExtent {
 /// non-empty container carries no span at all.
 pub(crate) fn document_extents(bytes: &[u8]) -> Option<Vec<DocumentExtent>> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let char_to_byte = build_char_to_byte_map(text);
+    let char_to_byte = CharToByte::of(text);
     let mut extents: Vec<DocumentExtent> = Vec::new();
     // Byte spans of the scalars and aliases of the current document.
     let mut content: Vec<Range<usize>> = Vec::new();
@@ -265,7 +218,7 @@ pub(crate) fn document_extents(bytes: &[u8]) -> Option<Vec<DocumentExtent>> {
                 content.push(span_to_range(span, &char_to_byte));
             }
             Event::DocumentEnd => {
-                let end = char_index_to_byte(&char_to_byte, span.start.index());
+                let end = char_to_byte.byte_at(span.start.index());
                 if let Some(extent) = extents.last_mut() {
                     extent.body.end = end.max(extent.body.start);
                     extent.content_end = content_end(bytes, &extent.body, &content);
@@ -392,123 +345,26 @@ fn content_end(bytes: &[u8], body: &Range<usize>, content: &[Range<usize>]) -> u
     end
 }
 
-/// The write-aware [`Document`] for a [`SpanParse`] of `bytes`.
-fn span_document(parsed: SpanParse, bytes: &[u8]) -> Document {
-    let provenance = build_provenance_with_inline_offsets(&parsed.spans, &parsed.block_scalars);
-    Document::with_spans_and_provenance(
-        parsed.value,
-        bytes.to_vec(),
-        parsed.spans,
-        FormatTag::Yaml,
-        provenance,
-    )
-}
-
-/// Build a [`ProvenanceMap`] from `spans`, populating `inline_offset` for every
-/// canonical pointer in `block_scalar_pointers`.
-///
-/// Mirrors [`crate::document::provenance_from_spans`] behaviour for the
-/// non-inline-offset entries; the only difference is the
-/// `inline_offset = Some(InlineBaseline { 0, 1, 1 })` override for block
-/// scalars. Kept inside the YAML parser module so the contract — "block
-/// scalars start at offset 0, line 1, col 1 of their content" — lives next
-/// to the parser branch that detects them.
-fn build_provenance_with_inline_offsets(
-    spans: &SpanMap,
-    block_scalar_pointers: &HashSet<String>,
-) -> ProvenanceMap {
-    let mut map = ProvenanceMap::with_capacity(spans.len());
-    for (canonical, span) in spans {
-        // An empty key (`"": v`, a null key `? &a`) gives a pointer with an
-        // empty segment, which `Pointer::parse` rejects: no pointer can
-        // address that node, so it gets no provenance.
-        let Ok(pointer) = Pointer::parse(canonical) else {
-            tracing::debug!(pointer = %canonical, "no provenance for an unaddressable span");
-            continue;
-        };
-        let inline_offset = if block_scalar_pointers.contains(canonical) {
-            // YAML block-scalar contract: body starts at byte 0, line 1, col 1
-            // of the inner content (after the indicator + newline). The
-            // caller of composite-rule evaluation projects this baseline
-            // through `final_line = anchor_line + inner_line - 1` etc.
-            Some(InlineBaseline {
-                byte_start: 0,
-                line: 1,
-                col: 1,
-            })
-        } else {
-            None
-        };
-        map.insert(
-            canonical.clone(),
-            Provenance::Original {
-                pointer,
-                span: Some(span.clone()),
-                inline_offset,
-            },
-        );
-    }
-    map
-}
-
 // ---------------------------------------------------------------------------
-// Span builder — saphyr-parser event walk
+// The walk over the events of saphyr-parser
 // ---------------------------------------------------------------------------
 
-/// Build a [`SpanMap`] paired with the canonical-pointer set of every leaf
-/// whose underlying scalar uses a YAML block style ([`ScalarStyle::Literal`]
-/// or [`ScalarStyle::Folded`]).
-///
-/// Implementation mirrors the spike's state machine (see file-level docs).
-/// Step 1 ([`prescan`]) counts documents (so we know whether to namespace
-/// pointers under `/{doc_idx}`) and collects the block scalars with node
-/// properties; step 2 ([`replay_block_scalar_body_starts`]) finds their
-/// 0.0.6 span starts in one extra pass, skipped when there are none; step 3
-/// walks events recording one [`ValueSpan`] per scalar value (not per scalar
-/// key) and, alongside, recording the canonical pointer of every block-style
-/// leaf for the inline-offset enrichment in [`parse_yaml_with_spans`]. The
-/// pass count does not grow with the number of scalars.
-///
-/// # saphyr-parser char-vs-byte caveat
-///
-/// `saphyr_parser::Marker::index()` reports a **character** index (count of
-/// Unicode scalars seen so far) despite the rustdoc claiming bytes — see the
-/// `index` field comment on `Marker` in `saphyr-parser`'s `src/scanner.rs`
-/// (0.0.6 and 0.3 alike). The splice
-/// path needs byte offsets, so we precompute a char-index → byte-offset map
-/// up front and translate every marker through [`char_index_to_byte`] before
-/// constructing a [`Range<usize>`]. Without this, any non-ASCII byte before a
-/// span (em-dash in a comment, accented identifier, …) shifts every later
-/// span's `value_range` by `(utf8_len - 1)` bytes per multi-byte codepoint.
-fn build_span_map_and_block_scalars(bytes: &[u8]) -> Result<(SpanMap, HashSet<String>)> {
-    let built = build_span_map_with_stats(bytes, false)?;
-    tracing::trace!(
-        parser_passes = built.parser_passes,
-        spans = built.spans.len(),
-        "built YAML span map",
-    );
-    Ok((built.spans, built.block_scalars))
-}
-
-/// What an edit of `bytes` needs to know beyond the span map: the
+/// What an edit of `bytes` needs to know beyond the table of nodes: the
 /// [`ContainerLayout`] of every collection and every alias with the anchor
 /// it refers to.
 ///
 /// [`crate::document::Document::del_at`] re-parses the current bytes with
-/// this when it removes a whole collection or empties one — the span map
-/// keeps scalar leaves only, and a collection's entry (its key line down to
-/// its last line) is not derivable from them — and when the bytes hold an
-/// alias. The walk is the same single span-building pass
-/// `parse_yaml_with_spans` makes.
+/// this when it removes a whole collection or empties one — the table has
+/// no place for a collection that is not empty, and its entry (its key line
+/// down to its last line) is not derivable from it — and when the bytes
+/// hold an alias. The walk is the one `parse_yaml_with_spans` makes.
 ///
 /// # Errors
 ///
-/// Same as [`parse_with_spans`]; on bytes a write produced this only fails
+/// Same as [`parse_yaml_with_spans`]; on bytes a write produced this only fails
 /// if that write broke the document.
 pub(crate) fn edit_layout(bytes: &[u8]) -> Result<EditLayout> {
-    Ok(build_span_map_with_stats(bytes, true)?
-        .layout
-        .unwrap_or_default())
+    Ok(walk(bytes, true)?.layout.unwrap_or_default())
 }
 
 /// The edit that keeps a block scalar's value when a line is appended after
@@ -652,10 +508,11 @@ fn block_scalar_indicator(bytes: &[u8], line: Range<usize>) -> Option<usize> {
     found
 }
 
-/// Output of [`build_span_map_with_stats`].
-struct BuiltSpans {
-    spans: SpanMap,
-    block_scalars: HashSet<String>,
+/// Output of [`walk`].
+struct Walked {
+    nodes: NodeTable,
+    /// How many documents the source holds.
+    documents: usize,
     /// Number of `saphyr-parser` passes over the source (or a blanked copy
     /// of it). Two without block scalars carrying node properties, three
     /// with them — independent of how many there are.
@@ -664,14 +521,27 @@ struct BuiltSpans {
     layout: Option<EditLayout>,
 }
 
-/// [`build_span_map_and_block_scalars`], also reporting how many parser
-/// passes the build took.
+/// Walk `bytes` once over, one node for every value and key there is.
 ///
-/// The passes are: [`prescan`] (document count, block scalars with node
-/// properties, aliases), at most one [`replay_block_scalar_body_starts`]
-/// over a blanked copy, and the main [`State`] walk, which also collects
-/// the [`ContainerLayout`] of every collection when `collect_layout` is set.
-fn build_span_map_with_stats(bytes: &[u8], collect_layout: bool) -> Result<BuiltSpans> {
+/// The parser passes are: [`prescan`] (document count, block scalars with
+/// node properties, aliases), at most one
+/// [`replay_block_scalar_body_starts`] over a blanked copy, which finds
+/// where the text of those block scalars starts, and the main [`State`]
+/// walk, which also collects the [`ContainerLayout`] of every collection
+/// when `collect_layout` is set.
+///
+/// # saphyr-parser char-vs-byte caveat
+///
+/// `saphyr_parser::Marker::index()` reports a **character** index (count of
+/// Unicode scalars seen so far) despite the rustdoc claiming bytes — see the
+/// `index` field comment on `Marker` in `saphyr-parser`'s `src/scanner.rs`
+/// (0.0.6 and 0.3 alike). The splice
+/// path needs byte offsets, so every marker is translated through
+/// [`CharToByte`] before
+/// constructing a [`Range<usize>`]. Without this, any non-ASCII byte before a
+/// span (em-dash in a comment, accented identifier, …) shifts every later
+/// span's `value_range` by `(utf8_len - 1)` bytes per multi-byte codepoint.
+fn walk(bytes: &[u8], collect_layout: bool) -> Result<Walked> {
     let text = std::str::from_utf8(bytes).map_err(|err| {
         Error::parse_at(
             bytes,
@@ -680,8 +550,7 @@ fn build_span_map_with_stats(bytes: &[u8], collect_layout: bool) -> Result<Built
         )
     })?;
 
-    // One-time O(N) precompute. Lookup by char-index then becomes O(1).
-    let char_to_byte = build_char_to_byte_map(text);
+    let char_to_byte = CharToByte::of(text);
 
     let mut parser_passes = 1;
     let prescan = prescan(text, bytes, &char_to_byte)?;
@@ -689,8 +558,6 @@ fn build_span_map_with_stats(bytes: &[u8], collect_layout: bool) -> Result<Built
     let body_starts =
         replay_block_scalar_body_starts(text, &char_to_byte, &prescan, &mut parser_passes);
 
-    let mut spans = SpanMap::new();
-    let mut block_scalars: HashSet<String> = HashSet::new();
     let mut state = State::new(text, multi_doc, &char_to_byte, &body_starts);
     if collect_layout {
         state.layout = Some(EditLayout::default());
@@ -701,41 +568,59 @@ fn build_span_map_with_stats(bytes: &[u8], collect_layout: bool) -> Result<Built
     while let Some(item) = parser.next_event() {
         let (event, span) =
             item.map_err(|scan_err| scan_to_parse_error(&scan_err, bytes, &char_to_byte))?;
-        state.observe(event, span, &mut spans, &mut block_scalars)?;
+        state.observe(event, span);
     }
 
-    Ok(BuiltSpans {
-        spans,
-        block_scalars,
+    if multi_doc {
+        state.nodes.close(0);
+    }
+    Ok(Walked {
+        nodes: state.nodes,
+        documents: prescan.n_docs,
         parser_passes,
         layout: state.layout,
     })
 }
 
-/// Build a `Vec<usize>` whose entry `i` is the byte offset of the `i`-th
-/// character in `text`. The final entry is `text.len()` so a marker that
-/// points at "one past the last char" maps to "one past the last byte".
-///
-/// Saphyr-parser may report a marker at the EOF position; without the
-/// trailing sentinel that would index out of bounds.
-fn build_char_to_byte_map(text: &str) -> Vec<usize> {
-    let mut map = Vec::with_capacity(text.len() + 1);
-    for (byte_pos, _ch) in text.char_indices() {
-        map.push(byte_pos);
-    }
-    map.push(text.len());
-    map
+/// Where each character of a text begins, in bytes: the parser counts
+/// characters.
+struct CharToByte<'t> {
+    text: &'t str,
+    /// The offset of every [`CHARS_A_MARK`]th character; none for a text of
+    /// ASCII alone, where the two counts are one.
+    marks: Vec<usize>,
 }
 
-/// Translate a `saphyr_parser::Marker::index()` (character count) into the
-/// corresponding byte offset in the original source. Markers beyond the end
-/// saturate at the source length so a stale marker can never trigger an
-/// out-of-bounds slice.
-fn char_index_to_byte(char_to_byte: &[usize], char_idx: usize) -> usize {
-    char_to_byte
-        .get(char_idx)
-        .copied()
-        .unwrap_or_else(|| char_to_byte.last().copied().unwrap_or(0))
+/// So many characters are passed by at most to find one.
+const CHARS_A_MARK: usize = 32;
+
+impl<'t> CharToByte<'t> {
+    fn of(text: &'t str) -> Self {
+        let marks = if text.is_ascii() {
+            Vec::new()
+        } else {
+            let offsets = text.char_indices().map(|(at, _)| at);
+            offsets.step_by(CHARS_A_MARK).collect()
+        };
+        Self { text, marks }
+    }
+
+    /// The byte offset of the character `index`. One past the last, which
+    /// the parser gives for the end of the text, is the end of it, and so is
+    /// any after that: no offset can make a slice go out of bounds.
+    fn byte_at(&self, index: usize) -> usize {
+        let end = self.text.len();
+        if self.marks.is_empty() {
+            return index.min(end);
+        }
+        let Some(&mark) = self.marks.get(index / CHARS_A_MARK) else {
+            return end;
+        };
+        let mut from_mark = self.text[mark..].char_indices();
+        from_mark
+            .nth(index % CHARS_A_MARK)
+            .map_or(end, |(at, _)| mark + at)
+    }
 }
 
 /// What the first pass learns before the main walk.
@@ -764,7 +649,7 @@ struct PropertiedBlockScalar {
 
 /// First pass: count documents and collect what
 /// [`replay_block_scalar_body_starts`] needs.
-fn prescan(text: &str, bytes: &[u8], char_to_byte: &[usize]) -> Result<Prescan> {
+fn prescan(text: &str, bytes: &[u8], char_to_byte: &CharToByte<'_>) -> Result<Prescan> {
     let mut prescan = Prescan {
         n_docs: 0,
         propertied_block_scalars: Vec::new(),
@@ -781,7 +666,7 @@ fn prescan(text: &str, bytes: &[u8], char_to_byte: &[usize]) -> Result<Prescan> 
                 if anchor != 0 || tag.is_some() =>
             {
                 let n_properties = usize::from(anchor != 0) + usize::from(tag.is_some());
-                let props_start = char_index_to_byte(char_to_byte, span.start.index());
+                let props_start = char_to_byte.byte_at(span.start.index());
                 let props_end = skip_node_properties(bytes, props_start, n_properties).0;
                 prescan
                     .propertied_block_scalars
@@ -823,7 +708,7 @@ fn prescan(text: &str, bytes: &[u8], char_to_byte: &[usize]) -> Result<Prescan> 
 /// fallback.
 fn replay_block_scalar_body_starts(
     text: &str,
-    char_to_byte: &[usize],
+    char_to_byte: &CharToByte<'_>,
     prescan: &Prescan,
     parser_passes: &mut usize,
 ) -> HashMap<usize, usize> {
@@ -847,10 +732,7 @@ fn replay_block_scalar_body_starts(
                     Event::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded, _, _)
                         if span.end.index() == target.end_char =>
                     {
-                        starts.insert(
-                            target.ordinal,
-                            char_index_to_byte(char_to_byte, span.start.index()),
-                        );
+                        starts.insert(target.ordinal, char_to_byte.byte_at(span.start.index()));
                     }
                     other => {
                         tracing::debug!(
@@ -914,7 +796,7 @@ fn blank_for_replay(
 /// [`replay_block_scalar_body_starts`]; `None` if this replay diverges too.
 fn replay_one_block_scalar(
     text: &str,
-    char_to_byte: &[usize],
+    char_to_byte: &CharToByte<'_>,
     target: &PropertiedBlockScalar,
 ) -> Option<usize> {
     let blanked = blank_for_replay(text, std::slice::from_ref(target), &[])?;
@@ -924,7 +806,7 @@ fn replay_one_block_scalar(
     }
     match parser.next_event()?.ok()? {
         (Event::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded, _, _), span) => {
-            Some(char_index_to_byte(char_to_byte, span.start.index()))
+            Some(char_to_byte.byte_at(span.start.index()))
         }
         (other, _) => {
             tracing::debug!(
@@ -937,13 +819,13 @@ fn replay_one_block_scalar(
 }
 
 /// Convert a `saphyr_parser::ScanError` into our domain [`Error::Parse`] at
-/// the byte its marker's character index is at (see [`char_index_to_byte`]).
+/// the byte its marker's character index is at (see [`CharToByte`]).
 fn scan_to_parse_error(
     scan_err: &saphyr_parser::ScanError,
     bytes: &[u8],
-    char_to_byte: &[usize],
+    char_to_byte: &CharToByte<'_>,
 ) -> Error {
-    let at = char_index_to_byte(char_to_byte, scan_err.marker().index());
+    let at = char_to_byte.byte_at(scan_err.marker().index());
     Error::parse_at(bytes, at..at, scan_err.info())
 }
 
@@ -963,8 +845,7 @@ enum Frame {
         /// empty-container span when `MappingEnd` fires with no children.
         start_byte: usize,
         /// `true` once any key/value pair has been recorded inside this
-        /// frame, so `MappingEnd` can tell empty from non-empty without
-        /// re-walking the SpanMap.
+        /// frame, so `MappingEnd` can tell empty from non-empty.
         saw_child: bool,
         /// Number of keys seen so far: the index of the next key among
         /// the mapping's keys in the value tree.
@@ -989,9 +870,11 @@ enum Frame {
     },
 }
 
-/// Layout bookkeeping a container frame carries for [`ContainerLayout`].
+/// Bookkeeping a container frame carries for its node and its
+/// [`ContainerLayout`].
 #[derive(Debug)]
 struct ContainerFrame {
+    node: NodeId,
     /// The entry the container is the value of, `None` for a top-level
     /// container or one inside a flow collection.
     entry: Option<EntryAnchor>,
@@ -1166,14 +1049,15 @@ struct State<'src> {
     /// The source text; `bytes` is the same buffer viewed as bytes.
     text: &'src str,
     bytes: &'src [u8],
-    /// Map from `Marker::index()` (character offset) to byte offset. See
-    /// [`build_char_to_byte_map`] for the rationale.
-    char_to_byte: &'src [usize],
+    /// Where the characters the parser counts begin.
+    char_to_byte: &'src CharToByte<'src>,
     multi_doc: bool,
     doc_index: usize,
     seen_first_doc: bool,
     stack: Vec<Frame>,
     path: Vec<String>,
+    /// A node for every value and key walked so far.
+    nodes: NodeTable,
     /// Position of the next event in the parser's stream (`StreamStart` is
     /// 0). Keys [`State::block_body_starts`].
     next_ordinal: usize,
@@ -1206,11 +1090,17 @@ impl<'src> State<'src> {
     fn new(
         text: &'src str,
         multi_doc: bool,
-        char_to_byte: &'src [usize],
+        char_to_byte: &'src CharToByte<'src>,
         block_body_starts: &'src HashMap<usize, usize>,
     ) -> Self {
+        let mut nodes = NodeTable::default();
+        if multi_doc {
+            // The array of the documents.
+            nodes.open(Kind::Array);
+        }
         Self {
             text,
+            nodes,
             bytes: text.as_bytes(),
             char_to_byte,
             multi_doc,
@@ -1284,7 +1174,7 @@ impl<'src> State<'src> {
                 if *depth == 0 {
                     let start = *start;
                     self.collection_key = None;
-                    let end = char_index_to_byte(self.char_to_byte, span.end.index());
+                    let end = self.char_to_byte.byte_at(span.end.index());
                     let key = self.tree_key();
                     self.set_pending_key(key, start..end);
                 }
@@ -1296,7 +1186,7 @@ impl<'src> State<'src> {
                 self.note_anchor(*anchor, span, None);
             }
             Event::Alias(anchor) => {
-                let at = char_index_to_byte(self.char_to_byte, span.start.index());
+                let at = self.char_to_byte.byte_at(span.start.index());
                 self.note_alias(*anchor, at, None);
             }
             _ => {}
@@ -1421,7 +1311,7 @@ impl<'src> State<'src> {
     /// Push a container frame for a `MappingStart` / `SequenceStart` whose
     /// event span is `span` and which carries `n_properties` properties.
     fn open_container(&mut self, span: Span, n_properties: usize, mapping: bool) {
-        let event_start = char_index_to_byte(self.char_to_byte, span.start.index());
+        let event_start = self.char_to_byte.byte_at(span.start.index());
         let start_byte = self.legacy_container_start(span, n_properties);
         let style = detect_container_style(self.bytes, start_byte);
         let indentless = !mapping
@@ -1438,14 +1328,14 @@ impl<'src> State<'src> {
         let entry = self.entry_anchor(event_start);
         let props_end = (n_properties > 0)
             .then(|| skip_node_properties(self.bytes, event_start, n_properties).0);
-        self.enter_container();
-        let pointer = if self.path.is_empty() {
-            String::new()
-        } else {
-            format!("/{}", self.path.join("/"))
-        };
+        self.enter_value();
+        let node = self
+            .nodes
+            .open(if mapping { Kind::Object } else { Kind::Array });
+        let pointer = self.pointer();
         self.note_entry(&pointer, entry);
         let container = ContainerFrame {
+            node,
             entry,
             props_end,
             content_end: 0,
@@ -1476,25 +1366,19 @@ impl<'src> State<'src> {
         });
     }
 
-    fn observe(
-        &mut self,
-        event: Event<'_>,
-        span: Span,
-        spans: &mut SpanMap,
-        block_scalars: &mut HashSet<String>,
-    ) -> std::result::Result<(), Error> {
+    fn observe(&mut self, event: Event<'_>, span: Span) {
         let ordinal = self.next_ordinal;
         self.next_ordinal += 1;
         if self.collection_key.is_some() {
             self.observe_in_key(&event, span);
-            return Ok(());
+            return;
         }
         if matches!(event, Event::SequenceStart(..) | Event::MappingStart(..)) && self.expects_key()
         {
             // A collection used as a key (`[1, 2]: a`, `? {k: v}`): its
             // nodes are no values, and the value tree keys the entry by
             // its text.
-            let start = char_index_to_byte(self.char_to_byte, span.start.index());
+            let start = self.char_to_byte.byte_at(span.start.index());
             // A block mapping whose first key is a flow collection starts
             // at that key's `[` / `{`, which `open_container` took for a
             // flow mapping's; nothing was walked inside it since.
@@ -1509,7 +1393,7 @@ impl<'src> State<'src> {
             }
             self.collection_key = Some((start, 0));
             self.observe_in_key(&event, span);
-            return Ok(());
+            return;
         }
         match event {
             Event::StreamStart | Event::StreamEnd | Event::Nothing => {}
@@ -1549,10 +1433,11 @@ impl<'src> State<'src> {
                                 _ => None,
                             })
                             .flatten();
-                    let node_start = char_index_to_byte(self.char_to_byte, span.start.index());
+                    let node_start = self.char_to_byte.byte_at(span.start.index());
                     let flow_entry_start = self.flow_entry_start(node_start);
                     let entry = self.entry_anchor(node_start);
-                    let pointer = self.value_pointer();
+                    self.enter_value();
+                    let pointer = self.pointer();
                     self.note_entry(&pointer, entry);
                     self.note_anchor(anchor, span, Some(pointer.clone()));
                     let (mut value_range, col) = if n_properties == 0 {
@@ -1611,7 +1496,7 @@ impl<'src> State<'src> {
                         layout.bare_flow_tags.insert(pointer.clone());
                     }
                     let context = self.value_context();
-                    let node_end = char_index_to_byte(self.char_to_byte, span.end.index());
+                    let node_end = self.char_to_byte.byte_at(span.end.index());
                     if style == ScalarStyle::Plain
                         && value.is_empty()
                         && let Some(anchor) = entry
@@ -1638,26 +1523,25 @@ impl<'src> State<'src> {
                     let line_range =
                         self.compute_line_range(&line_basis, context, style, entry, node_end);
                     let indent = u32::try_from(col).unwrap_or(u32::MAX);
-                    if matches!(style, ScalarStyle::Literal | ScalarStyle::Folded) {
-                        // Record the canonical pointer alongside the span
-                        // so [`build_provenance_with_inline_offsets`] can
-                        // attach `inline_offset = Some(InlineBaseline { 0, 1, 1 })`
-                        // when it builds the `ProvenanceMap`. This covers
-                        // every block-style indicator: `|`, `>`, `|-`, `>-`
-                        // — saphyr-parser collapses the chomping/indent
-                        // suffixes into the same `Literal` / `Folded`
-                        // discriminant, which is the contract Phase 2 of
-                        // `add-validation-and-extended-formats` requires.
-                        block_scalars.insert(pointer.clone());
-                    }
                     self.note_child_end(line_range.end);
-                    spans.insert(
-                        pointer,
-                        ValueSpan {
-                            value_range,
-                            line_range,
-                            indent,
-                            context,
+                    let is_block = matches!(style, ScalarStyle::Literal | ScalarStyle::Folded);
+                    let node = self.nodes.leaf(Kind::Scalar);
+                    self.nodes.place(
+                        node,
+                        Place {
+                            span: Some(ValueSpan {
+                                value_range,
+                                line_range,
+                                indent,
+                                context,
+                            }),
+                            // Its text, behind the header's line, is a text
+                            // from its start on.
+                            baseline: is_block.then_some(InlineBaseline {
+                                byte_start: 0,
+                                line: 1,
+                                col: 1,
+                            }),
                         },
                     );
                     self.complete_value();
@@ -1680,7 +1564,8 @@ impl<'src> State<'src> {
                 } else {
                     let flow_entry_start = self.flow_entry_start(range.start);
                     let entry = self.entry_anchor(range.start);
-                    let pointer = self.value_pointer();
+                    self.enter_value();
+                    let pointer = self.pointer();
                     self.note_entry(&pointer, entry);
                     self.note_flow_entry(&pointer, flow_entry_start, range.end);
                     self.note_alias(anchor, range.start, Some(pointer.clone()));
@@ -1693,14 +1578,16 @@ impl<'src> State<'src> {
                         range.end,
                     );
                     self.note_child_end(line_range.end);
-                    spans.insert(
-                        pointer,
+                    let node = self.nodes.leaf(Kind::Scalar);
+                    self.nodes.place(
+                        node,
                         ValueSpan {
                             value_range: range,
                             line_range,
                             indent: u32::try_from(span.start.col()).unwrap_or(u32::MAX),
                             context,
-                        },
+                        }
+                        .into(),
                     );
                     self.complete_value();
                 }
@@ -1711,7 +1598,7 @@ impl<'src> State<'src> {
                 self.note_container_anchor(anchor, span);
             }
             Event::SequenceEnd => {
-                self.leave_container_recording_empty(spans, span);
+                self.leave_container_placing_empty(span);
             }
             Event::MappingStart(anchor, tag) => {
                 let n_properties = usize::from(anchor != 0) + usize::from(tag.is_some());
@@ -1719,10 +1606,9 @@ impl<'src> State<'src> {
                 self.note_container_anchor(anchor, span);
             }
             Event::MappingEnd => {
-                self.leave_container_recording_empty(spans, span);
+                self.leave_container_placing_empty(span);
             }
         }
-        Ok(())
     }
 
     /// Where the entry of the value about to be recorded begins when its
@@ -1825,7 +1711,7 @@ impl<'src> State<'src> {
     /// `anchor` (0: none), when collecting the [`EditLayout`].
     fn note_anchor(&mut self, anchor: usize, span: Span, pointer: Option<String>) {
         if anchor != 0 && self.layout.is_some() {
-            let at = char_index_to_byte(self.char_to_byte, span.start.index());
+            let at = self.char_to_byte.byte_at(span.start.index());
             self.anchor_defs.insert(anchor, AnchorDef { at, pointer });
         }
     }
@@ -1834,11 +1720,7 @@ impl<'src> State<'src> {
     /// is the current path.
     fn note_container_anchor(&mut self, anchor: usize, span: Span) {
         if anchor != 0 && self.layout.is_some() {
-            let pointer = if self.path.is_empty() {
-                String::new()
-            } else {
-                format!("/{}", self.path.join("/"))
-            };
+            let pointer = self.pointer();
             self.note_anchor(anchor, span, Some(pointer));
         }
     }
@@ -1870,8 +1752,8 @@ impl<'src> State<'src> {
         n_properties: usize,
         ordinal: usize,
     ) -> (Range<usize>, usize) {
-        let props_start = char_index_to_byte(self.char_to_byte, span.start.index());
-        let end = char_index_to_byte(self.char_to_byte, span.end.index());
+        let props_start = self.char_to_byte.byte_at(span.start.index());
+        let end = self.char_to_byte.byte_at(span.end.index());
         let content_start = skip_node_properties(self.bytes, props_start, n_properties).1;
         let range = if is_empty_node {
             // 0.0.6 reported the span of the token that follows the
@@ -1901,7 +1783,7 @@ impl<'src> State<'src> {
     /// end of the span is their start — for an indentless sequence that is
     /// past the `- `, not at the `-`.
     fn legacy_container_start(&self, span: Span, n_properties: usize) -> usize {
-        let start = char_index_to_byte(self.char_to_byte, span.start.index());
+        let start = self.char_to_byte.byte_at(span.start.index());
         if n_properties == 0 {
             return start;
         }
@@ -1909,7 +1791,7 @@ impl<'src> State<'src> {
         if matches!(self.bytes.get(content_start), Some(b'{' | b'[')) {
             content_start
         } else {
-            char_index_to_byte(self.char_to_byte, span.end.index())
+            self.char_to_byte.byte_at(span.end.index())
         }
     }
 
@@ -2016,24 +1898,10 @@ impl<'src> State<'src> {
         0
     }
 
-    fn value_pointer(&mut self) -> String {
-        match self.stack.last_mut() {
-            Some(Frame::Mapping { pending_key, .. }) => {
-                if let Some(key) = pending_key.take() {
-                    self.path.push(key);
-                }
-            }
-            Some(Frame::Sequence { index, .. }) => {
-                let idx = *index;
-                self.path.push(idx.to_string());
-                *index = idx + 1;
-            }
-            None => {
-                // Top-level scalar — pointer is empty (single-doc) or
-                // `/<doc_idx>` (multi-doc, already pushed by DocumentStart).
-            }
-        }
-        if self.path.is_empty() {
+    /// The canonical pointer of the value being walked. Only the
+    /// [`EditLayout`] asks for it: without one it stays empty.
+    fn pointer(&self) -> String {
+        if self.path.is_empty() || self.layout.is_none() {
             String::new()
         } else {
             format!("/{}", self.path.join("/"))
@@ -2052,10 +1920,21 @@ impl<'src> State<'src> {
         }
     }
 
-    fn enter_container(&mut self) {
+    /// Steps into the value that comes next: on the path, and with the node
+    /// of its key in front of its own.
+    fn enter_value(&mut self) {
         match self.stack.last_mut() {
             Some(Frame::Mapping { pending_key, .. }) => {
                 if let Some(key) = pending_key.take() {
+                    match key.as_str() {
+                        "~" => self.nodes.nameless_key(),
+                        key if key.contains('~') => {
+                            self.nodes.key(&pointer_unescape(key));
+                        }
+                        key => {
+                            self.nodes.key(key);
+                        }
+                    }
                     self.path.push(key);
                 }
             }
@@ -2064,9 +1943,9 @@ impl<'src> State<'src> {
                 self.path.push(idx.to_string());
                 *index = idx + 1;
             }
-            None => {
-                // Top-level container — no path component to push.
-            }
+            // The root of a document: its place among the documents of a
+            // stream is on the path already.
+            None => {}
         }
     }
 
@@ -2125,11 +2004,7 @@ impl<'src> State<'src> {
         // A mapping in a flow collection without braces (`[a: 1]`): its
         // event ends at the token after it, its entry with its value's.
         if let Some(layout) = self.layout.as_ref() {
-            let pointer = if self.path.is_empty() {
-                String::new()
-            } else {
-                format!("/{}", self.path.join("/"))
-            };
+            let pointer = self.pointer();
             let mut comment_from = (style == ContextStyle::Flow).then_some(end_byte);
             let entry_end = if implicit_pair {
                 let prefix = format!("{pointer}/");
@@ -2154,14 +2029,10 @@ impl<'src> State<'src> {
                 self.note_comment_end(&pointer, end);
             }
         }
+        let pointer = self.pointer();
         if let Some(layout) = self.layout.as_mut().map(|layout| &mut layout.containers) {
             let top_level = self.stack.len() == 1;
             let block = style == ContextStyle::Block;
-            let pointer = if self.path.is_empty() {
-                String::new()
-            } else {
-                format!("/{}", self.path.join("/"))
-            };
             layout.insert(
                 pointer,
                 ContainerLayout {
@@ -2200,23 +2071,19 @@ impl<'src> State<'src> {
         }
     }
 
-    /// Pop the top container frame; if it was empty, record an
-    /// empty-container [`ValueSpan`] keyed at the container's own pointer.
-    ///
-    /// Mirrors the JSON scanner's `record_empty_container` — the empty
-    /// `{}` / `[]` body is the splice anchor used by
-    /// [`crate::document::Document::set_at`]'s empty-parent mkdir-p path.
-    /// The pointer is read **before** popping `self.path` so we key the
-    /// span at the empty container itself, not at its parent.
-    fn leave_container_recording_empty(&mut self, spans: &mut SpanMap, end: Span) {
+    /// Pop the top container frame and end its node; if it was empty, the
+    /// node gets the place of its `{}` / `[]`, which
+    /// [`crate::document::Document::set_at`] writes a first child into.
+    fn leave_container_placing_empty(&mut self, end: Span) {
         let end_byte = self.container_end(end);
         self.record_container_end(end_byte);
         let top = self.stack.last();
-        let (is_empty, start_byte, context) = match top {
+        let (is_empty, start_byte, context, node) = match top {
             Some(Frame::Mapping {
                 start_byte,
                 style,
                 saw_child,
+                container,
                 ..
             }) => (
                 !*saw_child,
@@ -2225,11 +2092,13 @@ impl<'src> State<'src> {
                     ContextStyle::Block => SpanContext::BlockMapValue,
                     ContextStyle::Flow => SpanContext::FlowMapValue,
                 },
+                container.node,
             ),
             Some(Frame::Sequence {
                 start_byte,
                 style,
                 index,
+                container,
                 ..
             }) => (
                 *index == 0,
@@ -2238,42 +2107,33 @@ impl<'src> State<'src> {
                     ContextStyle::Block => SpanContext::BlockSeqItem,
                     ContextStyle::Flow => SpanContext::FlowSeqItem,
                 },
+                container.node,
             ),
-            None => (false, 0, SpanContext::BlockMapValue),
+            None => return,
         };
+        self.nodes.close(node);
         if is_empty {
-            let pointer = if self.path.is_empty() {
-                String::new()
-            } else {
-                format!("/{}", self.path.join("/"))
-            };
-            // Don't clobber a span the scalar branch already recorded —
-            // saphyr-parser only emits Mapping/SequenceEnd for *container*
-            // frames, so collision should be unreachable; the guard
-            // documents the invariant.
-            if !spans.contains_key(&pointer) {
-                let value_range = start_byte.min(self.bytes.len())..end_byte.min(self.bytes.len());
-                let line_range = self.compute_line_range(
-                    &value_range,
+            let value_range = start_byte.min(self.bytes.len())..end_byte.min(self.bytes.len());
+            let line_range = self.compute_line_range(
+                &value_range,
+                context,
+                ScalarStyle::Plain,
+                None,
+                self.char_to_byte.byte_at(end.end.index()),
+            );
+            // `indent` is the column of the container's opening byte,
+            // which mirrors the parser convention for scalar `indent`.
+            let indent = u32::try_from(start_to_col(self.bytes, start_byte)).unwrap_or(u32::MAX);
+            self.nodes.place(
+                node,
+                ValueSpan {
+                    value_range,
+                    line_range,
+                    indent,
                     context,
-                    ScalarStyle::Plain,
-                    None,
-                    char_index_to_byte(self.char_to_byte, end.end.index()),
-                );
-                // `indent` is the column of the container's opening byte,
-                // which mirrors the parser convention for scalar `indent`.
-                let indent =
-                    u32::try_from(start_to_col(self.bytes, start_byte)).unwrap_or(u32::MAX);
-                spans.insert(
-                    pointer,
-                    ValueSpan {
-                        value_range,
-                        line_range,
-                        indent,
-                        context,
-                    },
-                );
-            }
+                }
+                .into(),
+            );
         }
         self.leave_container();
     }
@@ -2374,7 +2234,7 @@ impl<'src> State<'src> {
 /// start on either a key character or `-`).
 ///
 /// `start` is a **byte** offset — callers must translate the marker's
-/// character index through [`char_index_to_byte`] before invoking this.
+/// character index through [`CharToByte`] before invoking this.
 fn detect_container_style(bytes: &[u8], start: usize) -> ContextStyle {
     match bytes.get(start) {
         Some(b'{' | b'[') => ContextStyle::Flow,
@@ -2411,11 +2271,10 @@ fn pointer_unescape(segment: &str) -> String {
 ///
 /// `saphyr-parser` 0.0.6 reports `Marker::index()` as a character count, not
 /// a byte offset. The splice path keys on byte offsets, so each marker's
-/// char-index is translated through `char_to_byte` (built once per parse by
-/// [`build_char_to_byte_map`]).
-fn span_to_range(span: Span, char_to_byte: &[usize]) -> Range<usize> {
-    let start = char_index_to_byte(char_to_byte, span.start.index());
-    let end = char_index_to_byte(char_to_byte, span.end.index());
+/// char-index is translated through `char_to_byte`.
+fn span_to_range(span: Span, char_to_byte: &CharToByte<'_>) -> Range<usize> {
+    let start = char_to_byte.byte_at(span.start.index());
+    let end = char_to_byte.byte_at(span.end.index());
     start..end
 }
 
@@ -2424,7 +2283,7 @@ fn span_to_range(span: Span, char_to_byte: &[usize]) -> Range<usize> {
 // ---------------------------------------------------------------------------
 //
 // The span builder was validated against saphyr-parser 0.0.6. Later releases
-// changed two things the `SpanMap` depends on; the helpers below map the new
+// changed two things the spans depend on; the helpers below map the new
 // events back to the 0.0.6 shape so spans stay byte-identical:
 //
 // 1. Since 0.1 a node's span starts at its first node property (`&anchor`,
@@ -3299,8 +3158,8 @@ fn needs_flow_quoting(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Map;
     use crate::Pointer;
-    use indexmap::IndexMap;
 
     #[test]
     fn a_quoted_scalar_ends_past_its_closing_quote() {
@@ -3733,7 +3592,7 @@ mod tests {
     #[test]
     fn insertion_renderer_renders_nested_map() {
         let r = YamlInsertionRenderer;
-        let mut inner = IndexMap::new();
+        let mut inner = Map::new();
         inner.insert("type".into(), Value::String("RollingUpdate".into()));
         let out = r.render_insertion(
             "strategy",
@@ -3888,20 +3747,13 @@ mod tests {
     // Inline-offset population for YAML block scalars. Phase 2 spec
     // ("YAML block scalar carries inline-offset") requires every leaf whose
     // backing scalar uses `|`, `>`, `|-`, or `>-` to surface
-    // `inline_offset = Some(InlineBaseline { 0, 1, 1 })` on its
-    // `Provenance::Original` entry; every other style — plain, single-quoted,
-    // double-quoted — keeps `inline_offset = None`.
+    // `Some(InlineBaseline { 0, 1, 1 })`; every other style — plain,
+    // single-quoted, double-quoted — has none.
 
-    /// Helper: pull the `inline_offset` field out of the Original provenance
-    /// entry for `pointer_str`. Panics if the entry is missing or Synthetic
-    /// — the YAML write-aware path is supposed to emit Original for every
-    /// leaf, so a missing entry indicates a regression worth surfacing.
     fn inline_offset_for(doc: &Document, pointer_str: &str) -> Option<InlineBaseline> {
         let pointer = Pointer::parse(pointer_str).expect("pointer parses");
-        match doc.as_ir().provenance_for(&pointer) {
-            Some(Provenance::Original { inline_offset, .. }) => *inline_offset,
-            other => panic!("expected Original for `{pointer_str}`, got: {other:?}"),
-        }
+        assert!(doc.span_at(&pointer).is_some(), "{pointer_str} has a place");
+        doc.as_ir().inline_offset_for(&pointer)
     }
 
     #[test]
@@ -4002,12 +3854,10 @@ mod tests {
     }
 
     #[test]
-    fn yaml_inline_offset_lookup_via_ir_helper_matches_provenance() {
+    fn yaml_inline_offset_lookup_via_ir_helper_matches_the_document() {
         // Cross-check the public lookup helper `Ir::inline_offset_for`
-        // against the underlying `Provenance::Original.inline_offset`
-        // field. A drift between the two would mean callers using the
-        // helper get different answers than callers pattern-matching
-        // directly — the kind of subtle bug a contract test pins down.
+        // against the baseline of a block scalar, which starts at line 1
+        // of its own content.
         let bytes = b"script: |\n  echo 1\n";
         let doc = parse_yaml_with_spans(bytes).expect("parse");
         let pointer = Pointer::parse("/script").expect("pointer");
@@ -4017,7 +3867,7 @@ mod tests {
             line: 1,
             col: 1,
         };
-        assert_eq!(helper, Some(&expected));
+        assert_eq!(helper, Some(expected));
     }
 
     #[test]
@@ -4062,26 +3912,27 @@ mod tests {
             ));
         }
         src.push_str("last: *a0\n");
-        let built = build_span_map_with_stats(src.as_bytes(), false).expect("parse");
+        let built = walk(src.as_bytes(), false).expect("parse");
         assert_eq!(
             built.parser_passes, 3,
             "prescan + one combined replay + main walk"
         );
-        assert_span(&built.spans, "/k0", src.as_bytes(), b"body 0\n");
-        assert_span(&built.spans, "/t499", src.as_bytes(), b"fold 499\n");
+        let spans = built.nodes.by_pointer(&src.as_bytes().to_vec().into());
+        assert_span(&spans, "/k0", src.as_bytes(), b"body 0\n");
+        assert_span(&spans, "/t499", src.as_bytes(), b"fold 499\n");
     }
 
     #[test]
     fn span_build_without_propertied_block_scalars_skips_the_replay() {
         let bytes = b"a: &x 1\nb: |\n  body\nc: *x\n";
-        let built = build_span_map_with_stats(bytes, false).expect("parse");
+        let built = walk(bytes, false).expect("parse");
         assert_eq!(built.parser_passes, 2, "prescan + main walk only");
     }
 
     #[test]
     fn unconfirmed_block_scalar_falls_back_to_a_solo_replay() {
         let text = "a: &x |\n  body\nb: !t |\n  two\nc: *x\n";
-        let char_to_byte = build_char_to_byte_map(text);
+        let char_to_byte = CharToByte::of(text);
         let mut prescan = prescan(text, text.as_bytes(), &char_to_byte).expect("prescan");
         assert_eq!(prescan.propertied_block_scalars.len(), 2);
         let mut passes = 0;
@@ -4103,9 +3954,33 @@ mod tests {
     }
 
     #[test]
+    fn a_character_is_found_at_its_byte() {
+        let of_chars = |count: usize| "aé–😀".chars().cycle().take(count).collect::<String>();
+        for text in [
+            String::new(),
+            "abc\n".repeat(20),
+            of_chars(1),
+            of_chars(32),
+            of_chars(33),
+            of_chars(100),
+        ] {
+            let at = CharToByte::of(&text);
+            let mut count = 0;
+            for (index, (byte, _)) in text.char_indices().enumerate() {
+                assert_eq!(at.byte_at(index), byte, "{index} of {text}");
+                count += 1;
+            }
+            // The end, and what would be past it.
+            for past in [count, count + 1, count + 32, usize::MAX] {
+                assert_eq!(at.byte_at(past), text.len(), "{past} of {text}");
+            }
+        }
+    }
+
+    #[test]
     fn blank_for_replay_keeps_character_positions() {
         let text = "k: &аб |\n  é\nr: *аб\n";
-        let char_to_byte = build_char_to_byte_map(text);
+        let char_to_byte = CharToByte::of(text);
         let prescan = prescan(text, text.as_bytes(), &char_to_byte).expect("prescan");
         let blanked = blank_for_replay(text, &prescan.propertied_block_scalars, &prescan.aliases)
             .expect("ranges are disjoint");
@@ -4133,7 +4008,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_documents_rebase_provenance_and_keep_file_lines() {
+    fn stream_documents_rebase_positions_and_keep_file_lines() {
         let bytes = b"a: 1\n---\n\nb:\n  c: 2\n";
         let doc = parse_yaml_stream_with_spans(bytes).unwrap();
         let parts = doc.stream_documents().expect("a stream");

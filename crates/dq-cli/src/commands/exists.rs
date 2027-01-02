@@ -7,7 +7,7 @@
 
 use dq_core::Pointer;
 
-use super::io_helpers::{load_document_with_path, select_document};
+use super::io_helpers::{View, load_document_with_path};
 use crate::cli::{Cli, ExistsArgs};
 use crate::error::SilentError;
 
@@ -28,9 +28,9 @@ pub fn run(
 ) -> anyhow::Result<()> {
     cli.ensure_no_write_flags()?;
     let (_fmt, doc) = load_document_with_path(&args.file, input_format, cli.template_mode())?;
-    let view = select_document(&doc, doc_arg, &args.file)?;
+    let view = View::of(&doc, doc_arg, &args.file)?;
     let pointer = Pointer::parse(&args.pointer).map_err(anyhow::Error::new)?;
-    match pointer.resolve(view.as_ref()) {
+    match view.outline_at(&pointer) {
         Ok(_) => Ok(()),
         Err(_) => Err(anyhow::Error::new(SilentError)),
     }

@@ -38,22 +38,22 @@
 use std::collections::HashMap;
 use std::io::Write;
 
+use crate::Map;
 use camino::Utf8PathBuf;
 use comrak::nodes::{AstNode, LineColumn, NodeValue, Sourcepos};
 use comrak::{Arena, Options, parse_document};
-use indexmap::IndexMap;
 
 use crate::Result;
+use crate::document::nodes::{NodeTable, Place};
 use crate::document::spans::{SpanContext, ValueSpan};
 use crate::document::{Document, FormatTag, Value};
 use crate::error::Error;
 use crate::format::Format;
-use crate::ir::{InlineBaseline, Provenance, ProvenanceMap};
+use crate::ir::InlineBaseline;
 use crate::parsers::frontmatter::{
     detect_json_frontmatter, detect_toml_frontmatter, detect_yaml_frontmatter, parse_header,
 };
 use crate::parsers::{Json, Toml, Yaml};
-use crate::pointer::Pointer;
 
 /// Markdown format implementation.
 ///
@@ -73,22 +73,22 @@ impl Format for Markdown {
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Document> {
-        let original = bytes.to_vec();
+        NodeTable::check_len(bytes.len())?;
         let value = parse_to_value(bytes)?;
-        // Build a provenance map enriched with inline-offset metadata for
-        // every fenced code block — Phase 2 of `add-validation-and-extended-formats`
-        // requires `inline_offset = Some(InlineBaseline { 0, 1, 1 })` so
-        // composite-rule evaluation can project inner-document line / column
-        // back to the outer-file with sub-line precision. Indented code
-        // blocks (CommonMark §4.4) get `None`; the spec is explicit that
-        // only fenced blocks opt in.
-        let provenance = build_provenance_for_fenced_code_blocks(&value, bytes);
-        Ok(Document::with_value_bytes_and_provenance(
-            value,
-            original,
-            FormatTag::Markdown,
-            provenance,
-        ))
+        // The text of a fenced code block may be one of another format, which
+        // a composite rule reads: it has a place, and the baseline that turns
+        // a position in it into one in the file. Nothing else has: of an
+        // indented code block nobody knows the format.
+        let mut places = Vec::new();
+        place_fenced_code_blocks(
+            &value,
+            bytes,
+            &line_starts(bytes),
+            &mut Vec::new(),
+            &mut places,
+        );
+        Ok(Document::value_only(value, FormatTag::Markdown)
+            .with_source(bytes.to_vec(), NodeTable::of_places(places)?))
     }
 
     fn write(&self, doc: &Document, w: &mut dyn Write) -> Result<()> {
@@ -132,7 +132,7 @@ impl Format for Markdown {
 /// input. Used as the only acceptable value when `original_bytes` is empty
 /// (the synthetic-doc edge case).
 fn empty_document_value() -> Value {
-    let mut doc_map = IndexMap::new();
+    let mut doc_map = Map::new();
     doc_map.insert("type".to_owned(), Value::String("document".to_owned()));
     doc_map.insert("frontmatter".to_owned(), Value::Null);
     doc_map.insert("children".to_owned(), Value::Array(Vec::new()));
@@ -180,7 +180,7 @@ fn parse_to_value(bytes: &[u8]) -> Result<Value> {
         }
     }
 
-    let mut doc_map = IndexMap::new();
+    let mut doc_map = Map::new();
     doc_map.insert("type".to_owned(), Value::String("document".to_owned()));
     doc_map.insert("frontmatter".to_owned(), frontmatter_value);
     doc_map.insert("children".to_owned(), Value::Array(children));
@@ -609,21 +609,21 @@ fn detect_and_parse_frontmatter(bytes: &[u8]) -> Result<(Value, &[u8])> {
     let content = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     if let Some((header_bytes, body_bytes)) = detect_yaml_frontmatter(content) {
         let header_doc = parse_header(&Yaml, bytes, header_bytes)?;
-        let mut wrap = IndexMap::new();
+        let mut wrap = Map::new();
         wrap.insert("kind".to_owned(), Value::String("yaml".to_owned()));
         wrap.insert("value".to_owned(), header_doc.value().clone());
         return Ok((Value::Map(wrap), body_bytes));
     }
     if let Some((header_bytes, body_bytes)) = detect_toml_frontmatter(content) {
         let header_doc = parse_header(&Toml, bytes, header_bytes)?;
-        let mut wrap = IndexMap::new();
+        let mut wrap = Map::new();
         wrap.insert("kind".to_owned(), Value::String("toml".to_owned()));
         wrap.insert("value".to_owned(), header_doc.value().clone());
         return Ok((Value::Map(wrap), body_bytes));
     }
     if let Some((header_bytes, body_bytes)) = detect_json_frontmatter(content) {
         let header_doc = parse_header(&Json, bytes, header_bytes)?;
-        let mut wrap = IndexMap::new();
+        let mut wrap = Map::new();
         wrap.insert("kind".to_owned(), Value::String("json".to_owned()));
         wrap.insert("value".to_owned(), header_doc.value().clone());
         return Ok((Value::Map(wrap), body_bytes));
@@ -635,12 +635,12 @@ fn detect_and_parse_frontmatter(bytes: &[u8]) -> Result<(Value, &[u8])> {
 fn node_to_value<'a>(node: &'a AstNode<'a>) -> Value {
     let data = node.data.borrow();
     let pos = data.sourcepos;
-    // Each branch produces (type-discriminator, IndexMap of node-specific
+    // Each branch produces (type-discriminator, map of node-specific
     // fields, include_position_field). Inline nodes set
     // include_position=false per the M9 spec.
     let (type_name, mut fields, include_position) = node_fields(&data.value, node);
 
-    fields.shift_insert(0, "type".to_owned(), Value::String(type_name.to_owned()));
+    fields.insert_first("type".to_owned(), Value::String(type_name.to_owned()));
     if include_position {
         fields.insert("position".to_owned(), sourcepos_to_value(pos));
     }
@@ -652,11 +652,8 @@ fn node_to_value<'a>(node: &'a AstNode<'a>) -> Value {
 /// `tracing::warn!` for any variant we haven't explicitly mapped, so the
 /// coverage gap surfaces in tests / production logs rather than silently
 /// dropping content.
-fn node_fields<'a>(
-    node_value: &NodeValue,
-    node: &'a AstNode<'a>,
-) -> (&'static str, IndexMap<String, Value>, bool) {
-    let mut fields = IndexMap::new();
+fn node_fields<'a>(node_value: &NodeValue, node: &'a AstNode<'a>) -> (&'static str, Map, bool) {
+    let mut fields = Map::new();
     match node_value {
         NodeValue::Document => {
             // The walker handles the document root separately. If we ever
@@ -846,13 +843,13 @@ fn first_whitespace_token(s: &str) -> Option<String> {
 
 /// Convert a comrak `Sourcepos` into the spec'd `position` map.
 fn sourcepos_to_value(pos: Sourcepos) -> Value {
-    let mut start = IndexMap::new();
+    let mut start = Map::new();
     start.insert("line".to_owned(), Value::Int(pos.start.line as i64));
     start.insert("column".to_owned(), Value::Int(pos.start.column as i64));
-    let mut end = IndexMap::new();
+    let mut end = Map::new();
     end.insert("line".to_owned(), Value::Int(pos.end.line as i64));
     end.insert("column".to_owned(), Value::Int(pos.end.column as i64));
-    let mut out = IndexMap::new();
+    let mut out = Map::new();
     out.insert("start".to_owned(), Value::Map(start));
     out.insert("end".to_owned(), Value::Map(end));
     Value::Map(out)
@@ -862,43 +859,16 @@ fn sourcepos_to_value(pos: Sourcepos) -> Value {
 /// by the `empty_document_value` baseline that compares structurally against
 /// `parse_to_value(b"")`.
 fn null_position() -> Value {
-    let mut start = IndexMap::new();
+    let mut start = Map::new();
     start.insert("line".to_owned(), Value::Int(1));
     start.insert("column".to_owned(), Value::Int(1));
-    let mut end = IndexMap::new();
+    let mut end = Map::new();
     end.insert("line".to_owned(), Value::Int(0));
     end.insert("column".to_owned(), Value::Int(0));
-    let mut out = IndexMap::new();
+    let mut out = Map::new();
     out.insert("start".to_owned(), Value::Map(start));
     out.insert("end".to_owned(), Value::Map(end));
     Value::Map(out)
-}
-
-/// Walk `value` and build a [`ProvenanceMap`] entry for every fenced code
-/// block leaf's `value` field: the byte span of the block's content in
-/// `bytes`, and its inline-offset baseline.
-///
-/// Phase 2 of `add-validation-and-extended-formats` requires the markdown
-/// parser to surface inline-offset metadata for fenced code blocks so
-/// composite-rule evaluation can project inner-document coordinates back
-/// to the outer markdown source. The pointer addressed is the leaf string
-/// holding the code body (`<parent>/value`) — that is where Phase 4's
-/// composite extract reads the inner content from.
-///
-/// The span starts at the first content line (the line after the opening
-/// fence), at the fence's column, and ends where the block ends, so
-/// `Ir::line_col_for(<parent>/value)` is where the content starts in the
-/// file. The baseline's `col` is that column too: comrak takes the fence's
-/// indentation (and the container's, inside a list item or a block quote)
-/// off every content line, so every line of the content starts there.
-/// Neither is a write-path span — the markdown parser does not take part in
-/// the write path (M9 contract — see [`Markdown::write`]).
-fn build_provenance_for_fenced_code_blocks(value: &Value, bytes: &[u8]) -> ProvenanceMap {
-    let mut map = ProvenanceMap::new();
-    let mut path: Vec<String> = Vec::new();
-    let line_starts = line_starts(bytes);
-    collect_fenced_code_block_provenance(value, bytes, &line_starts, &mut path, &mut map);
-    map
 }
 
 /// Byte offset of the start of every line of `bytes`, the first at 0.
@@ -928,7 +898,7 @@ fn byte_at(bytes: &[u8], line_starts: &[usize], line: usize, column: usize) -> u
 }
 
 /// `(line, column)` of a node `position` map's `start` / `end` point.
-fn position_point(node: &IndexMap<String, Value>, which: &str) -> Option<(usize, usize)> {
+fn position_point(node: &Map, which: &str) -> Option<(usize, usize)> {
     let Some(Value::Map(position)) = node.get("position") else {
         return None;
     };
@@ -946,7 +916,7 @@ fn position_point(node: &IndexMap<String, Value>, which: &str) -> Option<(usize,
 /// The span of a fenced code block's content and the column its lines start
 /// at, from the block's `position`; `None` when it has no position.
 fn fenced_content_span(
-    node: &IndexMap<String, Value>,
+    node: &Map,
     bytes: &[u8],
     line_starts: &[usize],
 ) -> Option<(ValueSpan, u32)> {
@@ -968,64 +938,57 @@ fn fenced_content_span(
     Some((span, u32::try_from(column).unwrap_or(u32::MAX)))
 }
 
-/// Recursively walk the markdown AST `value` tree, looking for nodes whose
-/// shape matches `Map { "type": "code_block", "fenced": Bool(true), ... }`
-/// and emitting a span- and inline-offset-aware [`Provenance::Original`]
-/// entry for the leaf at `<this-node-path>/value`.
-fn collect_fenced_code_block_provenance(
+/// Puts the place of the text of every fenced code block in `value`, the
+/// node at `path`, into `places`: the leaf `<block>/value`, which a composite
+/// rule reads.
+///
+/// The span starts at the first content line (the line after the opening
+/// fence), at the fence's column, and ends where the block ends, so
+/// `Ir::line_col_for(<block>/value)` is where the content starts in the
+/// file. The baseline's `col` is that column too: comrak takes the fence's
+/// indentation (and the container's, inside a list item or a block quote)
+/// off every content line, so every line of the content starts there.
+/// No edit reads either: Markdown has none (see [`Markdown::write`]).
+fn place_fenced_code_blocks(
     value: &Value,
     bytes: &[u8],
     line_starts: &[usize],
     path: &mut Vec<String>,
-    map: &mut ProvenanceMap,
+    places: &mut Vec<(Vec<String>, Place)>,
 ) {
     match value {
-        Value::Map(m) => {
-            if is_fenced_code_block(m) {
-                // Record the entry for the `value` field — that is the body
-                // text the composite extract re-parses.
-                let located = fenced_content_span(m, bytes, line_starts);
-                path.push("value".to_owned());
-                let pointer_canonical = canonical_pointer(path);
-                let pointer = Pointer::parse(&pointer_canonical)
-                    .expect("constructed canonical pointer must round-trip through Pointer::parse");
-                map.insert(
-                    pointer_canonical,
-                    Provenance::Original {
-                        pointer,
-                        span: located.as_ref().map(|(span, _)| span.clone()),
-                        inline_offset: Some(InlineBaseline {
-                            byte_start: 0,
-                            line: 1,
-                            col: located.map_or(1, |(_, col)| col),
-                        }),
+        Value::Map(node) => {
+            if is_fenced_code_block(node) {
+                let (span, col) = fenced_content_span(node, bytes, line_starts).unzip();
+                let text = path.iter().cloned().chain(["value".to_owned()]).collect();
+                let baseline = InlineBaseline {
+                    byte_start: 0,
+                    line: 1,
+                    col: col.unwrap_or(1),
+                };
+                places.push((
+                    text,
+                    Place {
+                        span,
+                        baseline: Some(baseline),
                     },
-                );
-                path.pop();
+                ));
             }
-            // Recurse into every field — code blocks can be nested inside
-            // list items, block quotes, table cells, etc.
-            for (k, v) in m {
-                path.push(pointer_escape(k));
-                collect_fenced_code_block_provenance(v, bytes, line_starts, path, map);
+            // A code block may be inside a list item, a block quote and so on.
+            for (key, value) in node {
+                path.push(key.clone());
+                place_fenced_code_blocks(value, bytes, line_starts, path, places);
                 path.pop();
             }
         }
         Value::Array(items) => {
-            for (idx, item) in items.iter().enumerate() {
-                path.push(idx.to_string());
-                collect_fenced_code_block_provenance(item, bytes, line_starts, path, map);
+            for (at, item) in items.iter().enumerate() {
+                path.push(at.to_string());
+                place_fenced_code_blocks(item, bytes, line_starts, path, places);
                 path.pop();
             }
         }
-        // Leaves: nothing further to enumerate.
-        Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::BigInt(_)
-        | Value::Float(_)
-        | Value::BigFloat(_)
-        | Value::String(_) => {}
+        _ => {}
     }
 }
 
@@ -1033,38 +996,15 @@ fn collect_fenced_code_block_provenance(
 /// `{"type": "code_block", "fenced": true, ...}`. Indented (non-fenced)
 /// code blocks have `fenced: false` and SHALL not carry an inline-offset
 /// per the spec.
-fn is_fenced_code_block(m: &IndexMap<String, Value>) -> bool {
+fn is_fenced_code_block(m: &Map) -> bool {
     matches!(m.get("type"), Some(Value::String(s)) if s == "code_block")
         && matches!(m.get("fenced"), Some(Value::Bool(true)))
-}
-
-/// Build the canonical RFC 6901 pointer string from `segments`.
-/// Empty `segments` yields the empty string (root); otherwise the result
-/// is `/seg1/seg2/...`. Mirrors [`Pointer::as_canonical`] without
-/// allocating an intermediate `Pointer`.
-fn canonical_pointer(segments: &[String]) -> String {
-    if segments.is_empty() {
-        String::new()
-    } else {
-        let mut out = String::new();
-        for seg in segments {
-            out.push('/');
-            out.push_str(seg);
-        }
-        out
-    }
-}
-
-/// Apply RFC 6901 escaping to a single pointer segment: `~` → `~0`, `/` → `~1`.
-/// Order matters — `~` MUST be escaped before `/`, otherwise we double-escape
-/// the `~` we just emitted for `/`.
-fn pointer_escape(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pointer::Pointer;
     use pretty_assertions::assert_eq;
 
     /// Helper: borrow the `children` array of the top-level document map.
@@ -1666,12 +1606,8 @@ mod tests {
             panic!()
         };
         m.insert("type".to_owned(), Value::String("not-a-document".into()));
-        let mutated = Document::with_spans(
-            Value::Map(m),
-            doc.original_bytes().to_vec(),
-            crate::document::SpanMap::new(),
-            FormatTag::Markdown,
-        );
+        let mutated = Document::value_only(Value::Map(m), FormatTag::Markdown)
+            .with_source(doc.original_bytes().to_vec(), NodeTable::default());
         let mut buf: Vec<u8> = Vec::new();
         let err = Markdown.write(&mutated, &mut buf).unwrap_err();
         match err {
@@ -1711,26 +1647,13 @@ mod tests {
         assert_eq!(first_whitespace_token("  rust extra"), Some("rust".into()));
     }
 
-    // -- Phase 2 (`add-validation-and-extended-formats`) ------------------
-    //
-    // Inline-offset population for markdown fenced code blocks. Spec
-    // ("Markdown fenced code block carries inline-offset") requires every
-    // fenced code block leaf to surface
-    // `inline_offset = Some(InlineBaseline { byte_start: 0, line: 1, col: 1 })`
-    // on its `Provenance::Original` entry; indented code blocks (CommonMark
-    // §4.4) keep `inline_offset = None` because composite-rule extracts
-    // address only fenced blocks via the language tag.
+    // The text of a fenced code block has a baseline, that of an indented
+    // one (CommonMark §4.4) has none: composite rules pick a block by its
+    // language tag.
 
-    /// Lookup helper: pattern-match the provenance entry at `pointer_str`
-    /// and return its `inline_offset` (or `None` if the entry is absent or
-    /// is `Synthetic`).
     fn inline_offset_for(doc: &Document, pointer_str: &str) -> Option<InlineBaseline> {
         let pointer = Pointer::parse(pointer_str).expect("pointer parses");
-        match doc.as_ir().provenance_for(&pointer) {
-            Some(Provenance::Original { inline_offset, .. }) => *inline_offset,
-            Some(Provenance::Synthetic { .. }) => None,
-            None => None,
-        }
+        doc.as_ir().inline_offset_for(&pointer)
     }
 
     #[test]
@@ -1760,13 +1683,10 @@ mod tests {
         // composite-rule extract surface.
         let src = "    foo bar\n";
         let doc = Markdown.parse(src.as_bytes()).expect("parse");
-        // The indented code block lives at `/children/0` but should NOT
-        // surface in the provenance map at all.
         let pointer = Pointer::parse("/children/0/value").expect("pointer parses");
-        assert!(
-            doc.as_ir().provenance_for(&pointer).is_none(),
-            "indented code block MUST NOT carry inline-offset metadata",
-        );
+        assert!(pointer.resolve(doc.value()).is_ok());
+        assert_eq!(doc.as_ir().inline_offset_for(&pointer), None);
+        assert_eq!(doc.as_ir().span_for(&pointer), None);
     }
 
     #[test]
@@ -1790,36 +1710,17 @@ mod tests {
 
     #[test]
     fn fenced_code_block_inside_list_item_carries_inline_offset() {
-        // The walker is recursive; a fenced block nested inside a list item
-        // must also surface inline-offset. The exact pointer depends on the
-        // markdown AST shape, so we walk the provenance map and assert at
-        // least one entry exists with the expected baseline: the fence is
-        // indented by the list item, and its content lines start at
-        // column 3.
+        // The fence is indented by the list item, and its content lines
+        // start at column 3.
         let src = "- item\n\n  ```yaml\n  foo: bar\n  ```\n";
         let doc = Markdown.parse(src.as_bytes()).expect("parse");
-        let baseline_count = doc
-            .as_ir()
-            .provenance()
-            .values()
-            .filter(|p| {
-                matches!(
-                    p,
-                    Provenance::Original {
-                        inline_offset: Some(InlineBaseline {
-                            byte_start: 0,
-                            line: 1,
-                            col: 3,
-                        }),
-                        ..
-                    },
-                )
-            })
-            .count();
-        assert!(
-            baseline_count >= 1,
-            "at least one fenced code block (nested or top-level) MUST surface \
-             inline-offset metadata; got {baseline_count} entries",
+        assert_eq!(
+            inline_offset_for(&doc, "/children/0/children/0/children/1/value"),
+            Some(InlineBaseline {
+                byte_start: 0,
+                line: 1,
+                col: 3,
+            }),
         );
     }
 
@@ -1842,40 +1743,11 @@ mod tests {
     }
 
     #[test]
-    fn fenced_code_block_inline_offset_via_ir_helper() {
-        // Cross-check that the public `Ir::inline_offset_for` helper
-        // returns the same baseline as direct provenance pattern-matching.
-        let src = "```yaml\nfoo: bar\n```\n";
-        let doc = Markdown.parse(src.as_bytes()).expect("parse");
-        let pointer = Pointer::parse("/children/0/value").expect("pointer");
-        let expected = InlineBaseline {
-            byte_start: 0,
-            line: 1,
-            col: 1,
-        };
-        assert_eq!(doc.as_ir().inline_offset_for(&pointer), Some(&expected));
-    }
-
-    #[test]
-    fn paragraph_text_carries_no_inline_offset() {
-        // Plain paragraphs / headings / etc. must NOT carry an inline-offset
-        // entry — only fenced code blocks opt in. The provenance map for
-        // a paragraph-only doc should be empty.
-        let src = "# Title\n\nSome text.\n";
-        let doc = Markdown.parse(src.as_bytes()).expect("parse");
-        let any_inline_offset = doc.as_ir().provenance().values().any(|p| {
-            matches!(
-                p,
-                Provenance::Original {
-                    inline_offset: Some(_),
-                    ..
-                },
-            )
-        });
-        assert!(
-            !any_inline_offset,
-            "paragraph-only / heading-only markdown documents MUST NOT \
-             carry inline-offset metadata",
-        );
+    fn a_document_without_a_fenced_code_block_places_nothing() {
+        let doc = Markdown.parse(b"# Title\n\nSome text.\n").expect("parse");
+        for at in ["/children/0", "/children/1", "/children/1/children/0/value"] {
+            let at = Pointer::parse(at).expect("pointer parses");
+            assert_eq!(doc.as_ir().line_col_for(&at), None, "{at:?}");
+        }
     }
 }

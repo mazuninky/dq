@@ -77,7 +77,7 @@ Same trade-off as the jq-driven path — the entire document is re-emitted throu
 | `--backup`              | Keep the old file as `<file>.bak` next to it (requires `-i`).              |
 | `--check`               | Idempotency gate — exit 1 if changes pending, no write.                    |
 | `--continue-on-error`   | Bulk: don't abort on the first failing file.                               |
-| `--parallel <N>`        | Rayon worker count for bulk mode. `0` = `current_num_threads()`.           |
+| `--parallel <N>`        | Files at the same time in bulk mode. Default 1, `0` = all cores.           |
 | `--sort-keys`           | Deep-recursive map key sort (no-op for textual-edit `set`/`del`).          |
 | `--indent <N>`          | JSON / JSONL only; YAML/TOML ignore.                                       |
 | `--allow-templates`     | Skip template-block fix-up; parse only when the file happens to be valid as-is. |
